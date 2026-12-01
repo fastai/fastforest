@@ -19,7 +19,6 @@ jobs:
         with:
           r2-url: ${{ secrets.SCCACHE_R2 }}
       - uses: AnswerDotAI/workflows/setup-uv@master
-      - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
       - run: uv pip install --system --config-settings-package fastforest:metadata-only=1 -e '.[test]'
@@ -38,7 +37,6 @@ jobs:
         with:
           r2-url: ${{ secrets.SCCACHE_R2 }}
       - uses: AnswerDotAI/workflows/setup-uv@master
-      - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
       - uses: AnswerDotAI/workflows/maturin-build@master

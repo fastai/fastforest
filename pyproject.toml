@@ -19,7 +19,7 @@ dependencies = ["numpy>=2.0", "pyarrow>=18"]
 [project.optional-dependencies]
 sklearn = ["pandas", "scikit-learn>=1.7.2"]
 test = ["fastws-cli>=0.0.42", "fastcore", "pandas", "pytest", "scikit-learn>=1.7.2"]
-dev = ["fastship>=0.1.8", "matplotlib", "maturin>=1.13,<2.0", "nbdev>=3.3.13", "fastforest[test]"]
+dev = ["fastship>=0.1.8", "matplotlib", "maturin>=1.13,<2.0", "fastforest[test]"]
 
 [project.urls]
 Homepage = "https://github.com/fastai/fastforest"
@@ -39,13 +39,14 @@ cache-keys = [{ file = "pyproject.toml" }, { file = "Cargo.toml" }, { file = "py
 native-binaries = true
 dev-profile = "release"
 
-[tool.nbdev]
-to_meta = ["export"]
-lib_path = "python/fastforest"
-put_version_in_init = false
-
 [tool.fastship]
 branch = "main"
+to-meta = ["export"]
+lib-path = "python/fastforest"
+math = "dollars"
+title = "fastforest"
+site-url = "https://fastai.github.io/fastforest"
+description = "Fast approximate-forest models in Rust with Python bindings"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
