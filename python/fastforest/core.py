@@ -8,7 +8,7 @@ from ._core import _load_model,_save_classification,_save_regression
 from ._core import _predict_classification_file,_predict_regression_file
 from ._core import _compile_classification,_compile_regression
 from ._core import __version__
-from .preprocessing import ColumnInfo,_Encoder,_is_nan,_markers,_saved_scalar,_take_rows
+from .preprocessing import ColumnInfo,_Encoder,_is_nan,_markers,_saved_scalar
 from .sklearn import sklearn_hist_preprocessor,sklearn_preprocessor
 
 _REG_DEFAULTS,_CLASS_DEFAULTS = _native_defaults(False),_native_defaults(True)
@@ -24,7 +24,7 @@ def _vector(x, name="y", indices=None):
     try: return np.ascontiguousarray(x, dtype=np.float32)
     except (TypeError,ValueError) as error: raise ValueError(f"{name} must be numeric") from error
 
-def _class_vector(y, indices=None):
+def _class_vector(y, indices):
     "Map arbitrary class labels to contiguous native integer IDs."
     y = np.asarray(_take_rows(y, indices))
     if y.ndim != 1: raise ValueError("y must be a one-dimensional array")
@@ -70,7 +70,7 @@ def _fit_pool(X, y, n_trees, bootstrap_fraction, bootstrap_max, replacement, oob
     outputs = _estimated_outputs(y, seed) if classification else 1
     plan_trees,rows_per_tree,pool_rows = _fit_plan(n_rows, n_trees, bootstrap_fraction, bootstrap_max, replacement, oob, outputs)
     indices = _pool_indices(n_rows, pool_rows, seed)
-    return n_rows,plan_trees,rows_per_tree,indices,X,y
+    return n_rows,plan_trees,rows_per_tree,indices
 
 def _original_indices(pool_indices, local_indices):
     "Map fitted-pool rows back to the caller's original row positions."
@@ -95,39 +95,19 @@ def _saved_metadata(model):
     params = [(name,_saved_scalar(value)) for name,value in model.get_params().items() if name not in excluded]
     return markers,dates,params
 
-def _restore_fitted(model, encoder, native):
-    model._encoder,model._model = encoder,native
-    model.n_trees_ = native.n_trees
-    model.n_features_in_ = len(encoder.names)
-    model.feature_names_in_ = encoder.names
-    model.date_columns_ = encoder.date_columns
-    model.column_info_ = encoder.column_info
-    model.feature_importances_ = encoder.aggregate(native.feature_importances)
-    structures = np.asarray(native.tree_structures, dtype=np.int64)
-    model.tree_node_counts_,model.tree_leaf_counts_,model.tree_depths_ = structures.T
-    model.oob_counts_,model.oob_indices_ = None,None
-    return model
-
 def load(path):
     "Load a portable `.ffm` regression or classification model."
     task,encoder,regression,classifier,metadata,classes = _load_model(str(path))
     markers,dates,params = metadata
     markers = [_loaded_scalar(value) for value in markers]
     params = {name:_loaded_scalar(value) for name,value in params}
-    names = tuple(encoder.input_names)
-    date_spec = {names[index]:format for index,format in dates}
-    params.update(missing_values=markers, date_columns=date_spec or None)
     adapted = _Encoder.from_native(encoder, markers, dates)
-    if task == 0:
-        model = _restore_fitted(FastForest(**params), adapted, regression)
-        model.oob_prediction_ = None
-        return model
-    model = _restore_fitted(FastForestClassifier(**params), adapted, classifier)
+    params.update(missing_values=markers, date_columns=adapted.date_columns.copy() or None)
+    if task == 0: return _finish_regression(FastForest(**params), adapted, regression, None)
+    model = FastForestClassifier(**params)
     model.classes_ = np.asarray([_loaded_scalar(value) for value in classes])
     model.n_classes_ = len(model.classes_)
-    model.prediction_trees_per_batch_ = classifier.prediction_trees_per_batch
-    model.oob_decision_function_,model.oob_score_ = None,None
-    return model
+    return _finish_classifier(model, adapted, classifier, None, None)
 
 def _native_max_features(value):
     "Convert the public square-root or fractional feature selection."
@@ -164,7 +144,7 @@ def _finish_regression(model, encoder, native, pool_indices):
     "Attach native regression results to a fitted public estimator."
     _finish_common(model, encoder, native, pool_indices)
     model.oob_prediction_ = native.oob_prediction
-    if encoder.trend is not None and model.oob_prediction_ is not None:
+    if model.oob_prediction_ is not None and encoder.trend is not None:
         model.oob_prediction_ = np.where(model.oob_counts_ > 0, model.oob_prediction_ + encoder.trend[3], model.oob_prediction_)
     return model
 
@@ -175,7 +155,7 @@ def _finish_classifier(model, encoder, native, pool_indices, target):
     model.oob_decision_function_ = native.oob_decision_function
     local_oob = native.oob_indices
     model.oob_score_ = None
-    if model.oob:
+    if model.oob and target is not None:
         valid = model.oob_counts_ > 0
         if valid.any(): model.oob_score_ = float(np.mean(
             model.classes_[model.oob_decision_function_[valid].argmax(axis=1)] == model.classes_[target[np.asarray(local_oob)[valid]]]))
@@ -184,6 +164,11 @@ def _finish_classifier(model, encoder, native, pool_indices, target):
 class _ForestFacade:
     _analysis_metric = None
 
+    def _init_params(self, params):
+        self._param_names = tuple(k for k in params if k != "self")
+        for k in self._param_names: setattr(self, k, params[k])
+        self._model = None
+
     def split_importance(self, feature_names=None):
         "Return fast split-gain importance; prefer permutation importance for reliable analysis."
         if self._model is None: raise RuntimeError(f"{type(self).__name__} must be fitted before importance analysis")
@@ -191,21 +176,22 @@ class _ForestFacade:
         values = np.asarray(self.feature_importances_)
         return Importance(names, values, np.zeros_like(values), np.nan, "split-gain")
 
+    def _importance_defaults(self, kwargs):
+        kwargs.setdefault("feature_names", self._encoder.input_names)
+        kwargs.setdefault("features", self._encoder.analysis_groups)
+        if self._analysis_metric is not None: kwargs.setdefault("metric", self._analysis_metric)
+
     def feature_importance(self, X=None, y=None, method="permutation", **kwargs):
         "Measure feature importance, using reliable validation-set permutation by default."
         if method == "split": return self.split_importance(kwargs.pop("feature_names", None))
         if method != "permutation": raise ValueError("method must be 'permutation' or 'split'")
         if X is None or y is None: raise ValueError("permutation importance requires X and y")
-        kwargs.setdefault("feature_names", self._encoder.input_names)
-        kwargs.setdefault("features", self._encoder.analysis_groups)
-        if self._analysis_metric is not None: kwargs.setdefault("metric", self._analysis_metric)
+        self._importance_defaults(kwargs)
         return permutation_importance(self, X, y, **kwargs)
 
     def drop_column_importance(self, X_train, y_train, X_valid=None, y_valid=None, **kwargs):
         "Measure importance by refitting without each feature or feature group."
-        kwargs.setdefault("feature_names", self._encoder.input_names)
-        kwargs.setdefault("features", self._encoder.analysis_groups)
-        if self._analysis_metric is not None: kwargs.setdefault("metric", self._analysis_metric)
+        self._importance_defaults(kwargs)
         return drop_column_importance(self, X_train, y_train, X_valid, y_valid, **kwargs)
 
     def get_params(self):
@@ -223,9 +209,6 @@ class _ForestFacade:
 
 class FastForest(_ForestFacade):
     "A fast approximate-forest regressor."
-    _param_names = ("n_trees", "min_node_size", "bootstrap_fraction", "bootstrap_max", "replacement", "max_node_samples", "split_prior_rows",
-        "cutoff_divisor", "random_splitter", "max_features", "seed", "oob", "missing_values", "date_columns", "allow_new_missing",
-        "target_statistics", "min_rows_per_level", "min_stat_agreement", "stat_components", "frequency", "natural_sort", "order", "detrend")
     def __init__(self, n_trees=_REG_DEFAULTS["n_trees"], min_node_size=_REG_DEFAULTS["min_node_size"],
         bootstrap_fraction=_REG_DEFAULTS["bootstrap_fraction"], bootstrap_max=_REG_DEFAULTS["bootstrap_max"], replacement=None,
         max_node_samples=_REG_DEFAULTS["max_node_samples"], split_prior_rows=_REG_DEFAULTS["split_prior_rows"],
@@ -235,24 +218,12 @@ class FastForest(_ForestFacade):
         target_statistics=_REG_DEFAULTS["target_statistics"], min_rows_per_level=_REG_DEFAULTS["min_rows_per_level"],
         min_stat_agreement=_REG_DEFAULTS["min_stat_agreement"], stat_components=_REG_DEFAULTS["stat_components"], frequency=_REG_DEFAULTS["frequency"],
         natural_sort=_REG_DEFAULTS["natural_sort"], order=None, detrend=False):
-        self.n_trees,self.min_node_size,self.bootstrap_fraction = n_trees,min_node_size,bootstrap_fraction
-        self.bootstrap_max,self.replacement = bootstrap_max,replacement
-        self.max_node_samples,self.split_prior_rows = max_node_samples,split_prior_rows
-        self.cutoff_divisor = cutoff_divisor
-        self.random_splitter,self.max_features,self.seed,self.oob = random_splitter,max_features,seed,oob
-        self.missing_values = missing_values
-        self.date_columns = date_columns
-        self.allow_new_missing = allow_new_missing
-        self.target_statistics,self.min_rows_per_level,self.min_stat_agreement = target_statistics,min_rows_per_level,min_stat_agreement
-        self.stat_components = stat_components
-        self.frequency,self.natural_sort,self.order = frequency,natural_sort,order
-        self.detrend = detrend
-        self._model = None
+        self._init_params(locals())
 
     def fit(self, X, y):
         "Fit the forest to feature rows `X` and regression targets `y`."
         replacement = _resolve_replacement(self.replacement, len(X))
-        _,self.n_trees_,sample_rows,pool_indices,X,y = _fit_pool(X, y, self.n_trees, self.bootstrap_fraction, self.bootstrap_max,
+        _,self.n_trees_,sample_rows,pool_indices = _fit_pool(X, y, self.n_trees, self.bootstrap_fraction, self.bootstrap_max,
             replacement, self.oob, self.seed)
         y = _vector(y, indices=pool_indices)
         self._encoder = _Encoder(self.missing_values, self.date_columns, self.allow_new_missing, self.seed, self._stat_options(), self.order, sample_rows,
@@ -315,9 +286,6 @@ class FastForest(_ForestFacade):
 class FastForestClassifier(_ForestFacade):
     "A fast multiclass approximate-forest classifier."
     _analysis_metric = "accuracy"
-    _param_names = ("n_trees", "min_node_size", "bootstrap_fraction", "bootstrap_max", "replacement", "max_node_samples", "class_weight_power",
-        "cutoff_divisor", "random_splitter", "max_features", "seed", "oob", "missing_values", "date_columns", "allow_new_missing",
-        "target_statistics", "min_rows_per_level", "min_stat_agreement", "stat_components", "frequency", "natural_sort", "order")
     def __init__(self, n_trees=_CLASS_DEFAULTS["n_trees"], min_node_size=_CLASS_DEFAULTS["min_node_size"],
         bootstrap_fraction=_CLASS_DEFAULTS["bootstrap_fraction"], bootstrap_max=_CLASS_DEFAULTS["bootstrap_max"], replacement=None,
         max_node_samples=_CLASS_DEFAULTS["max_node_samples"], class_weight_power=_CLASS_DEFAULTS["class_weight_power"],
@@ -327,23 +295,12 @@ class FastForestClassifier(_ForestFacade):
         target_statistics=_CLASS_DEFAULTS["target_statistics"], min_rows_per_level=_CLASS_DEFAULTS["min_rows_per_level"],
         min_stat_agreement=_CLASS_DEFAULTS["min_stat_agreement"], stat_components=_CLASS_DEFAULTS["stat_components"], frequency=_CLASS_DEFAULTS["frequency"],
         natural_sort=_CLASS_DEFAULTS["natural_sort"], order=None):
-        self.n_trees,self.min_node_size,self.bootstrap_fraction = n_trees,min_node_size,bootstrap_fraction
-        self.bootstrap_max,self.replacement = bootstrap_max,replacement
-        self.max_node_samples,self.class_weight_power = max_node_samples,class_weight_power
-        self.cutoff_divisor = cutoff_divisor
-        self.random_splitter,self.max_features,self.seed,self.oob = random_splitter,max_features,seed,oob
-        self.missing_values = missing_values
-        self.date_columns = date_columns
-        self.allow_new_missing = allow_new_missing
-        self.target_statistics,self.min_rows_per_level,self.min_stat_agreement = target_statistics,min_rows_per_level,min_stat_agreement
-        self.stat_components = stat_components
-        self.frequency,self.natural_sort,self.order = frequency,natural_sort,order
-        self._model = None
+        self._init_params(locals())
 
     def fit(self, X, y):
         "Fit the forest to feature rows `X` and arbitrary class labels `y`."
         replacement = _resolve_replacement(self.replacement, len(X), classification=True)
-        n_rows,_,sample_rows,pool_indices,X,y = _fit_pool(X, y, self.n_trees, self.bootstrap_fraction, self.bootstrap_max,
+        n_rows,_,sample_rows,pool_indices = _fit_pool(X, y, self.n_trees, self.bootstrap_fraction, self.bootstrap_max,
             replacement, self.oob, self.seed, classification=True)
         self.classes_,y = _class_vector(y, pool_indices)
         self.n_classes_ = len(self.classes_)

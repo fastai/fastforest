@@ -17,6 +17,10 @@ class ColumnInfo:
     encoded_features: tuple
     members: tuple = ()
 
+def _arrow_column(column):
+    try: return pa.array(column)
+    except (pa.ArrowInvalid, pa.ArrowTypeError): return pa.array([None if v is None else str(v) for v in column])
+
 def _arrow_batch(X, expected_names=None):
     "Convert a supported table to the single native Arrow boundary."
     if isinstance(X, pa.RecordBatch): batch = X
@@ -29,11 +33,7 @@ def _arrow_batch(X, expected_names=None):
         values = np.asarray(X)
         if values.ndim != 2: raise ValueError("X must be a two-dimensional array")
         names = expected_names or tuple(f"x{i}" for i in range(values.shape[1]))
-        arrays = []
-        for column in values.T:
-            try: arrays.append(pa.array(column))
-            except (pa.ArrowInvalid, pa.ArrowTypeError): arrays.append(pa.array([None if value is None else str(value) for value in column]))
-        batch = pa.RecordBatch.from_arrays(arrays, names=names)
+        batch = pa.RecordBatch.from_arrays([_arrow_column(column) for column in values.T], names=names)
     if not batch.num_rows: raise ValueError("X must contain at least one row")
     names = tuple(str(name) for name in batch.schema.names)
     if len(set(names)) != len(names): raise ValueError("feature names must be unique")
@@ -86,9 +86,10 @@ def _saved_scalar(value):
     if isinstance(value, str): return 5,value
     raise TypeError(f"model metadata value {value!r} is not a portable scalar")
 
-def _date_columns(spec, names, direct):
+def _date_columns(spec, names):
     if not isinstance(spec, dict): raise TypeError("date_columns must be a dict of columns to formats")
     dates = []
+    direct = list(range(len(names)))
     for selector,format in spec.items():
         index = _column_index(selector, names, "date")
         if index not in direct: raise ValueError(f"date column {names[index]!r} is already configured")
@@ -153,11 +154,10 @@ class _Encoder:
             X = _take_rows(X, indices)
         batch,self.input_names = _arrow_batch(X)
         markers = _markers(self.missing_values, self.input_names)
-        self._direct = list(range(len(self.input_names)))
         if self.date_columns is None:
             detected = _NativeEncoder.detect_dates(batch, [_saved_scalar(marker) for marker in markers], self.seed)
             self.date_columns = {self.input_names[index]:format for index,format in detected}
-        dates,self._direct = _date_columns(self.date_columns, self.input_names, self._direct)
+        dates,self._direct = _date_columns(self.date_columns, self.input_names)
         order = _column_index(self.order, self.input_names, "order")
         stats = self.stats if self.stats is not None else _STATS_OFF
         agreement_sample_rows = len(X) if self.agreement_sample_rows is None else min(len(X), self.agreement_sample_rows)
@@ -165,17 +165,17 @@ class _Encoder:
             self.seed, y, y_class, order_column=order, agreement_sample_rows=agreement_sample_rows, detrend=self.detrend, **stats)
         self.trend = None if trend is None else (trend[0], trend[1], trend[2], np.asarray(trend[3]))
         self.fit_layout = tuple(np.asarray(part) for part in native.training_layout())
+        self._set_native(native, markers)
+        return np.asarray(ranked)
+
+    def _set_native(self, native, markers):
+        "Attach fitted native state and reconstruct its small Python display metadata."
+        self._native = native
         self.names,self._dates = tuple(native.logical_names),tuple((index,format,tuple(parts)) for index,format,parts in native.date_layout)
         self._bundles = tuple((name,tuple(indices),tuple(members)) for name,indices,members in native.bundle_layout)
         bundled = {index for _,indices,_ in self._bundles for index in indices}
         self._direct = [index for index in self._direct if index not in bundled]
         logical_markers = [markers[index] for index in self._direct]+[None]*len(self._bundles)+[np.nan]*(16*len(self._dates))
-        self._set_native(native, logical_markers)
-        return np.asarray(ranked)
-
-    def _set_native(self, native, logical_markers):
-        "Attach fitted native state and reconstruct its small Python display metadata."
-        self._native = native
         fitted,encoded_names = [],[]
         for col,(name,marker) in enumerate(zip(self.names, logical_markers)):
             numeric,all_int,had_missing,median_num,median_text,numeric_values,text_values,raw_encoded = self._native.metadata(col)
@@ -204,14 +204,8 @@ class _Encoder:
         date_spec = {names[index]:format for index,format in date_columns}
         result = cls(markers, date_columns=date_spec)
         result.input_names = names
-        result._direct = list(range(len(names)))
-        _,result._direct = _date_columns(date_spec, names, result._direct)
-        result.names,result._dates = tuple(native.logical_names),tuple((index,format,tuple(parts)) for index,format,parts in native.date_layout)
-        result._bundles = tuple((name,tuple(indices),tuple(members)) for name,indices,members in native.bundle_layout)
-        bundled = {index for _,indices,_ in result._bundles for index in indices}
-        result._direct = [index for index in result._direct if index not in bundled]
-        logical_markers = [markers[index] for index in result._direct]+[None]*len(result._bundles)+[np.nan]*(16*len(result._dates))
-        result._set_native(native, logical_markers)
+        _,result._direct = _date_columns(date_spec, names)
+        result._set_native(native, markers)
         return result
 
     def transform(self, X):

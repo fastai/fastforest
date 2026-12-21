@@ -213,15 +213,27 @@ def advisor_features(data, categorical=False, task=None, sweep_labels=None, para
         X.max_features = pd.to_numeric(X.max_features, errors="coerce").fillna(0.)
     return X
 
-def _prediction_loss(task, forest, encoded, target, classes=None):
-    if task == "classification":
-        probabilities = np.asarray(forest.predict_proba(encoded))
-        losses = np.square(probabilities).sum(axis=1)+1
-        known = target < probabilities.shape[1]
-        losses[known] -= 2*probabilities[np.arange(len(target))[known],target[known]]
-        return float(np.mean(losses))
-    residual = np.asarray(forest.predict(encoded))-target
-    return float(np.mean(np.square(residual, dtype=np.float64)))
+def _predict(task, forest, encoded):
+    return np.asarray(forest.predict_proba(encoded) if task == "classification" else forest.predict(encoded))
+
+def _prediction_loss(task, prediction, target):
+    if task == "regression": return float(np.mean(np.square(prediction-target, dtype=np.float64)))
+    losses = np.square(prediction).sum(axis=1)+1
+    known = target < prediction.shape[1]
+    losses[known] -= 2*prediction[np.arange(len(target))[known],target[known]]
+    return float(np.mean(losses))
+
+def _tree_means(forest):
+    return np.asarray(forest.tree_structures).mean(axis=0).tolist()
+
+def _oob_loss(task, forest, target, valid):
+    expected = target[np.asarray(forest.oob_indices)[valid]]
+    if task == "regression":
+        residual = np.asarray(forest.oob_prediction)[valid]-expected
+        return float(np.mean(np.square(residual, dtype=np.float64)))
+    probabilities = np.asarray(forest.oob_decision_function)[valid]
+    rows = np.arange(len(expected))
+    return float(np.mean(np.square(probabilities).sum(axis=1)-2*probabilities[rows,expected]+1))
 
 def _feature_metadata(encoder):
     "Summarize the bounded fitted schema for sweep meta-learning."
@@ -290,22 +302,16 @@ def screen(model, X, y, configs=None, trees=8, seed=None):
     if task == "classification": forests = _ClassifierForest.fit_batch(encoded, target, len(classes), layout, native_configs, oob_rows)
     else: forests = _Forest.fit_batch(encoded, target, layout, native_configs, oob_rows)
     batch_seconds = perf_counter()-started
-    results = []
-    for (label,changes,_),forest in zip(configs, forests):
-        counts,local = np.asarray(forest.oob_counts),np.asarray(forest.oob_indices)
-        valid = counts > 0
-        if task == "classification":
-            probabilities = np.asarray(forest.oob_decision_function)[valid]
-            expected = target[local[valid]]
-            loss = np.mean(np.square(probabilities).sum(axis=1)-2*probabilities[np.arange(len(expected)),expected]+1)
-        else:
-            residual = np.asarray(forest.oob_prediction)[valid]-target[local[valid]]
-            loss = np.mean(np.square(residual, dtype=np.float64))
-        train_loss = _prediction_loss(task, forest, training, target, classes if task == "classification" else None)
-        structures = np.asarray(forest.tree_structures)
-        results.append(ScreenResult(label, changes, float(loss), train_loss, float(valid.mean()), len(counts),
-            float(structures[:,0].mean()), float(structures[:,1].mean()), float(structures[:,2].mean())))
-    return ScreenReport(task, trees, pool_rows, batch_seconds, tuple(results), _feature_metadata(encoder))
+
+    def result(config, forest):
+        label,changes,_ = config
+        valid = np.asarray(forest.oob_counts) > 0
+        loss = _oob_loss(task, forest, target, valid)
+        train_loss = _prediction_loss(task, _predict(task, forest, training), target)
+        return ScreenResult(label, changes, loss, train_loss, float(valid.mean()), len(valid), *_tree_means(forest))
+
+    results = tuple(result(config, forest) for config,forest in zip(configs, forests))
+    return ScreenReport(task, trees, pool_rows, batch_seconds, results, _feature_metadata(encoder))
 
 def validate(model, X_train, y_train, X_valid, y_valid, configs=None, seed=None, trees=None, allow_unseen_classes=False):
     "Fit the same one-axis configurations and score train/validation data; `trees` overrides the ordinary resolved tree counts."
@@ -358,23 +364,14 @@ def validate(model, X_train, y_train, X_valid, y_valid, configs=None, seed=None,
             native_fit_seconds = perf_counter()-started
             batch_seconds += native_fit_seconds
             started = perf_counter()
-            if task == "classification":
-                prediction = np.asarray(forest.predict_proba(validation))
-                native_predict_seconds = perf_counter()-started
-                losses = np.square(prediction).sum(axis=1)+1
-                known = valid_target < prediction.shape[1]
-                losses[known] -= 2*prediction[np.arange(len(valid_target))[known],valid_target[known]]
-                validation_loss = float(np.mean(losses))
-            else:
-                prediction = np.asarray(forest.predict(validation))
-                native_predict_seconds = perf_counter()-started
-                validation_loss = float(np.mean(np.square(prediction-valid_target, dtype=np.float64)))
+            prediction = _predict(task, forest, validation)
+            native_predict_seconds = perf_counter()-started
+            validation_loss = _prediction_loss(task, prediction, valid_target)
             label,changes,_ = configs[index]
-            structures = np.asarray(forest.tree_structures)
             results[index] = ValidationResult(label, changes, validation_loss,
-                _prediction_loss(task, forest, training, target, classes), fit_preprocess_seconds+native_fit_seconds,
+                _prediction_loss(task, _predict(task, forest, training), target), fit_preprocess_seconds+native_fit_seconds,
                 predict_preprocess_seconds+native_predict_seconds, fitted_plan[0], pool_rows,
-                float(structures[:,0].mean()), float(structures[:,1].mean()), float(structures[:,2].mean()))
+                *_tree_means(forest))
     return ValidationReport(task, batch_seconds, tuple(results))
 
 def _read_csv(path):
@@ -396,7 +393,6 @@ def _display(metric, value):
     value = float(value)
     if metric.key == "rmse":
         text = f"{value:,.0f}" if abs(value) > 100 else f"{value:,.1f}" if abs(value) > 10 else f"{value:.2f}"
-    elif metric.key == "fit": text = f"{value:.2f}"
     elif metric.key in ("predict", "proba"): text = f"{value:.3f}"
     else: text = f"{value:.2f}"
     return text,float(text.replace(",", ""))
