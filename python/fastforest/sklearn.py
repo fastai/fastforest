@@ -20,7 +20,7 @@ def _clean_frame(df, markers, numeric=()):
     for name in numeric: result[name] = pd.to_numeric(result[name], errors="raise")
     return result
 
-def _schema(df, missing_values):
+def _schema(df, missing_values, max_levels):
     columns = list(df.columns)
     markers = _marker_map(columns, missing_values)
     cleaned = _clean_frame(df, markers)
@@ -34,7 +34,10 @@ def _schema(df, missing_values):
             else: numeric.append(name)
         elif pd.api.types.is_numeric_dtype(cleaned[name]): numeric.append(name)
         else: categorical.append(name)
-    return cleaned,markers,tuple(numeric),tuple(categorical)
+    cardinality = cleaned[categorical].nunique() if categorical else {}
+    low = tuple(name for name in categorical if cardinality[name] <= max_levels)
+    high = tuple(name for name in categorical if cardinality[name] > max_levels)
+    return markers,tuple(numeric),low,high
 
 def _adapter(markers, numeric):
     from sklearn.preprocessing import FunctionTransformer
@@ -57,18 +60,14 @@ def sklearn_preprocessor(df, missing_values=None, onehot_max=20, random_state=42
     from sklearn.preprocessing import OneHotEncoder
 
     if onehot_max < 1: raise ValueError("onehot_max must be positive")
-    cleaned,markers,numeric,categorical = _schema(df, missing_values)
-    cardinality = cleaned[list(categorical)].nunique() if categorical else {}
-    onehot = tuple(name for name in categorical if cardinality[name] <= onehot_max)
-    target = tuple(name for name in categorical if cardinality[name] > onehot_max)
+    markers,numeric,onehot,target = _schema(df, missing_values, onehot_max)
     transformers = []
     if numeric: transformers.append(("numeric", SimpleImputer(strategy="median"), numeric))
     if onehot: transformers.append(("onehot", OneHotEncoder(handle_unknown="ignore"), onehot))
     if target: transformers.append(("target", _target_encoder(random_state, target_type), target))
     if not transformers: raise ValueError("dataframe has no usable columns")
     columns = ColumnTransformer(transformers, verbose_feature_names_out=False)
-    steps = [_adapter(markers, numeric), columns]
-    return make_pipeline(*steps)
+    return make_pipeline(_adapter(markers, numeric), columns)
 
 def sklearn_hist_preprocessor(df, missing_values=None, native_max=255, random_state=42, target_type="continuous"):
     "Build sklearn's documented native/target preprocessing policy for HistGradientBoosting."
@@ -77,10 +76,7 @@ def sklearn_hist_preprocessor(df, missing_values=None, native_max=255, random_st
     from sklearn.preprocessing import OrdinalEncoder
 
     if native_max < 1: raise ValueError("native_max must be positive")
-    cleaned,markers,numeric,categorical = _schema(df, missing_values)
-    cardinality = cleaned[list(categorical)].nunique() if categorical else {}
-    native = tuple(name for name in categorical if cardinality[name] <= native_max)
-    target = tuple(name for name in categorical if cardinality[name] > native_max)
+    markers,numeric,native,target = _schema(df, missing_values, native_max)
     transformers = []
     if numeric: transformers.append(("numeric", "passthrough", numeric))
     if target: transformers.append(("target", _target_encoder(random_state, target_type), target))
@@ -89,5 +85,4 @@ def sklearn_hist_preprocessor(df, missing_values=None, native_max=255, random_st
         transformers.append(("categorical", encoder, native))
     if not transformers: raise ValueError("dataframe has no usable columns")
     columns = ColumnTransformer(transformers, verbose_feature_names_out=False).set_output(transform="pandas")
-    steps = [_adapter(markers, numeric), columns]
-    return make_pipeline(*steps),native
+    return make_pipeline(_adapter(markers, numeric), columns),native

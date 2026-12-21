@@ -4,7 +4,7 @@ import numpy as np,pandas as pd
 from fastcore.script import call_parse
 
 from fastforest.datasets import Dataset,_rows,load_data,split_indices
-from fastforest import FastForest,FastForestClassifier
+from fastforest import FastForest
 from fastforest.preprocessing import _Encoder
 from fastforest.tools import ADVISOR_PARAMS,advisor_features
 
@@ -81,22 +81,18 @@ def _relative_targets(rows):
     result.loc[regression] = np.sqrt(result.loc[regression])
     return result
 
-def _matrix(rows, meta=None, categorical=False, task=None, sweep_labels=None):
+def _matrix(rows, meta, categorical, task, sweep_labels):
     data = rows.copy() if meta is None else rows.merge(meta, on="dataset", validate="many_to_one")
     data["relative_quality"] = _relative_targets(data)
     return data,advisor_features(data, categorical, task, sweep_labels, ADVISOR_PARAMS)
 
-def _evaluate(data, X, categorical, selection_labels, seed=42):
+def _evaluate(data, X, encoding, labels, fit):
     predictions = np.empty(len(data), dtype=np.float32)
     evaluation_group = data.source_group if "source_group" in data else data.dataset.str.removesuffix("_grouped")
-    for task in data.task.unique():
-        task_rows = data.task == task
-        for group in evaluation_group[task_rows].unique():
-            valid = np.asarray(task_rows & (evaluation_group == group))
-            train = np.asarray(task_rows & (evaluation_group != group))
-            model = FastForest(seed=seed)
-            model.fit(X.loc[train], data.loc[train, "relative_quality"])
-            predictions[valid] = model.predict(X.loc[valid])
+    for group in evaluation_group.unique():
+        valid = evaluation_group == group
+        model = fit(X.loc[~valid], data.loc[~valid, "relative_quality"])
+        predictions[valid] = model.predict(X.loc[valid])
     columns = ["dataset", "task", "label", "relative_quality"]
     if "source_group" in data: columns.append("source_group")
     data = data[columns].copy()
@@ -104,15 +100,25 @@ def _evaluate(data, X, categorical, selection_labels, seed=42):
     data["predicted_quality"] = predictions
     selected = []
     for dataset,group in data.groupby("dataset", sort=False):
-        group = group[group.label.isin(selection_labels[data.loc[group.index[0], "task"]])]
+        group = group[group.label.isin(labels)]
         chosen = group.loc[group.predicted_quality.idxmin()]
         oracle = group.loc[group.relative_quality.idxmin()]
-        selected.append(dict(dataset=dataset, task=chosen.task, encoding="categorical" if categorical else "continuous",
+        selected.append(dict(dataset=dataset, task=chosen.task, encoding=encoding,
             evaluation_group=chosen.evaluation_group,
             selected=chosen.label, selected_relative=chosen.relative_quality, predicted_relative=chosen.predicted_quality,
             oracle=oracle.label, oracle_relative=oracle.relative_quality, regret=chosen.relative_quality-oracle.relative_quality,
             exact=chosen.label == oracle.label))
     return data,pd.DataFrame(selected)
+
+def _summary(task, encoding, predicted, selected):
+    correlations = [rows.relative_quality.corr(rows.predicted_quality, method="spearman")
+                    for _,rows in predicted.groupby("dataset")]
+    return dict(task=task, encoding=encoding, datasets=len(selected),
+        evaluation_groups=selected.evaluation_group.nunique(), exact=int(selected.exact.sum()),
+        mean_selected=selected.selected_relative.mean(), mean_oracle=selected.oracle_relative.mean(),
+        mean_regret=selected.regret.mean(), improved=int((selected.selected_relative < 1).sum()),
+        prediction_mae=np.mean(np.abs(predicted.relative_quality-predicted.predicted_quality)),
+        mean_rank_correlation=np.nanmean(correlations))
 
 @call_parse
 def main(
@@ -143,50 +149,28 @@ def main(
     output = resolve(output_dir)
     output.mkdir(parents=True, exist_ok=True)
     pd.DataFrame({"source_group":sorted(exclusions)}).to_csv(output/"held_out.csv", index=False)
-    if quick:
-        matrices,summaries = [],[]
-        for task in ("regression", "classification"):
-            task_rows = rows[rows.task == task].reset_index(drop=True)
-            data,X = _matrix(task_rows, meta, False, task, None)
-            model = FastForest(seed=seed, n_trees=trees).fit(X, data.relative_quality)
-            model.save(output/f"{task}_continuous.ffm")
-            matrices.append(pd.concat([data[["dataset", "task", "label", "relative_quality"]].reset_index(drop=True),
-                X.reset_index(drop=True)], axis=1))
-            summaries.append(dict(task=task, encoding="continuous", context_vectors=False, datasets=data.dataset.nunique()))
-        pd.concat(matrices, ignore_index=True).to_csv(output/"features_continuous.csv", index=False)
-        summary = pd.DataFrame(summaries)
-        summary.to_csv(output/"summary.csv", index=False)
-        print(summary.to_string(index=False))
-        print(f"saved advisor artifacts to {output}")
-        return
+    def fit(X, y): return FastForest(seed=seed, n_trees=trees).fit(X, y)
+
     summaries = []
-    for categorical in (False,True):
+    for categorical in (False,) if quick else (False, True):
         encoding = "categorical" if categorical else "continuous"
         matrices,predictions,selections = [],[],[]
-        for task in ("regression", "classification"):
+        for task,labels in sweep_labels.items():
             task_rows = rows[rows.task == task].reset_index(drop=True)
-            data,X = _matrix(task_rows, meta, categorical, task, sweep_labels[task])
-            matrices.append(pd.concat([data[["dataset", "task", "label", "relative_quality"]].reset_index(drop=True),
-                X.reset_index(drop=True)], axis=1))
-            predicted,selected = _evaluate(data, X, categorical, sweep_labels, seed)
-            predictions.append(predicted)
-            selections.append(selected)
-            group = selected
-            task_predictions = predicted
-            correlations = [candidate.relative_quality.corr(candidate.predicted_quality, method="spearman")
-                for _,candidate in task_predictions.groupby("dataset")]
-            summaries.append(dict(task=task, encoding=encoding, datasets=len(group),
-                evaluation_groups=group.evaluation_group.nunique(), exact=int(group.exact.sum()),
-                mean_selected=group.selected_relative.mean(), mean_oracle=group.oracle_relative.mean(),
-                mean_regret=group.regret.mean(), improved=int((group.selected_relative < 1).sum()),
-                prediction_mae=np.mean(np.abs(task_predictions.relative_quality-task_predictions.predicted_quality)),
-                mean_rank_correlation=np.nanmean(correlations)))
-            model = FastForest(seed=seed)
-            model.fit(X, data.relative_quality)
-            model.save(output/f"{task}_{encoding}.ffm")
+            data,X = _matrix(task_rows, meta, categorical, task, None if quick else labels)
+            matrices.append(pd.concat([data[["dataset", "task", "label", "relative_quality"]], X], axis=1))
+            if quick:
+                summaries.append(dict(task=task, encoding=encoding, context_vectors=False, datasets=data.dataset.nunique()))
+            else:
+                predicted,selected = _evaluate(data, X, encoding, labels, fit)
+                predictions.append(predicted)
+                selections.append(selected)
+                summaries.append(_summary(task, encoding, predicted, selected))
+            fit(X, data.relative_quality).save(output/f"{task}_{encoding}.ffm")
         pd.concat(matrices, ignore_index=True).to_csv(output/f"features_{encoding}.csv", index=False)
-        pd.concat(predictions, ignore_index=True).to_csv(output/f"predictions_{encoding}.csv", index=False)
-        pd.concat(selections, ignore_index=True).to_csv(output/f"selection_{encoding}.csv", index=False)
+        if not quick:
+            pd.concat(predictions, ignore_index=True).to_csv(output/f"predictions_{encoding}.csv", index=False)
+            pd.concat(selections, ignore_index=True).to_csv(output/f"selection_{encoding}.csv", index=False)
     summary = pd.DataFrame(summaries)
     summary.to_csv(output/"summary.csv", index=False)
     print(summary.to_string(index=False, float_format=lambda value:f"{value:.4f}"))

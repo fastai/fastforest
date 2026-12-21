@@ -7,10 +7,9 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
-use fastforest::detect_dates;
 use fastforest::{
     ClassifierForest, Config, Encoder, EncoderOptions, Encoding, Forest, ForestError, MaxFeatures, ModelMetadata, Projections, SavedModel, SavedValue,
-    StatContext, StatTarget, plan_fit, resolve_replacement,
+    StatContext, StatTarget, detect_dates, plan_fit, resolve_replacement,
 };
 const PREDICTION_BLOCK_BYTES: usize = 64 << 20;
 

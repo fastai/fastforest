@@ -4,7 +4,7 @@ import numpy as np
 
 from .preprocessing import _markers,_missing_mask,_table,_take_rows
 
-def _data(X, feature_names=None):
+def _data(X, feature_names):
     values,names = _table(X)
     if feature_names is not None: names = tuple(str(name) for name in feature_names)
     if len(names) != values.shape[1]: raise ValueError("feature_names must have one name per column")
@@ -34,7 +34,7 @@ def _groups(features, names):
         if not isinstance(features, dict): labels.append(" + ".join(names[i] for i in idx))
     return [str(label) for label in labels],groups
 
-def _sample(X, y=None, n_samples=None, seed=42):
+def _sample(X, n_samples, seed, y=None):
     if n_samples is None or n_samples < 0 or n_samples >= len(X): return (X,y) if y is not None else X
     idx = np.random.default_rng(seed).choice(len(X), n_samples, replace=False)
     return (_take_rows(X, idx),_take_rows(y, idx)) if y is not None else _take_rows(X, idx)
@@ -215,7 +215,7 @@ class FeatureDependence:
 
 def permutation_importance(model, X, y, features=None, n_repeats=5, n_samples=5000, metric="r2", seed=42, feature_names=None):
     "Measure validation-set importance by permuting individual or grouped features."
-    X,y = _sample(X, y, n_samples, seed)
+    X,y = _sample(X, n_samples, seed, y)
     X,names = _data(X, feature_names)
     y = np.asarray(y)
     if len(y) != len(X): raise ValueError("X and y must contain the same number of rows")
@@ -236,13 +236,13 @@ def drop_column_importance(model, X_train, y_train, X_valid=None, y_valid=None, 
     feature_names=None, n_train_samples=40_000, n_valid_samples=5000):
     "Measure importance by retraining after dropping each feature or feature group."
     if (X_valid is None) != (y_valid is None): raise ValueError("X_valid and y_valid must be provided together")
-    X_train,y_train = _sample(X_train, y_train, n_train_samples, seed)
+    X_train,y_train = _sample(X_train, n_train_samples, seed, y_train)
     X_train,names = _data(X_train, feature_names)
     y_train = np.asarray(y_train)
     if len(y_train) != len(X_train): raise ValueError("X_train and y_train must contain the same number of rows")
-    if X_valid is None: X_valid,y_valid = _sample(X_train, y_train, n_valid_samples, seed+1)
+    if X_valid is None: X_valid,y_valid = _sample(X_train, n_valid_samples, seed+1, y_train)
     else:
-        X_valid,y_valid = _sample(X_valid, y_valid, n_valid_samples, seed+1)
+        X_valid,y_valid = _sample(X_valid, n_valid_samples, seed+1, y_valid)
         X_valid,_ = _data(X_valid, names)
     y_valid = np.asarray(y_valid)
     if len(y_valid) != len(X_valid): raise ValueError("X_valid and y_valid must contain the same number of rows")
@@ -264,63 +264,57 @@ def drop_column_importance(model, X_train, y_train, X_valid=None, y_valid=None, 
     values = np.asarray(values)
     return Importance(tuple(labels), values, np.zeros_like(values), float(baseline), "drop-column")
 
+def _categorical_pdp(model, X, label, indices, grid, include_none=False):
+    levels = (None,*indices) if include_none else indices
+    individual = np.empty((len(X), len(levels)))
+    for j,active in enumerate(levels):
+        changed = X.copy()
+        changed[:,indices] = 0
+        if active is not None: changed[:,active] = 1
+        individual[:,j] = model.predict(changed)
+    return PartialDependence((label,), (grid,), individual.mean(axis=0), individual)
+
+def _pdp_grid(model, X, i, grid_points):
+    column = X[:,i]
+    all_int = False
+    if hasattr(model, "_encoder") and i in model._encoder._direct:
+        schema = model._encoder.columns[model._encoder._direct.index(i)]
+        column = column[~_missing_mask(column, schema.marker)]
+        all_int = schema.all_int
+    try:
+        column = np.asarray(column, dtype=np.float32)
+        if not np.isfinite(column).all(): raise ValueError
+    except (TypeError, ValueError): column = np.asarray(column, dtype=str)
+    unique = np.unique(column)
+    if len(unique) <= grid_points: grid = unique
+    elif all_int or not np.issubdtype(column.dtype, np.number): grid = unique[np.linspace(0, len(unique)-1, grid_points).astype(int)]
+    else: grid = np.unique(np.quantile(column, np.linspace(0, 1, grid_points)))
+    return grid.astype(np.int64) if all_int else grid
+
 def partial_dependence(model, X, features, grid_points=20, n_samples=500, seed=42, feature_names=None):
     "Compute one-feature PDP/ICE data or a two-feature partial-dependence surface."
     X = _sample(X, n_samples=n_samples, seed=seed)
     X,names = _data(X, feature_names)
-    sample = X
-    if hasattr(model, "_encoder") and isinstance(features, str):
-        bundle = next(((indices,members) for name,indices,members in model._encoder._bundles if name == features), None)
-        if bundle is not None:
-            idx,members = bundle
-            individual = np.empty((len(sample), len(idx)+1))
-            for j in range(len(idx)+1):
-                changed = sample.copy()
-                changed[:,idx] = 0
-                if j: changed[:,idx[j-1]] = 1
-                individual[:,j] = model.predict(changed)
-            grid = np.asarray(("(none)",*members), dtype=object)
-            return PartialDependence((features,), (grid,), individual.mean(axis=0), individual)
+    if isinstance(features, str) and hasattr(model, "_encoder"):
+        for name,indices,members in model._encoder._bundles:
+            if name == features:
+                grid = np.asarray(("(none)",*members), dtype=object)
+                return _categorical_pdp(model, X, features, indices, grid, include_none=True)
     if isinstance(features, dict):
         if len(features) != 1: raise ValueError("categorical partial dependence requires one named feature group")
         label,selectors = next(iter(features.items()))
         if isinstance(selectors, (str, int, np.integer)): selectors = [selectors]
         idx = tuple(_index(feature, names) for feature in selectors)
         if not idx: raise ValueError("categorical feature groups cannot be empty")
-        individual = np.empty((len(sample), len(idx)))
-        for j,active in enumerate(idx):
-            changed = sample.copy()
-            changed[:,idx] = 0
-            changed[:,active] = 1
-            individual[:,j] = model.predict(changed)
-        return PartialDependence((str(label),), (np.asarray(names)[np.asarray(idx)],), individual.mean(axis=0), individual)
+        return _categorical_pdp(model, X, str(label), idx, np.asarray(names)[list(idx)])
     if isinstance(features, (str, int, np.integer)): features = [features]
     idx = tuple(_index(feature, names) for feature in features)
     if len(idx) not in (1, 2): raise ValueError("partial dependence requires one or two features")
-    grids = []
-    for i in idx:
-        column = X[:,i]
-        all_int = False
-        if hasattr(model, "_encoder") and i in model._encoder._direct:
-            schema = model._encoder.columns[model._encoder._direct.index(i)]
-            column = column[~_missing_mask(column, schema.marker)]
-            all_int = schema.all_int
-        try:
-            column = np.asarray(column, dtype=np.float32)
-            if not np.isfinite(column).all(): raise ValueError
-        except (TypeError, ValueError): column = np.asarray(column, dtype=str)
-        unique = np.unique(column)
-        if len(unique) <= grid_points: grid = unique
-        elif all_int: grid = unique[np.linspace(0, len(unique)-1, grid_points).astype(int)]
-        elif np.issubdtype(column.dtype, np.number): grid = np.unique(np.quantile(column, np.linspace(0, 1, grid_points)))
-        else: grid = unique[np.linspace(0, len(unique)-1, grid_points).astype(int)]
-        if all_int: grid = grid.astype(np.int64)
-        grids.append(grid)
-    grids = tuple(grids)
+    grids = tuple(_pdp_grid(model, X, i, grid_points) for i in idx)
     if len(idx) == 1:
-        individual = np.empty((len(sample), len(grids[0])))
+        individual = np.empty((len(X), len(grids[0])))
         for j,value in enumerate(grids[0]):
-            changed = sample.copy()
+            changed = X.copy()
             changed[:,idx[0]] = value
             individual[:,j] = model.predict(changed)
         average = individual.mean(axis=0)
@@ -329,7 +323,7 @@ def partial_dependence(model, X, features, grid_points=20, n_samples=500, seed=4
         average = np.empty((len(grids[0]), len(grids[1])))
         for i,left in enumerate(grids[0]):
             for j,right in enumerate(grids[1]):
-                changed = sample.copy()
+                changed = X.copy()
                 changed[:,idx[0]],changed[:,idx[1]] = left,right
                 average[i,j] = model.predict(changed).mean()
     return PartialDependence(tuple(names[i] for i in idx), grids, average, individual)
