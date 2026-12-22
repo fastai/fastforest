@@ -233,6 +233,7 @@ macro_rules! dictionary_arrow_column {
 
 fn arrow_column(array: &dyn Array, marker: &SavedValue) -> Result<RawColumn, ForestError> {
     let column = match array.data_type() {
+        DataType::Null => RawColumn::Numeric(vec![None; array.len()]),
         DataType::Float32 => numeric_arrow_column!(array, marker, Float32Array),
         DataType::Float64 => numeric_arrow_column!(array, marker, Float64Array),
         DataType::Int8 => numeric_arrow_column!(array, marker, Int8Array),

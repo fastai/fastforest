@@ -230,10 +230,13 @@ Each candidate configuration becomes one advisor row. Inputs include raw dataset
 
 At README benchmark time, `compare` with the `AutoForest` and `Autogrow` models records an `AutoForest` row with the ordinary adaptive tree count and an `autogrow` row capped at 192 trees; a row is kept only when the fitted model differs from the base `FastForest` (sizing active, or accepted tree growth). Sample sizing and every attempted tree batch are included in fit time. Ordinary `FastForest.fit` continues to use documented defaults without automatic sizing.
 
-Rebuild the held-out advisor from the large sweep with:
+Both sweep commands save the fitted schema and target summaries in each result. The advisor reads those columns rather than loading the datasets again. For a continuous model without held-out evaluation, use `python tools/sweep_advisor.py --results meta/meta_combined_fixed/all.csv --quick`.
+
+Held-out evaluation requires all eight comparison labels per task. The historical 24-configuration sweep lacks several of them. The regression menu includes `split_prior_rows=3`, so use a different baseline to record that trial. For example, with these four AMLB datasets cached:
 
 ```bash
-python tools/sweep_advisor.py --results meta/meta_benchmark/all.csv --output-dir meta/meta_advisor
+python tools/meta_benchmark.py --split-prior-rows 1 --task-names amlb_car,amlb_wine_quality_white,amlb_boston,amlb_abalone --output-dir meta/advisor_sweep
+python tools/sweep_advisor.py --results meta/advisor_sweep/all.csv --output-dir meta/advisor_sweep/evaluation
 ```
 
 After changing `STANDARD_LEVELS`, defaults, or `_ADVISOR_COMPARISONS`, do not assume existing artifacts describe the new setup. Inspect the resolved parameters stored in the raw rows, collect only newly required configurations where practical, then rebuild the filtered advisor matrices and models. The next full meta-dataset should use the current defaults and add randomly sampled combinations of the supported hyperparameter levels, rather than containing only baseline-plus-one-axis sweeps.

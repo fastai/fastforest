@@ -1,31 +1,24 @@
 import hashlib,json,multiprocessing as mp
-import os,re,signal,traceback
+import os,traceback
 from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np,pandas as pd
 from fastcore.script import call_parse
-import pyarrow.parquet as pq
 
 from fastforest import FastForest,FastForestClassifier
-from fastforest.datasets import beyond_manifest
-from fastforest.tools import FOREST_PARAMS,forest_suite,screen,validate
-
-def _slug(name): return re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_")
+from fastforest.bench import _stop
+from fastforest.datasets import amlb_slug,beyond_manifest,valid_parquet
+from fastforest.tools import forest_params,forest_suite,screen,sweep_rows,validate
 
 def amlb_manifest(path, data_home):
     "Load downloaded, non-overlapping AMLB datasets."
     tasks = pd.read_csv(path)
-    tasks["dataset"] = "amlb_"+tasks.name.map(_slug)
+    tasks["data_path"] = tasks.name.map(amlb_slug)
+    tasks["dataset"] = "amlb_"+tasks.data_path
     tasks["source_group"] = tasks.dataset
     tasks["collection"] = "amlb"
-    tasks["data_path"] = tasks.name.map(_slug)
-    def downloaded(name):
-        path = Path(data_home)/"amlb"/name/"data.pq"
-        if not path.exists() or not path.stat().st_size: return False
-        try: pq.ParquetFile(path); return True
-        except Exception: return False
-    available = tasks.data_path.map(downloaded)
+    available = tasks.data_path.map(lambda name: valid_parquet(Path(data_home)/"amlb"/name/"data.pq"))
     return tasks[available].reset_index(drop=True)
 
 def _date_columns(X):
@@ -36,19 +29,6 @@ def _date_columns(X):
     X = X.copy()
     for name,format in dates.items(): X[name] = X[name].dt.strftime(format)
     return X,dates
-
-def _target_metadata(y, task):
-    y = np.asarray(y)
-    if task == "classification":
-        _,counts = np.unique(y, return_counts=True)
-        probabilities = counts/counts.sum()
-        return dict(n_classes=len(counts), output_dimensions=max(1,len(counts)-1),
-            majority_fraction=float(probabilities.max()), minority_fraction=float(probabilities.min()),
-            target_entropy=float(-(probabilities*np.log(probabilities)).sum()), target_mean=0., target_std=0.,
-            target_unique_fraction=len(counts)/len(y))
-    values = np.asarray(y, dtype=np.float64)
-    return dict(n_classes=1, output_dimensions=1, majority_fraction=1., minority_fraction=1., target_entropy=0.,
-        target_mean=float(values.mean()), target_std=float(values.std()), target_unique_fraction=len(np.unique(values))/len(values))
 
 def _split(rows, seed):
     indices = np.random.default_rng(seed).permutation(rows)
@@ -96,16 +76,13 @@ def _joint_suite(model, count, seed, dataset):
     paired = [(bootstrap_max,max_node_samples) for bootstrap_max in levels["bootstrap_max"] for max_node_samples in levels["max_node_samples"]]
     rng.shuffle(paired)
     names = tuple(name for name in alternatives if name not in ("bootstrap_max", "max_node_samples"))
-    result,seen = [],set()
+    result = []
     for bootstrap_max,max_node_samples in paired[:count]:
         changes = {"bootstrap_max":bootstrap_max, "max_node_samples":max_node_samples}
         changes = {name:value for name,value in changes.items() if value != base[name]}
         selected = rng.choice(names, size=max(0,int(rng.integers(2,6))-len(changes)), replace=False)
         changes.update({name:alternatives[name][rng.integers(len(alternatives[name]))] for name in selected})
-        params = {name:changes.get(name, base[name]) for name in FOREST_PARAMS}
-        key = tuple(params[name] for name in FOREST_PARAMS)
-        if key in seen: raise RuntimeError("duplicate random joint configuration")
-        seen.add(key)
+        params = {name:changes.get(name, base[name]) for name in forest_params(model)}
         result.append((f"joint_{len(result)+1:02d}", changes, params))
     if count > len(paired): raise ValueError(f"joint_configs cannot exceed {len(paired)}")
     return result
@@ -123,37 +100,14 @@ def _worker(send, task, data_home, screen_trees, seed, suite_kind, joint_configs
         model = cls(seed=seed, date_columns=dates, allow_new_missing=True, order=order, **defaults)
         if suite_kind == "marginal": suite = forest_suite(model)
         elif suite_kind == "joint": suite = _joint_suite(model, joint_configs, seed, task["dataset"])
-        else:
-            params = model.get_params()
-            suite = [("defaults", {}, {name:params[name] for name in FOREST_PARAMS})]
+        else: suite = forest_suite(model, {})
         screened = screen(model, X_train, y_train, suite, screen_trees, seed)
         validated = validate(model, X_train, y_train, X_valid, y_valid, suite, seed, allow_unseen_classes=True)
-        target_meta = _target_metadata(y_train, task["task"])
-        base = dict(task, rows=len(X), features=X.shape[1], train_rows=len(train_idx), validation_rows=len(valid_idx),
-            validation_split=validation_split, screen_trees=screen_trees, ordered=ordered, order_column=order,
-            **screened.feature_metadata, **target_meta)
-        rows = []
-        for screen_result,validation_result,(label,_,params) in zip(screened.results, validated.results, suite):
-            score_params = ({"class_weight_power":model.class_weight_power} if classification
-                else {"split_prior_rows":model.split_prior_rows})
-            rows.append(dict(base, loss="brier" if task["task"] == "classification" else "mse", label=label,
-                screen_oob_loss=screen_result.oob_loss, screen_train_loss=screen_result.train_loss,
-                screen_coverage=screen_result.coverage, screen_evaluated_rows=screen_result.evaluated_rows,
-                screen_nodes_mean=screen_result.nodes_mean, screen_leaves_mean=screen_result.leaves_mean,
-                screen_depth_mean=screen_result.depth_mean, full_trees=validation_result.trees,
-                full_validation_loss=validation_result.validation_loss, full_train_loss=validation_result.train_loss,
-                full_fit_seconds=validation_result.fit_seconds, full_predict_seconds=validation_result.predict_seconds,
-                full_pool_rows=validation_result.pool_rows, full_nodes_mean=validation_result.nodes_mean,
-                full_leaves_mean=validation_result.leaves_mean, full_depth_mean=validation_result.depth_mean, **score_params, **params))
-        send.send((True,rows))
+        metadata = dict(task, rows=len(X), features=X.shape[1], train_rows=len(train_idx), validation_rows=len(valid_idx),
+            validation_split=validation_split, ordered=ordered, order_column=order)
+        send.send((True,sweep_rows(suite, screened, validated, metadata)))
     except Exception: send.send((False,traceback.format_exc()))
     finally: send.close()
-
-def _stop(process):
-    try: os.killpg(process.pid, signal.SIGTERM)
-    except (AttributeError,ProcessLookupError): process.terminate()
-    process.join(5)
-    if process.is_alive(): process.kill()
 
 def run_task(task, data_home, screen_trees, seed, timeout, suite_kind="marginal", joint_configs=20, model_params=None, ordered=False):
     context = mp.get_context("spawn")
@@ -215,7 +169,7 @@ def _combined(results_dir, output):
     if not files: return 0
     rows = pd.concat((pd.read_csv(path) for path in files), ignore_index=True)
     rows.to_csv(output, index=False)
-    return len(rows)
+    return len(files)
 
 def _read_slow(path):
     if not path.exists(): return set()
@@ -259,34 +213,30 @@ def main(
     if max_features is not None: model_params["max_features"] = max_features if max_features == "sqrt" else float(max_features)
     if joint_configs < 1: raise ValueError("joint_configs must be positive")
     root = Path(__file__).parents[1]
-    def resolve(path):
-        path = Path(path)
-        return path if path.is_absolute() else root/path
-    output,data_home = resolve(output_dir),resolve(data_home)
-    slow_path = output/"slow.csv" if slow_csv is None else resolve(slow_csv)
-    output.mkdir(parents=True, exist_ok=True)
+    output,data_home = root/output_dir,root/data_home
+    slow_path = output/"slow.csv" if slow_csv is None else root/slow_csv
     results_dir = output/"results"
-    results_dir.mkdir(exist_ok=True)
-    tasks = pd.concat([beyond_manifest(resolve(metadata_csv), include_text),amlb_manifest(resolve(amlb_csv), data_home)], ignore_index=True, sort=False)
+    results_dir.mkdir(parents=True, exist_ok=True)
+    tasks = pd.concat([beyond_manifest(root/metadata_csv, include_text),amlb_manifest(root/amlb_csv, data_home)], ignore_index=True, sort=False)
     if ordered: tasks = tasks[(tasks.collection == "beyondarena") & (tasks.task_type == "temporal")]
     if task_names:
         selected = {name.strip() for name in task_names.split(",") if name.strip()}
         tasks = tasks[tasks.dataset.isin(selected)]
     tasks.to_csv(output/"manifest.csv", index=False)
     slow = _read_slow(slow_path)
-    pending = [row for _,row in tasks.iterrows() if not (results_dir/f"{row.dataset}.csv").exists() and (include_slow or row.dataset not in slow)]
+    done = {p.stem for p in results_dir.glob("*.csv")}
+    pending = tasks[~tasks.dataset.isin(done if include_slow else done|slow)].to_dict("records")
     if limit is not None: pending = pending[:limit]
     failures = []
     print(f"{len(tasks)} tasks · {len(pending)} pending · {len(slow)} slow", flush=True)
-    for number,row in enumerate(pending, 1):
-        name = row.dataset
-        print(f"[{number}/{len(pending)}] {name} ({row.task}, {int(row.rows)}×{int(row.features)})", flush=True)
-        task = row.to_dict()
+    for number,task in enumerate(pending, 1):
+        name = task["dataset"]
+        print(f"[{number}/{len(pending)}] {name} ({task['task']}, {int(task['rows'])}×{int(task['features'])})", flush=True)
         try:
             result = run_task(task, data_home, screen_trees, seed, task_timeout, suite_kind, joint_configs, model_params, ordered)
             pd.DataFrame(result).to_csv(results_dir/f"{name}.csv", index=False)
             total = _combined(results_dir, output/"all.csv")
-            print(f"  complete · {len(list(results_dir.glob('*.csv')))} datasets in combined output", flush=True)
+            print(f"  complete · {total} datasets in combined output", flush=True)
         except Exception as error:
             failures.append(dict(dataset=name, error=str(error)))
             if isinstance(error,TimeoutError):
@@ -295,4 +245,4 @@ def main(
             print(f"  failed · {error}", flush=True)
     pd.DataFrame(failures, columns=["dataset","error"]).to_csv(output/"failures.csv", index=False)
     total = _combined(results_dir, output/"all.csv")
-    print(f"finished · {len(list(results_dir.glob('*.csv')))} complete · {len(failures)} failed", flush=True)
+    print(f"finished · {total} complete · {len(failures)} failed", flush=True)

@@ -42,9 +42,9 @@ def _arrow_batch(X, expected_names=None):
         if names != expected_names: raise ValueError("prediction columns must match training columns")
     return batch,names
 
-def _table(X, expected_names=None):
-    batch,names = _arrow_batch(X, expected_names)
-    return batch.to_pandas().to_numpy(dtype=object),names
+def _values(batch):
+    "Keep Arrow nulls as None, distinct from floating-point NaNs."
+    return np.asarray([column.to_pylist() for column in batch.columns], dtype=object).T
 
 def _take_rows(X, indices):
     if indices is None: return X
@@ -57,13 +57,8 @@ def _is_nan(value):
     except TypeError: return False
 
 def _missing_mask(values, marker):
-    values = np.asarray(values)
-    if marker is None: return values == None
-    if _is_nan(marker):
-        if values.dtype.kind in "biufc": return np.isnan(values)
-        return np.fromiter((_is_nan(value) for value in values), bool, len(values))
-    if marker == "" and values.dtype.kind in "biufc": return np.zeros(len(values), dtype=bool)
-    return np.asarray(values == marker, dtype=bool)
+    if _is_nan(marker): return np.fromiter((v is None or _is_nan(v) for v in values), bool, len(values))
+    return (values == None) | (values == marker)
 
 def _markers(spec, names):
     result = [""]*len(names)
@@ -105,14 +100,6 @@ def _column_index(selector, names, kind):
     if index < 0 or index >= len(names): raise ValueError(f"{kind} column {selector!r} is out of range")
     return index
 
-def _numeric(values, name):
-    try: result = np.asarray(values, dtype=np.float32)
-    except (TypeError, ValueError): return None
-    if not np.isfinite(result).all(): raise ValueError(f"column {name!r} contains a non-finite numeric value")
-    return result
-
-def _strings(values): return np.asarray(values, dtype=str)
-
 @dataclass
 class _Column:
     name: str
@@ -123,21 +110,6 @@ class _Column:
     median: object
     had_missing: bool
     encoded: tuple
-
-    def canonical(self, raw, missing, inference=False):
-        if inference and missing.any() and not self.had_missing:
-            row = int(np.flatnonzero(missing)[0])
-            raise ValueError(f"column {self.name!r} has a missing value at row {row}, but had none during training")
-        observed = raw[~missing] if missing.any() else raw
-        if self.numeric:
-            values = _numeric(observed, self.name)
-            if values is None: raise ValueError(f"column {self.name!r} was numeric during training")
-        else: values = _strings(observed)
-        if not missing.any(): return values
-        result = np.empty(len(raw), dtype=np.float32 if self.numeric else self.values.dtype)
-        result[~missing] = values
-        if missing.any(): result[missing] = self.median
-        return result
 
 _ENCODING_KINDS = {0:"ordered", 1:"stat", 2:"count"}
 _STATS_OFF = dict(target_statistics=False, min_rows_per_level=20, min_stat_agreement=.75, stat_components=1, frequency=False, natural_sort=True)
@@ -222,7 +194,7 @@ class _Encoder:
 
     def display(self, X):
         batch,_ = _arrow_batch(X, self.input_names)
-        source = batch.to_pandas().to_numpy(dtype=object)
+        source = _values(batch)
         logical = [source[:,index] for index in self._direct]
         markers = _markers(self.missing_values, self.input_names)
         for _,indices,members in self._bundles:
@@ -232,7 +204,7 @@ class _Encoder:
                 raw = source[:,index]
                 missing = _missing_mask(raw, markers[index])
                 unknown |= missing
-                active = ~missing & (np.asarray(raw, dtype=object) == 1)
+                active = ~missing & (raw == 1)
                 bundled[active] = member
             bundled[(bundled == "(none)") & unknown] = None
             logical.append(bundled)
@@ -243,7 +215,7 @@ class _Encoder:
             missing = _missing_mask(raw, column.marker)
             if not len(column.values): result[:,col] = raw
             else:
-                displayed = column.canonical(raw, missing)[~missing]
+                displayed = raw[~missing].astype(np.float32 if column.numeric else str)
                 result[~missing,col] = displayed.astype(np.int64) if column.all_int else displayed
                 result[missing,col] = raw[missing]
         return result
@@ -257,4 +229,5 @@ class _Encoder:
     def analysis_groups(self):
         groups = [(self.names[i], [raw]) for i,raw in enumerate(self._direct)]
         groups += [(name, indices) for name,indices,_ in self._bundles]
+        groups += [(self.input_names[i], [i]) for i,_,_ in self._dates]
         return dict(groups)

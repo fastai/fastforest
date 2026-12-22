@@ -1,23 +1,25 @@
 from dataclasses import dataclass
 
 import numpy as np
+import pyarrow.compute as pc
 
-from .preprocessing import _markers,_missing_mask,_table,_take_rows
+from .preprocessing import _arrow_batch,_column_index,_date_columns,_markers,_missing_mask,_take_rows,_values
 
-def _data(X, feature_names):
-    values,names = _table(X)
-    if feature_names is not None: names = tuple(str(name) for name in feature_names)
-    if len(names) != values.shape[1]: raise ValueError("feature_names must have one name per column")
+def _names(names, feature_names):
+    if feature_names is None: return names
+    size = len(names)
+    names = tuple(map(str,feature_names))
+    if len(names) != size: raise ValueError("feature_names must have one name per column")
     if len(set(names)) != len(names): raise ValueError("feature_names must be unique")
-    return np.ascontiguousarray(values),names
+    return names
 
-def _index(feature, names):
-    if isinstance(feature, str):
-        if feature not in names: raise ValueError(f"unknown feature {feature!r}")
-        return names.index(feature)
-    feature = int(feature)
-    if feature < 0 or feature >= len(names): raise ValueError(f"feature index {feature} is out of range")
-    return feature
+def _data(X, feature_names, model=None):
+    batch,names = _arrow_batch(X, model._encoder.input_names if hasattr(model, "_encoder") else None)
+    return _values(batch),_names(names, feature_names)
+
+def _indices(features, names):
+    if isinstance(features, (str, int, np.integer)): features = [features]
+    return tuple(_column_index(feature, names, "feature") for feature in features)
 
 def _groups(features, names):
     if features is None: return list(names),[(i,) for i in range(len(names))]
@@ -27,14 +29,14 @@ def _groups(features, names):
         labels,items = [],features
     groups = []
     for item in items:
-        if isinstance(item, (str, int, np.integer)): item = [item]
-        idx = tuple(_index(feature, names) for feature in item)
+        idx = _indices(item, names)
         if not idx: raise ValueError("feature groups cannot be empty")
         groups.append(idx)
         if not isinstance(features, dict): labels.append(" + ".join(names[i] for i in idx))
     return [str(label) for label in labels],groups
 
 def _sample(X, n_samples, seed, y=None):
+    if y is not None and len(X) != len(y): raise ValueError("X and y must contain the same number of rows")
     if n_samples is None or n_samples < 0 or n_samples >= len(X): return (X,y) if y is not None else X
     idx = np.random.default_rng(seed).choice(len(X), n_samples, replace=False)
     return (_take_rows(X, idx),_take_rows(y, idx)) if y is not None else _take_rows(X, idx)
@@ -216,9 +218,8 @@ class FeatureDependence:
 def permutation_importance(model, X, y, features=None, n_repeats=5, n_samples=5000, metric="r2", seed=42, feature_names=None):
     "Measure validation-set importance by permuting individual or grouped features."
     X,y = _sample(X, n_samples, seed, y)
-    X,names = _data(X, feature_names)
+    X,names = _data(X, feature_names, model)
     y = np.asarray(y)
-    if len(y) != len(X): raise ValueError("X and y must contain the same number of rows")
     if n_repeats < 1: raise ValueError("n_repeats must be at least 1")
     labels,groups = _groups(features, names)
     score = _metric(metric)
@@ -237,41 +238,36 @@ def drop_column_importance(model, X_train, y_train, X_valid=None, y_valid=None, 
     "Measure importance by retraining after dropping each feature or feature group."
     if (X_valid is None) != (y_valid is None): raise ValueError("X_valid and y_valid must be provided together")
     X_train,y_train = _sample(X_train, n_train_samples, seed, y_train)
-    X_train,names = _data(X_train, feature_names)
-    y_train = np.asarray(y_train)
-    if len(y_train) != len(X_train): raise ValueError("X_train and y_train must contain the same number of rows")
-    if X_valid is None: X_valid,y_valid = _sample(X_train, n_valid_samples, seed+1, y_train)
-    else:
-        X_valid,y_valid = _sample(X_valid, n_valid_samples, seed+1, y_valid)
-        X_valid,_ = _data(X_valid, names)
+    X_train,columns = _arrow_batch(X_train, model._encoder.input_names if hasattr(model, "_encoder") else None)
+    if X_valid is None: X_valid,y_valid = X_train,y_train
+    X_valid,y_valid = _sample(X_valid, n_valid_samples, seed+1, y_valid)
+    X_valid,_ = _arrow_batch(X_valid, columns)
     y_valid = np.asarray(y_valid)
-    if len(y_valid) != len(X_valid): raise ValueError("X_valid and y_valid must contain the same number of rows")
-    labels,groups = _groups(features, names)
+    labels,groups = _groups(features, _names(columns, feature_names))
     params = model.get_params() | {"seed":seed}
     if "n_trees" in params: params["oob"] = False
-    markers = _markers(model.missing_values, model._encoder.input_names) if hasattr(model, "_encoder") else None
-    if markers is not None: params["missing_values"] = markers
-    baseline_model = type(model)(**params).fit(X_train, y_train)
+    markers = _markers(model.missing_values, columns)
+    order = _column_index(model.order, columns, "order")
+    dates = _date_columns(model.date_columns, columns)[0] if model.date_columns is not None else None
     score = _metric(metric)
-    baseline = score(y_valid, baseline_model.predict(X_valid))
-    values = []
-    for group in groups:
-        keep = np.asarray([i for i in range(len(names)) if i not in group])
-        if not len(keep): raise ValueError("cannot drop every feature")
-        dropped_params = params | ({"missing_values":[markers[i] for i in keep]} if markers is not None else {})
-        dropped = type(model)(**dropped_params).fit(X_train[:,keep], y_train)
-        values.append(baseline-score(y_valid, dropped.predict(X_valid[:,keep])))
-    values = np.asarray(values)
+    def without(group):
+        keep = [i for i in range(len(columns)) if i not in group]
+        if not keep: raise ValueError("cannot drop every feature")
+        options = params | dict(missing_values=[markers[i] for i in keep])
+        if dates is not None: options["date_columns"] = {columns[i]:fmt for i,fmt in dates if i in keep}
+        if order is not None: options["order"] = columns[order] if order in keep else None
+        if order in group and options.get("detrend"): options["detrend"] = False
+        fitted = type(model)(**options).fit(X_train.select(keep), y_train)
+        return score(y_valid, fitted.predict(X_valid.select(keep)))
+    baseline = without(())
+    values = np.asarray([baseline-without(group) for group in groups])
     return Importance(tuple(labels), values, np.zeros_like(values), float(baseline), "drop-column")
 
-def _categorical_pdp(model, X, label, indices, grid, include_none=False):
-    levels = (None,*indices) if include_none else indices
-    individual = np.empty((len(X), len(levels)))
-    for j,active in enumerate(levels):
-        changed = X.copy()
-        changed[:,indices] = 0
-        if active is not None: changed[:,active] = 1
-        individual[:,j] = model.predict(changed)
+def _ice(model, X, label, indices, grid, values):
+    individual = np.empty((len(X), len(grid)))
+    for j,value in enumerate(values):
+        X[:,indices] = value
+        individual[:,j] = model.predict(X)
     return PartialDependence((label,), (grid,), individual.mean(axis=0), individual)
 
 def _pdp_grid(model, X, i, grid_points):
@@ -294,56 +290,42 @@ def _pdp_grid(model, X, i, grid_points):
 def partial_dependence(model, X, features, grid_points=20, n_samples=500, seed=42, feature_names=None):
     "Compute one-feature PDP/ICE data or a two-feature partial-dependence surface."
     X = _sample(X, n_samples=n_samples, seed=seed)
-    X,names = _data(X, feature_names)
+    X,names = _data(X, feature_names, model)
     if isinstance(features, str) and hasattr(model, "_encoder"):
         for name,indices,members in model._encoder._bundles:
             if name == features:
                 grid = np.asarray(("(none)",*members), dtype=object)
-                return _categorical_pdp(model, X, features, indices, grid, include_none=True)
+                values = (np.equal(indices, active).astype(int) for active in (-1,*indices))
+                return _ice(model, X, name, indices, grid, values)
     if isinstance(features, dict):
         if len(features) != 1: raise ValueError("categorical partial dependence requires one named feature group")
-        label,selectors = next(iter(features.items()))
-        if isinstance(selectors, (str, int, np.integer)): selectors = [selectors]
-        idx = tuple(_index(feature, names) for feature in selectors)
-        if not idx: raise ValueError("categorical feature groups cannot be empty")
-        return _categorical_pdp(model, X, str(label), idx, np.asarray(names)[list(idx)])
-    if isinstance(features, (str, int, np.integer)): features = [features]
-    idx = tuple(_index(feature, names) for feature in features)
+        (label,),(idx,) = _groups(features, names)
+        values = (np.equal(idx, active).astype(int) for active in idx)
+        return _ice(model, X, label, idx, np.asarray(names)[list(idx)], values)
+    idx = _indices(features, names)
     if len(idx) not in (1, 2): raise ValueError("partial dependence requires one or two features")
     grids = tuple(_pdp_grid(model, X, i, grid_points) for i in idx)
-    if len(idx) == 1:
-        individual = np.empty((len(X), len(grids[0])))
-        for j,value in enumerate(grids[0]):
-            changed = X.copy()
-            changed[:,idx[0]] = value
-            individual[:,j] = model.predict(changed)
-        average = individual.mean(axis=0)
-    else:
-        individual = None
-        average = np.empty((len(grids[0]), len(grids[1])))
-        for i,left in enumerate(grids[0]):
-            for j,right in enumerate(grids[1]):
-                changed = X.copy()
-                changed[:,idx[0]],changed[:,idx[1]] = left,right
-                average[i,j] = model.predict(changed).mean()
-    return PartialDependence(tuple(names[i] for i in idx), grids, average, individual)
+    if len(idx) == 1: return _ice(model, X, names[idx[0]], idx, grids[0], grids[0])
+    average = np.empty((len(grids[0]), len(grids[1])))
+    for i,left in enumerate(grids[0]):
+        for j,right in enumerate(grids[1]):
+            X[:,idx[0]],X[:,idx[1]] = left,right
+            average[i,j] = model.predict(X).mean()
+    return PartialDependence(tuple(names[i] for i in idx), grids, average, None)
 
 def _ranks(values):
-    order = np.argsort(values, kind="stable")
-    sorted_values = values[order]
-    starts = np.r_[0, np.flatnonzero(sorted_values[1:] != sorted_values[:-1])+1]
-    ends = np.r_[starts[1:], len(values)]
-    ranks = np.empty(len(values), dtype=float)
-    for start,end in zip(starts, ends): ranks[order[start:end]] = (start+end-1)/2
-    return ranks
+    if (values == None).all(): return np.zeros(len(values))
+    low = np.asarray(pc.rank(values, tiebreaker="min"))
+    high = np.asarray(pc.rank(values, tiebreaker="max"))
+    return (low+high)/2 - 1
 
 def feature_relations(X, feature_names=None, n_samples=5000, seed=42):
     "Compute tie-aware Spearman correlation and average-linkage feature clustering."
     X = _sample(X, n_samples=n_samples, seed=seed)
     X,names = _data(X, feature_names)
     if X.shape[1] < 2: raise ValueError("feature relations require at least two features")
-    ranked = np.column_stack([_ranks(X[:,i]) for i in range(X.shape[1])])
-    correlation = np.nan_to_num(np.corrcoef(ranked, rowvar=False))
+    ranked = [_ranks(col) for col in X.T]
+    with np.errstate(invalid="ignore"): correlation = np.nan_to_num(np.corrcoef(ranked))
     np.fill_diagonal(correlation, 1)
     distance = 1-np.abs(correlation)
     clusters,active,linkage = {i:(i,) for i in range(len(names))},list(range(len(names))),[]
@@ -360,25 +342,29 @@ def feature_relations(X, feature_names=None, n_samples=5000, seed=42):
     return FeatureRelations(names, correlation, np.asarray(linkage), order)
 
 def feature_dependence(X, n_samples=5000, n_trees=25, seed=42, feature_names=None):
-    "Predict each feature from the others and measure nonlinear permutation dependencies."
+    """Predict each feature from the others and measure nonlinear permutation dependencies.
+
+    Split each target's observed rows 80/20. Missing predictors stay in the fit. Scores and importances are NaN when the validation target has fewer than two distinct values."""
     from .core import FastForest
     X = _sample(X, n_samples=n_samples, seed=seed)
     X,names = _data(X, feature_names)
     if X.shape[1] < 2: raise ValueError("feature dependence requires at least two features")
     if len(X) < 5: raise ValueError("feature dependence requires at least five rows")
-    order = np.random.default_rng(seed).permutation(len(X))
-    split = max(1, len(X)*4//5)
-    train,valid = order[:split],order[split:]
-    scores = np.empty(len(names))
-    matrix = np.zeros((len(names), len(names)))
-    for target in range(len(names)):
-        keep = np.asarray([i for i in range(len(names)) if i != target])
-        try: target_values = np.asarray(X[:,target], dtype=np.float32)
-        except (TypeError, ValueError): target_values = _ranks(X[:,target]).astype(np.float32)
-        model = FastForest(n_trees=n_trees, seed=seed+target).fit(X[train][:,keep], target_values[train])
-        importance = permutation_importance(model, X[valid][:,keep], target_values[valid], n_repeats=1,
-            n_samples=None, seed=seed, feature_names=np.asarray(names)[keep])
+    X = X[np.random.default_rng(seed).permutation(len(X))]
+    X[X != X] = None  # Treat NumPy NaNs like Arrow nulls for both predictors and targets.
+    scores = np.full(len(names), np.nan)
+    matrix = np.full((len(names), len(names)), np.nan)
+    for target,column in enumerate(X.T):
+        observed = ~_missing_mask(column, "")
+        y = column[observed]
+        try: y = y.astype(np.float32)
+        except (TypeError, ValueError): y = _ranks(y).astype(np.float32)
+        split = len(y)*4//5
+        if np.unique(y[split:]).size < 2: continue
+        keep = np.arange(len(names)) != target
+        inputs = X[np.ix_(observed,keep)]
+        model = FastForest(n_trees=n_trees, seed=seed+target, allow_new_missing=True).fit(inputs[:split], y[:split])
+        importance = permutation_importance(model, inputs[split:], y[split:], n_repeats=1, n_samples=None, seed=seed)
         scores[target] = importance.baseline
         matrix[target,keep] = np.maximum(0, importance.values)
-    np.fill_diagonal(matrix, np.nan)
     return FeatureDependence(names, scores, matrix)
