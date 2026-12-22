@@ -1,14 +1,14 @@
-import csv,multiprocessing as mp,traceback
+import multiprocessing as mp,traceback
 from pathlib import Path
 
 import numpy as np
 from fastcore.script import call_parse
 from sklearn.model_selection import train_test_split
 
-from accuracy import _stop
+from fastforest.bench import _stop
 from fastforest.datasets import Dataset,_rows,load_data,split_indices
 from fastforest import FastForest,FastForestClassifier
-from fastforest.tools import FOREST_PARAMS,forest_suite,screen,validate
+from fastforest.tools import forest_params,forest_suite,screen,sweep_rows,validate,write_csv
 
 def _values(raw, parse, name, none=False):
     tokens = [token.strip() for token in raw.split(",")]
@@ -29,11 +29,9 @@ def _feature(token): return "sqrt" if token.lower() == "sqrt" else float(token)
 
 def _setup(task, levels):
     cls = FastForestClassifier if task == "classification" else FastForest
-    defaults = cls().get_params()
-    levels = {name:tuple(defaults[name] if value == "default" else value for value in values) for name,values in levels.items()}
-    irrelevant = "split_prior_rows" if task == "classification" else "class_weight_power"
-    levels = {name:values for name,values in levels.items() if name != irrelevant}
-    baseline = {name:levels[name][0] for name in (*FOREST_PARAMS, "class_weight_power" if task == "classification" else "split_prior_rows")}
+    model = cls()
+    levels = {name:tuple(getattr(model,name) if value == "default" else value for value in levels[name]) for name in forest_params(model)}
+    baseline = {name:values[0] for name,values in levels.items()}
     return cls,baseline,levels
 
 def _worker(send, dataset, data_home, max_rows, seed, screen_trees, levels):
@@ -50,7 +48,9 @@ def _worker(send, dataset, data_home, max_rows, seed, screen_trees, levels):
         cls,model_args,levels = _setup(task, levels)
         model = cls(**model_args, missing_values=missing, seed=seed)
         suite = forest_suite(model, levels)
-        send.send(("ready", (task,len(X),X.shape[1],len(train_idx),len(valid_idx),split,len(suite))))
+        meta = dict(dataset=dataset, source_group=dataset, rows=len(X), features=X.shape[1], train_rows=len(train_idx),
+            validation_rows=len(valid_idx), validation_split=split)
+        send.send(("ready", (meta,suite)))
         send.send(("screen", screen(model, X_train, y_train, suite, screen_trees, seed)))
         send.send(("validation", validate(model, X_train, y_train, X_valid, y_valid, suite, seed)))
     except BaseException: send.send(("error", traceback.format_exc()))
@@ -121,31 +121,15 @@ def main(
     }
     meta,screen_report,validation_report = _run(str(dataset), data_home, max_rows, seed, screen_trees,
         load_timeout, screen_timeout, validation_timeout, levels)
-    task,n_rows,n_features,train_rows,valid_rows,split,n_configs = meta
-    rows = []
-    cls,model_args,levels = _setup(task, levels)
-    suite = forest_suite(cls(**model_args), levels)
-    for screened,validated,(label,_,params) in zip(screen_report.results, validation_report.results, suite):
-        row = dict(dataset=dataset, task=task, loss="brier" if task == "classification" else "mse", rows=n_rows, features=n_features, train_rows=train_rows,
-            validation_rows=valid_rows, validation_split=split, label=label, screen_trees=screen_trees,
-            screen_oob_loss=screened.oob_loss, screen_train_loss=screened.train_loss, screen_coverage=screened.coverage,
-            screen_evaluated_rows=screened.evaluated_rows, screen_nodes_mean=screened.nodes_mean,
-            screen_leaves_mean=screened.leaves_mean, screen_depth_mean=screened.depth_mean,
-            full_trees=validated.trees, full_validation_loss=validated.validation_loss, full_train_loss=validated.train_loss,
-            full_fit_seconds=validated.fit_seconds, full_predict_seconds=validated.predict_seconds,
-            full_pool_rows=validated.pool_rows, full_nodes_mean=validated.nodes_mean,
-            full_leaves_mean=validated.leaves_mean, full_depth_mean=validated.depth_mean, **params)
-        rows.append(row)
-        print(f"{label:<32} oob={screened.oob_loss:.6g} screen-train={screened.train_loss:.6g} "
+    metadata,suite = meta
+    rows = sweep_rows(suite, screen_report, validation_report, metadata)
+    for screened,validated in zip(screen_report.results, validation_report.results):
+        print(f"{screened.label:<32} oob={screened.oob_loss:.6g} screen-train={screened.train_loss:.6g} "
             f"valid={validated.validation_loss:.6g} full-train={validated.train_loss:.6g} fit={validated.fit_seconds:.3f}s "
             f"predict={validated.predict_seconds:.3f}s trees={validated.trees}")
-    if len(rows) != n_configs: raise RuntimeError("worker and reporting suites disagree")
     output = Path(output) if output else root/"meta"/"sweeps"/f"{dataset}.csv"
     if not output.is_absolute(): output = root/output
     output.parent.mkdir(parents=True, exist_ok=True)
-    with open(output, "w", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=rows[0])
-        writer.writeheader()
-        writer.writerows(rows)
+    write_csv(output, rows)
     print(f"{len(rows)} configurations · OOB batch {screen_report.batch_seconds:.3f}s · "
         f"full batches {validation_report.batch_seconds:.3f}s · saved to {output}")

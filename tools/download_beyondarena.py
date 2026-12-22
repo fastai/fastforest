@@ -4,27 +4,21 @@ from pathlib import Path
 
 from fastcore.parallel import parallel_async
 from fastcore.script import call_parse,is_cli
-import pyarrow.parquet as pq
 
-from fastforest.datasets import beyond_manifest
+from fastforest.datasets import beyond_manifest,valid_parquet
 
 os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
-
-def _valid_parquet(path):
-    if not path.exists() or not path.stat().st_size: return False
-    try: pq.ParquetFile(path); return True
-    except Exception: return False
 
 def _download(task, data_home):
     from data_foundry.collections import BEYOND_ARENA
     cache = Path(data_home)/"data_foundry"
     container = BEYOND_ARENA.get_dataset(task["uuid"], cache_dir=str(cache), load_dataset=False)
     path = container.loaded_from_path/"dataset.parquet"
-    downloaded = not _valid_parquet(path)
+    downloaded = not valid_parquet(path)
     if downloaded:
         container = BEYOND_ARENA.get_dataset(task["uuid"], cache_dir=str(cache), load_dataset=False, force_download=True)
         path = container.loaded_from_path/"dataset.parquet"
-    if not _valid_parquet(path): raise ValueError("downloaded container has no valid dataset.parquet")
+    if not valid_parquet(path): raise ValueError("downloaded container has no valid dataset.parquet")
     return task["dataset_name"],downloaded,path
 
 @dataclass(frozen=True)

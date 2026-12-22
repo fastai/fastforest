@@ -97,21 +97,31 @@ class ValidationReport:
             str(r.trees), _num(r.nodes_mean), _num(r.leaves_mean), _num(r.depth_mean)] for r in self.results)
         return _md_table(("config", "validation loss", "train loss", "fit (s)", "predict (s)", "trees", "nodes", "leaves", "depth"), rows)
 
-@dataclass(frozen=True)
-class _PreparedSweep:
-    task: str
-    base: dict
-    seed: int
-    configs: tuple
-    target: np.ndarray
-    outputs: int
-    replacements: tuple
-    plans: tuple
+def _target_metadata(y, task):
+    y = np.asarray(y)
+    if task == "classification":
+        _,counts = np.unique(y, return_counts=True)
+        probabilities = counts/counts.sum()
+        return dict(n_classes=len(counts), output_dimensions=max(1,len(counts)-1),
+            majority_fraction=float(probabilities.max()), minority_fraction=float(probabilities.min()),
+            target_entropy=float(-(probabilities*np.log(probabilities)).sum()), target_mean=0., target_std=0.,
+            target_unique_fraction=len(counts)/len(y))
+    values = np.asarray(y, dtype=np.float64)
+    return dict(n_classes=1, output_dimensions=1, majority_fraction=1., minority_fraction=1., target_entropy=0.,
+        target_mean=float(values.mean()), target_std=float(values.std()), target_unique_fraction=len(np.unique(values))/len(values))
+
+def sweep_rows(suite, screened, validated, meta):
+    "Join each fitted configuration to its measured screen and validation results."
+    def metrics(prefix, result):
+        return {f"{prefix}_{k}":v for k,v in vars(result).items() if k not in ("label","changes")}
+    base = dict(meta, task=screened.task, loss="brier" if screened.task == "classification" else "mse",
+        screen_trees=screened.trees, **screened.feature_metadata)
+    return [dict(base, label=label, **metrics("screen", s), **metrics("full", v), **params)
+        for (label,_,params),s,v in zip(suite,screened.results,validated.results,strict=True)]
 
 FOREST_PARAMS = ("min_node_size", "bootstrap_fraction", "bootstrap_max", "replacement", "max_node_samples",
     "cutoff_divisor", "random_splitter", "max_features")
-ADVISOR_PARAMS = ("min_node_size", "bootstrap_fraction", "bootstrap_max", "replacement", "max_node_samples",
-    "random_splitter", "max_features")
+ADVISOR_PARAMS = tuple(name for name in FOREST_PARAMS if name != "cutoff_divisor")
 STANDARD_ALTERNATIVES = {
     "min_node_size":(2,4,16,64), "bootstrap_fraction":(.5,), "bootstrap_max":(80_000,240_000),
     "replacement":(True,False), "max_node_samples":(160,640,2560),
@@ -136,24 +146,19 @@ def _level_text(value):
 
 def forest_suite(model, levels=None):
     "Return one-axis forest configurations; every level list starts with its shared baseline."
-    base = model.get_params()
-    names = forest_params(model)
-    levels = standard_levels(model) if levels is None else levels
-    unknown = set(levels)-set(names)
+    standard = standard_levels(model)
+    base = {name:values[0] for name,values in standard.items()}
+    if levels is None: levels = standard
+    unknown = set(levels)-set(base)
     if unknown: raise ValueError(f"unknown forest parameters: {sorted(unknown)}")
-    for name in names:
-        values = tuple(levels.get(name, (base[name],)))
+    result = [("defaults", {}, base)]
+    for name,default in base.items():
+        values = tuple(dict.fromkeys(levels.get(name, (default,))))
         if not values: raise ValueError(f"{name} must contain at least its baseline")
-        if values[0] != base[name]: raise ValueError(f"the first {name} value must equal the model baseline {base[name]!r}")
-    candidates = [("defaults", {})]
-    candidates += [(f"{name}={_level_text(value)}", {name:value}) for name in names for value in tuple(levels.get(name, ()))[1:]]
-    result,seen = [],set()
-    for label,changes in candidates:
-        params = {name:changes.get(name, base[name]) for name in names}
-        key = tuple(params[name] for name in names)
-        if key in seen: continue
-        seen.add(key)
-        result.append((label, changes, params))
+        if values[0] != default: raise ValueError(f"the first {name} value must equal the model baseline {default!r}")
+        for value in values[1:]:
+            changes = {name:value}
+            result.append((f"{name}={_level_text(value)}", changes, base|changes))
     return result
 
 def advisor_features(data, categorical=False, task=None, sweep_labels=None, params=None):
@@ -194,9 +199,8 @@ def advisor_features(data, categorical=False, task=None, sweep_labels=None, para
     for name in upstream:
         if name not in data: data[name] = np.nan
     if params is None:
-        params = (("min_node_size", "bootstrap_fraction", "bootstrap_max", "max_node_samples", "max_features")
-            if task == "regression" else
-            ("min_node_size", "bootstrap_fraction", "max_node_samples", "class_weight_power", "max_features"))
+        score = "split_prior_rows" if task == "regression" else "class_weight_power"
+        params = (*ADVISOR_PARAMS,score) if score in data else ADVISOR_PARAMS
     inputs += upstream+list(params)
     X = data[inputs].copy()
     for name in X.select_dtypes(include=["object", "str"]):
@@ -248,58 +252,52 @@ def _feature_metadata(encoder):
         n_observed_missing_cols=sum(column.had_missing for column in columns), n_date_cols=n_dates,
         n_grouped_cols=len(encoder._bundles))
 
-def _prepare_sweep(model, X, y, configs, seed, trees, oob):
-    from .core import FastForest,FastForestClassifier,_estimated_outputs,_fit_plan,_resolve_replacement
-    if not isinstance(model, (FastForest,FastForestClassifier)): raise TypeError("model must be FastForest or FastForestClassifier")
-    task = "classification" if isinstance(model, FastForestClassifier) else "regression"
-    base = model.get_params()
-    seed = base["seed"] if seed is None else seed
-    if seed is None: seed = 42
-    configs = tuple(forest_suite(model) if configs is None else configs)
-    if not configs: raise ValueError("configs must contain at least one configuration")
-    target = np.asarray(y)
-    if target.ndim != 1: raise ValueError("y must be a one-dimensional array")
-    if len(X) != len(target): raise ValueError(f"X has {len(X)} rows but y has {len(target)} values")
-    outputs = _estimated_outputs(target, seed) if task == "classification" else 1
-    replacements = tuple(_resolve_replacement(params["replacement"], len(X), task == "classification") for _,_,params in configs)
-    plans = tuple(_fit_plan(len(X), trees, params["bootstrap_fraction"], params["bootstrap_max"], replacement, oob, outputs)
-        for (_,_,params),replacement in zip(configs,replacements))
-    return _PreparedSweep(task, base, seed, configs, target, outputs, replacements, plans)
+class _Sweep:
+    def __init__(self, model, X, y, configs, seed, trees, oob):
+        from .core import FastForest,FastForestClassifier,_estimated_outputs,_resolve_replacement
+        if not isinstance(model, (FastForest,FastForestClassifier)): raise TypeError("model must be FastForest or FastForestClassifier")
+        classifier = isinstance(model, FastForestClassifier)
+        self.task = "classification" if classifier else "regression"
+        if seed is None: seed = model.seed
+        self.seed = 42 if seed is None else seed
+        self.configs = tuple(forest_suite(model) if configs is None else configs)
+        if not self.configs: raise ValueError("configs must contain at least one configuration")
+        if len(X) != len(y): raise ValueError(f"X has {len(X)} rows but y has {len(y)} values")
+        self.rows,self.trees,self.oob = len(X),trees,oob
+        self.replacements = [_resolve_replacement(params["replacement"], self.rows, classifier) for _,_,params in self.configs]
+        outputs = _estimated_outputs(y, self.seed) if classifier else 1
+        self.plans = [self.plan(i, outputs) for i in range(len(self.configs))]
+
+    def plan(self, i, outputs):
+        from .core import _fit_plan
+        params = self.configs[i][2]
+        return _fit_plan(self.rows, self.trees, params["bootstrap_fraction"], params["bootstrap_max"], self.replacements[i], self.oob, outputs)
+
+    def config(self, i, pool):
+        from .core import _native_config
+        return _native_config(self.configs[i][2], self.replacements[i], self.plan(i, pool.outputs), len(pool.target), self.seed, self.oob)
 
 def screen(model, X, y, configs=None, trees=8, seed=None):
     "Fit one encoded, parallel OOB batch and return forest-configuration diagnostics."
-    from .core import _ClassifierForest,_Encoder,_Forest,_STAT_PARAMS,_class_vector,_fit_plan,_native_config,_pool_indices,_vector
+    from .core import _ClassifierForest,_Forest,_TrainingPool,_pool_indices
     if trees < 1: raise ValueError("trees must be positive")
-    prepared = _prepare_sweep(model, X, y, configs, seed, trees, True)
-    task,base,seed,configs,y_array = prepared.task,prepared.base,prepared.seed,prepared.configs,prepared.target
-    replacements,plans = prepared.replacements,prepared.plans
-    if any(params.get("target_statistics", base["target_statistics"]) != base["target_statistics"] for _,_,params in configs):
+    sweep = _Sweep(model, X, y, configs, seed, trees, True)
+    task,seed,configs = sweep.task,sweep.seed,sweep.configs
+    if any(params.get("target_statistics", model.target_statistics) != model.target_statistics for _,_,params in configs):
         raise ValueError("screen shares one encoder across configurations; use validate for target_statistics changes")
-    for (_,_,params),replacement,plan in zip(configs, replacements, plans):
+    for (_,_,params),replacement,plan in zip(configs, sweep.replacements, sweep.plans):
         if not replacement and plan[1] >= plan[2]:
             raise ValueError(f"configuration {params} leaves no rows for OOB evaluation")
-    pool_rows = max(plan[2] for plan in plans)
+    pool_rows = max(plan[2] for plan in sweep.plans)
     indices = _pool_indices(len(X), pool_rows, seed)
-    if task == "classification":
-        classes,target = _class_vector(y_array, indices)
-        fitted_outputs = max(1,len(classes)-1)
-    else:
-        target = _vector(y_array, indices=indices)
-        fitted_outputs = 1
-    stats = {name:base[name] for name in _STAT_PARAMS}
-    encoder = _Encoder(base["missing_values"], base["date_columns"], base["allow_new_missing"], seed, stats, base["order"], plans[0][1])
-    encoded = (encoder.fit_transform(X, indices, y=target) if task == "regression"
-        else encoder.fit_transform(X, indices, y_class=(target, len(classes))))
+    pool = _TrainingPool(model, X, y, indices, seed, sweep.plans[0][1])
+    encoder,encoded,target = pool.encoder,pool.encoded,pool.fit_target
     training = encoder.transform(_take_rows(X, indices))
-    native_configs = []
-    oob_rows = min(len(target), 40_000*fitted_outputs)
-    for (_,_,params),replacement,plan in zip(configs, replacements, plans):
-        fitted_plan = _fit_plan(len(X), trees, params["bootstrap_fraction"], params["bootstrap_max"],
-            replacement, True, fitted_outputs)
-        native_configs.append(_native_config(params, replacement, fitted_plan, len(target), seed, True))
+    native_configs = [sweep.config(i, pool) for i in range(len(configs))]
+    oob_rows = min(len(target), 40_000*pool.outputs)
     started = perf_counter()
     layout = encoder.fit_layout
-    if task == "classification": forests = _ClassifierForest.fit_batch(encoded, target, len(classes), layout, native_configs, oob_rows)
+    if task == "classification": forests = _ClassifierForest.fit_batch(encoded, target, len(pool.classes), layout, native_configs, oob_rows)
     else: forests = _Forest.fit_batch(encoded, target, layout, native_configs, oob_rows)
     batch_seconds = perf_counter()-started
 
@@ -311,56 +309,41 @@ def screen(model, X, y, configs=None, trees=8, seed=None):
         return ScreenResult(label, changes, loss, train_loss, float(valid.mean()), len(valid), *_tree_means(forest))
 
     results = tuple(result(config, forest) for config,forest in zip(configs, forests))
-    return ScreenReport(task, trees, pool_rows, batch_seconds, results, _feature_metadata(encoder))
+    return ScreenReport(task, trees, pool_rows, batch_seconds, results, _feature_metadata(encoder) | _target_metadata(y, task))
 
 def validate(model, X_train, y_train, X_valid, y_valid, configs=None, seed=None, trees=None, allow_unseen_classes=False):
     "Fit the same one-axis configurations and score train/validation data; `trees` overrides the ordinary resolved tree counts."
-    from .core import _ClassifierForest,_Encoder,_Forest,_STAT_PARAMS,_class_vector,_fit_plan,_native_config,_pool_indices,_vector
-    y_train,y_valid = np.asarray(y_train),np.asarray(y_valid)
+    from .core import _TrainingPool,_pool_indices,_target,_vector
+    y_valid = _target(y_valid)
     if len(X_valid) != len(y_valid): raise ValueError("feature and target row counts must match")
-    prepared = _prepare_sweep(model, X_train, y_train, configs, seed, trees, False)
-    task,base,seed,configs = prepared.task,prepared.base,prepared.seed,prepared.configs
-    replacements,plans = prepared.replacements,prepared.plans
+    sweep = _Sweep(model, X_train, y_train, configs, seed, trees, False)
+    task,seed,configs = sweep.task,sweep.seed,sweep.configs
     grouped = {}
-    for index,plan in enumerate(plans):
-        statistics = configs[index][2].get("target_statistics", base["target_statistics"])
+    for index,plan in enumerate(sweep.plans):
+        statistics = configs[index][2].get("target_statistics", model.target_statistics)
         grouped.setdefault((tuple(plan), statistics), []).append(index)
     results = [None]*len(configs)
     batch_seconds = 0.
-    for ((trees,rows_per_tree,pool_rows),statistics),indices_in_group in grouped.items():
+    for ((_,rows_per_tree,pool_rows),statistics),indices_in_group in grouped.items():
         started = perf_counter()
         indices = _pool_indices(len(X_train), pool_rows, seed)
-        if task == "classification":
-            classes,target = _class_vector(y_train, indices)
-            fitted_outputs = max(1,len(classes)-1)
-            lookup = {value:index for index,value in enumerate(classes.tolist())}
-            if allow_unseen_classes: valid_target = np.asarray([lookup.get(value,len(classes)) for value in y_valid], dtype=np.uint32)
-            else:
-                try: valid_target = np.asarray([lookup[value] for value in y_valid], dtype=np.uint32)
-                except KeyError as error: raise ValueError(f"validation target contains unseen class {error.args[0]!r}") from error
+        pool = _TrainingPool(model, X_train, y_train, indices, seed, rows_per_tree, statistics)
+        if task == "regression": valid_target = _vector(y_valid)
         else:
-            classes = None
-            fitted_outputs = 1
-            target,valid_target = _vector(y_train, indices=indices),_vector(y_valid)
-        stats = {name:base[name] for name in _STAT_PARAMS} | {"target_statistics":statistics}
-        encoder = _Encoder(base["missing_values"], base["date_columns"], base["allow_new_missing"], seed, stats, base["order"], rows_per_tree)
-        encoded = (encoder.fit_transform(X_train, indices, y=target) if task == "regression"
-            else encoder.fit_transform(X_train, indices, y_class=(target, len(classes))))
+            lookup = {value:index for index,value in enumerate(pool.classes)}
+            unseen = len(lookup)
+            valid_target = np.asarray([lookup.get(value,unseen) for value in y_valid], dtype=np.uint32)
+            if not allow_unseen_classes and unseen in valid_target:
+                raise ValueError(f"validation target contains unseen class {y_valid[valid_target == unseen][0]!r}")
         fit_preprocess_seconds = perf_counter()-started
-        training = encoder.transform(_take_rows(X_train, indices))
+        training = pool.encoder.transform(_take_rows(X_train, indices))
         started = perf_counter()
-        validation = encoder.transform(X_valid)
+        validation = pool.encoder.transform(X_valid)
         predict_preprocess_seconds = perf_counter()-started
-        layout = encoder.fit_layout
         for index in indices_in_group:
-            params = configs[index][2]
-            replacement = replacements[index]
-            fitted_plan = _fit_plan(len(X_train), trees, params["bootstrap_fraction"], params["bootstrap_max"],
-                replacement, False, fitted_outputs)
-            native_config = _native_config(params, replacement, fitted_plan, len(target), seed, False)
+            native_config = sweep.config(index, pool)
             started = perf_counter()
-            if task == "classification": forest = _ClassifierForest.fit_batch(encoded, target, len(classes), layout, [native_config], 1)[0]
-            else: forest = _Forest.fit_batch(encoded, target, layout, [native_config], 1)[0]
+            forest = pool.fit(native_config)
             native_fit_seconds = perf_counter()-started
             batch_seconds += native_fit_seconds
             started = perf_counter()
@@ -369,13 +352,20 @@ def validate(model, X_train, y_train, X_valid, y_valid, configs=None, seed=None,
             validation_loss = _prediction_loss(task, prediction, valid_target)
             label,changes,_ = configs[index]
             results[index] = ValidationResult(label, changes, validation_loss,
-                _prediction_loss(task, _predict(task, forest, training), target), fit_preprocess_seconds+native_fit_seconds,
-                predict_preprocess_seconds+native_predict_seconds, fitted_plan[0], pool_rows,
+                _prediction_loss(task, _predict(task, forest, training), pool.target), fit_preprocess_seconds+native_fit_seconds,
+                predict_preprocess_seconds+native_predict_seconds, forest.n_trees, pool_rows,
                 *_tree_means(forest))
     return ValidationReport(task, batch_seconds, tuple(results))
 
 def _read_csv(path):
     with open(path, newline="") as f: return list(csv.DictReader(f))
+
+def write_csv(path, rows):
+    if not rows: return
+    with open(path, "w", newline="") as handle:
+        writer = csv.DictWriter(handle, rows[0])
+        writer.writeheader()
+        writer.writerows(rows)
 
 def load_datasets(path):
     "Load the shared dataset catalogue keyed by its stable name."

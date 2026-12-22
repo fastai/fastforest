@@ -26,6 +26,9 @@ def test_signed_zero_and_new_missing_preprocessing(tmp_path):
     permissive.save(tmp_path/"permissive.ffm")
     restored = load(tmp_path/"permissive.ffm")
     assert restored.allow_new_missing and np.array_equal(restored.predict(missing), permissive.predict(missing))
+    assert np.array_equal(restored.explain(missing).prediction, restored.predict(missing))
+    assert restored.partial_dependence(missing.assign(number=np.nan), "label").grids[0].tolist() == ["a"]
+    assert feature_relations(missing.assign(number=np.nan, other=np.nan)).correlation[0,2] == 0
 
 def test_fit_predict_oob_story(tmp_path):
     rng = np.random.default_rng(42)
@@ -88,8 +91,11 @@ def test_fit_predict_oob_story(tmp_path):
     related = np.column_stack([X[:200, :3], X[:200, 0]])
     relations = feature_relations(related, ["signal", "other", "weak", "signal_copy"])
     assert ("signal", "signal_copy") in relations.groups(threshold=0.01)
-    dependence = feature_dependence(related, n_samples=None, n_trees=5, feature_names=['signal', 'other', 'weak', 'signal_copy'])
+    related = pd.DataFrame(related, columns=['signal', 'other', 'weak', 'signal_copy'])
+    related.loc[::10, 'signal'] = np.nan
+    dependence = feature_dependence(related.assign(empty=np.nan), n_samples=None, n_trees=5)
     assert dependence.predictability[0] > 0.8 and dependence.predictability[3] > 0.8
+    assert np.isnan(dependence.predictability[4]) and np.isnan(dependence.importance[4]).all()
 
     mixed = np.empty((300, 5), dtype=object)
     mixed[:,0] = ["NA" if i%37 == 0 else str(i) for i in range(len(mixed))]
@@ -250,6 +256,7 @@ def test_fit_predict_oob_story(tmp_path):
     categorical_model = FastForest(n_trees=12, seed=42, max_features=.75,
         date_columns={'eventDate': '%Y-%m-%d %H:%M:%S'}).fit(categorical_dated, dated_y)
     assert np.isfinite(categorical_model.predict(categorical_dated.iloc[:4])).all()
+    assert categorical_model.drop_column_importance(categorical_dated, dated_y).names == ("signal", "eventDate")
     dated_model.save(tmp_path/"dated.ffm")
     loaded_dated = load(tmp_path/"dated.ffm")
     assert loaded_dated.date_columns_ == dated_model.date_columns_
@@ -259,7 +266,7 @@ def test_fit_predict_oob_story(tmp_path):
     compact_model = FastForest(n_trees=4, seed=42).fit(compact, compact.signal)
     assert compact_model.date_columns_ == {"compactDate":"%Y%m%d", "dayDate":"%d/%m/%Y"}
 
-def test_bounded_pool_defaults_story():
+def test_bounded_pool_defaults_story(tmp_path):
     rng = np.random.default_rng(42)
     X = rng.random((8_000, 6), dtype=np.float32)
     y = 5*X[:,0] - 3*X[:,1] + X[:,5]
@@ -270,6 +277,8 @@ def test_bounded_pool_defaults_story():
     fixed = FastForest(n_trees=8, min_node_size=16, max_features="sqrt", seed=42).fit(X, y)
     assert fixed.get_params()["max_features"] == "sqrt"
 
+    custom = forest_suite(model, dict(min_node_size=iter([16, 4, 16, 4, 8])))
+    assert [params['min_node_size'] for _,_,params in custom] == [16, 4, 8]
     suite = forest_suite(FastForest(seed=42))
     report = screen(FastForest(seed=42), X[:600], y[:600], suite, trees=8)
     assert report.task == "regression" and report.trees == 8 and len(report.results) == len(suite)
@@ -301,6 +310,10 @@ def test_bounded_pool_defaults_story():
     assert len(np.unique(bounded.oob_indices_)) == 100 and bounded.oob_indices_.max() < len(large_X)
     untracked = FastForest(n_trees=2, bootstrap_max=100, seed=42).fit(large_X, large_X[:,0])
     assert np.array_equal(untracked.predict(large_X[:20]), bounded.predict(large_X[:20]))
+    trend = FastForest(n_trees=4, seed=42, bootstrap_max=100, order=0, detrend=True, oob=True).fit(large_X, large_X[:,0])
+    observed = trend.oob_counts_ > 0
+    assert np.allclose(trend.oob_prediction_[observed], large_X[trend.oob_indices_[observed],0], atol=1e-5)
+    assert screen(trend, large_X, large_X[:,0], forest_suite(trend, {})).results[0].oob_loss < 1e-10
 
     sized = AutoForest(bootstrap_max=100, seed=42).fit(X[:600], y[:600])
     assert 32 <= sized.n_trees_ <= 64 and sized.tree_history_ == () and sized.oob_prediction_ is None and sized.min_improvement == .01
@@ -314,6 +327,11 @@ def test_bounded_pool_defaults_story():
     automatic = AutoForest(autogrow=True, tree_batch_size=8, max_trees=16, min_improvement=.99, bootstrap_max=100, seed=42).fit(X[:600], y[:600])
     assert automatic.n_trees_ == 8 and len(automatic.tree_history_) == 2
     assert automatic.tree_history_[-1]["accepted"] is False and automatic.sizing_["active"] is True
+    automatic.save(tmp_path/"auto.ffm")
+    assert np.array_equal(load(tmp_path/"auto.ffm").predict(X[:5]), automatic.predict(X[:5]))
+    table = pa.table({"time":X[:600,0], "other":X[:600,1]})
+    perfect = AutoForest(seed=42, order="time", bootstrap_max=100, autogrow=True).fit(table, np.ones(600))
+    assert perfect.n_trees_ == perfect.tree_batch_size
     labels = np.where(y[:600]>np.median(y[:600]), "high", "low")
     auto_classifier = AutoForestClassifier(autogrow=True, tree_batch_size=8, max_trees=16, min_improvement=.99, seed=42).fit(X[:600], labels)
     assert auto_classifier.n_trees_ == 8 and auto_classifier.predict_proba(X[:4]).shape == (4,2)

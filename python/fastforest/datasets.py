@@ -1,8 +1,9 @@
 "Benchmark dataset loading and canonical train/validation splits."
-import io,json,urllib.request,zipfile
+import io,json,re,urllib.request,zipfile
 from pathlib import Path
 
 import numpy as np,pandas as pd
+import pyarrow.parquet as pq
 from fastcore.utils import str_enum
 from sklearn.datasets import fetch_california_housing,fetch_covtype,fetch_openml
 from sklearn.model_selection import train_test_split
@@ -87,6 +88,12 @@ def load_diabetes(data_home):
     y = data.pop("time_in_hospital").astype(np.float32).to_numpy()
     X = data.drop(columns=["encounter_id", "patient_nbr", "readmitted"])
     return X,y
+
+def amlb_slug(name): return re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_")
+
+def valid_parquet(path):
+    try: pq.read_metadata(path); return True
+    except (OSError,ValueError): return False
 
 def load_amlb(dataset, data_home):
     "Load one locally cached AMLB table with its OpenML target metadata."

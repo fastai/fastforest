@@ -8,7 +8,7 @@ from ._core import _load_model,_save_classification,_save_regression
 from ._core import _predict_classification_file,_predict_regression_file
 from ._core import _compile_classification,_compile_regression
 from ._core import __version__
-from .preprocessing import ColumnInfo,_Encoder,_is_nan,_markers,_saved_scalar
+from .preprocessing import ColumnInfo,_Encoder,_is_nan,_markers,_saved_scalar,_take_rows
 from .sklearn import sklearn_hist_preprocessor,sklearn_preprocessor
 
 _REG_DEFAULTS,_CLASS_DEFAULTS = _native_defaults(False),_native_defaults(True)
@@ -17,17 +17,20 @@ __all__ = ["FastForest", "FastForestClassifier", "load", "ColumnInfo", "Importan
     "permutation_importance", "drop_column_importance", "partial_dependence", "feature_relations", "feature_dependence",
     "sklearn_preprocessor", "sklearn_hist_preprocessor", "__version__"]
 
-def _vector(x, name="y", indices=None):
-    "Convert `x` to a contiguous one-dimensional float32 array."
-    x = np.asarray(_take_rows(x, indices))
-    if x.ndim != 1: raise ValueError(f"{name} must be a one-dimensional array")
-    try: return np.ascontiguousarray(x, dtype=np.float32)
-    except (TypeError,ValueError) as error: raise ValueError(f"{name} must be numeric") from error
+def _target(y, indices=None):
+    y = np.asarray(_take_rows(y, indices))
+    if y.ndim != 1: raise ValueError("y must be a one-dimensional array")
+    return y
+
+def _vector(y, indices=None):
+    "Convert regression targets to a contiguous float32 vector."
+    y = _target(y, indices)
+    try: return np.ascontiguousarray(y, dtype=np.float32)
+    except (TypeError,ValueError) as error: raise ValueError("y must be numeric") from error
 
 def _class_vector(y, indices):
     "Map arbitrary class labels to contiguous native integer IDs."
-    y = np.asarray(_take_rows(y, indices))
-    if y.ndim != 1: raise ValueError("y must be a one-dimensional array")
+    y = _target(y, indices)
     kind = y.dtype.kind
     missing = np.isnan(y).any() if kind in "fc" else np.isnat(y).any() if kind in "mM" else (
         np.equal(y, None).any() or np.not_equal(y, y).any()) if kind == "O" else False
@@ -37,16 +40,10 @@ def _class_vector(y, indices):
     if len(classes) < 2: raise ValueError("classification requires at least two classes")
     return classes,np.ascontiguousarray(codes, dtype=np.uint32)
 
-def _take_rows(values, indices):
-    "Select rows without losing dataframe column metadata."
-    if indices is None: return values
-    if hasattr(values, "iloc"): return values.iloc[indices]
-    return np.asarray(values)[indices]
-
 def _estimated_outputs(y, seed):
     "Estimate classification output dimensions from at most 1,000 targets."
     indices = np.asarray(_sample_indices(len(y), 1_000, seed, 1)) if len(y) > 1_000 else None
-    sample = np.asarray(_take_rows(y, indices))
+    sample = _target(y, indices)
     try: return max(1, len(np.unique(sample))-1)
     except TypeError: return 1
 
@@ -61,16 +58,27 @@ def _pool_indices(n_rows, pool_rows, seed):
     if pool_rows >= n_rows: return None
     return np.sort(np.asarray(_sample_indices(n_rows, pool_rows, seed, 2)))
 
-def _fit_pool(X, y, n_trees, bootstrap_fraction, bootstrap_max, replacement, oob, seed, classification=False):
-    "Select the shared bounded training pool before expensive conversion."
-    if getattr(y, "ndim", 1) != 1: raise ValueError("y must be a one-dimensional array")
-    try: n_rows = len(X)
-    except TypeError: n_rows = 0
-    if n_rows != len(y): raise ValueError(f"X has {n_rows} rows but y has {len(y)} values")
-    outputs = _estimated_outputs(y, seed) if classification else 1
-    plan_trees,rows_per_tree,pool_rows = _fit_plan(n_rows, n_trees, bootstrap_fraction, bootstrap_max, replacement, oob, outputs)
-    indices = _pool_indices(n_rows, pool_rows, seed)
-    return n_rows,plan_trees,rows_per_tree,indices
+class _TrainingPool:
+    "Encode the selected rows once for all fits on this pool."
+    def __init__(self, model, X, y, indices, seed, sample_rows, statistics=None):
+        stats = model._stat_options()
+        if statistics is not None: stats["target_statistics"] = statistics
+        self.encoder = _Encoder(model.missing_values, model.date_columns, model.allow_new_missing, seed, stats, model.order, sample_rows,
+            detrend=getattr(model, "detrend", False))
+        if isinstance(model, FastForestClassifier):
+            self.classes,self.target = _class_vector(y, indices)
+            self.encoded = self.encoder.fit_transform(X, indices, y_class=(self.target, len(self.classes)))
+            self.outputs = len(self.classes)-1
+        else:
+            self.classes,self.outputs = None,1
+            self.target = _vector(y, indices)
+            self.encoded = self.encoder.fit_transform(X, indices, y=self.target)
+        self.fit_target = self.target if self.encoder.trend is None else self.target-self.encoder.trend[3]
+
+    def fit(self, config, tracking=None):
+        layout,trend = self.encoder.fit_layout,self.encoder.trend
+        if self.classes is not None: return _ClassifierForest.fit(self.encoded, self.target, len(self.classes), layout, config, tracking)
+        return _Forest.fit(self.encoded, self.fit_target, layout, config, tracking, None if trend is None else trend[:3])
 
 def _original_indices(pool_indices, local_indices):
     "Map fitted-pool rows back to the caller's original row positions."
@@ -92,7 +100,7 @@ def _saved_metadata(model):
     markers = [_saved_scalar(value) for value in _markers(model.missing_values, model._encoder.input_names)]
     dates = [(index,format) for index,format,_ in model._encoder._dates]
     excluded = {"missing_values", "date_columns"}
-    params = [(name,_saved_scalar(value)) for name,value in model.get_params().items() if name not in excluded]
+    params = [(name,_saved_scalar(value)) for name,value in _ForestFacade.get_params(model).items() if name not in excluded]
     return markers,dates,params
 
 def load(path):
@@ -145,7 +153,7 @@ def _finish_regression(model, encoder, native, pool_indices):
     _finish_common(model, encoder, native, pool_indices)
     model.oob_prediction_ = native.oob_prediction
     if model.oob_prediction_ is not None and encoder.trend is not None:
-        model.oob_prediction_ = np.where(model.oob_counts_ > 0, model.oob_prediction_ + encoder.trend[3], model.oob_prediction_)
+        model.oob_prediction_ = model.oob_prediction_ + encoder.trend[3][native.oob_indices]
     return model
 
 def _finish_classifier(model, encoder, native, pool_indices, target):
@@ -168,6 +176,28 @@ class _ForestFacade:
         self._param_names = tuple(k for k in params if k != "self")
         for k in self._param_names: setattr(self, k, params[k])
         self._model = None
+
+    def fit(self, X, y):
+        "Fit a forest to feature rows `X` and targets `y`."
+        return self._fit(X, y, self.n_trees, self.seed)
+
+    def _fit(self, X, y, trees, seed, grow=None):
+        if len(X) != len(y): raise ValueError(f"X has {len(X)} rows but y has {len(y)} values")
+        classifier = isinstance(self, FastForestClassifier)
+        self.replacement_ = _resolve_replacement(self.replacement, len(X), classifier)
+        def plan(outputs): return _fit_plan(len(X), trees, self.bootstrap_fraction, self.bootstrap_max, self.replacement_, self.oob, outputs)
+        estimate = _estimated_outputs(y, seed) if classifier else 1
+        resolved = plan(estimate)
+        indices = _pool_indices(len(X), resolved[2], seed)
+        pool = _TrainingPool(self, X, y, indices, seed, resolved[1])
+        if pool.outputs != estimate: resolved = plan(pool.outputs)
+        def fit_batch(seed, tracking=None):
+            config = _native_config(self.get_params(), self.replacement_, resolved, len(pool.target), seed, self.oob)
+            return pool.fit(config, tracking)
+        native = grow(fit_batch, pool.target, pool.outputs) if grow else fit_batch(seed)
+        if not classifier: return _finish_regression(self, pool.encoder, native, indices)
+        self.classes_,self.n_classes_ = pool.classes,len(pool.classes)
+        return _finish_classifier(self, pool.encoder, native, indices, pool.target)
 
     def split_importance(self, feature_names=None):
         "Return fast split-gain importance; prefer permutation importance for reliable analysis."
@@ -219,23 +249,6 @@ class FastForest(_ForestFacade):
         min_stat_agreement=_REG_DEFAULTS["min_stat_agreement"], stat_components=_REG_DEFAULTS["stat_components"], frequency=_REG_DEFAULTS["frequency"],
         natural_sort=_REG_DEFAULTS["natural_sort"], order=None, detrend=False):
         self._init_params(locals())
-
-    def fit(self, X, y):
-        "Fit the forest to feature rows `X` and regression targets `y`."
-        replacement = _resolve_replacement(self.replacement, len(X))
-        _,self.n_trees_,sample_rows,pool_indices = _fit_pool(X, y, self.n_trees, self.bootstrap_fraction, self.bootstrap_max,
-            replacement, self.oob, self.seed)
-        y = _vector(y, indices=pool_indices)
-        self._encoder = _Encoder(self.missing_values, self.date_columns, self.allow_new_missing, self.seed, self._stat_options(), self.order, sample_rows,
-            detrend=self.detrend)
-        X = self._encoder.fit_transform(X, pool_indices, y=y)
-        trend = self._encoder.trend
-        if trend is not None: y = y - trend[3]
-        self.date_columns_ = self._encoder.date_columns
-        self.replacement_ = replacement
-        config = _native_config(self.get_params(), replacement, (self.n_trees_, sample_rows), len(y), self.seed, self.oob)
-        native = _Forest.fit(X, y, self._encoder.fit_layout, config, None, trend[:3] if trend is not None else None)
-        return _finish_regression(self, self._encoder, native, pool_indices)
 
     def predict(self, X):
         "Predict regression targets for feature rows `X`."
@@ -296,24 +309,6 @@ class FastForestClassifier(_ForestFacade):
         min_stat_agreement=_CLASS_DEFAULTS["min_stat_agreement"], stat_components=_CLASS_DEFAULTS["stat_components"], frequency=_CLASS_DEFAULTS["frequency"],
         natural_sort=_CLASS_DEFAULTS["natural_sort"], order=None):
         self._init_params(locals())
-
-    def fit(self, X, y):
-        "Fit the forest to feature rows `X` and arbitrary class labels `y`."
-        replacement = _resolve_replacement(self.replacement, len(X), classification=True)
-        n_rows,_,sample_rows,pool_indices = _fit_pool(X, y, self.n_trees, self.bootstrap_fraction, self.bootstrap_max,
-            replacement, self.oob, self.seed, classification=True)
-        self.classes_,y = _class_vector(y, pool_indices)
-        self.n_classes_ = len(self.classes_)
-        self._encoder = _Encoder(self.missing_values, self.date_columns, self.allow_new_missing, self.seed, self._stat_options(), self.order, sample_rows)
-        X = self._encoder.fit_transform(X, pool_indices, y_class=(y, self.n_classes_))
-        self.date_columns_ = self._encoder.date_columns
-        outputs = max(1, self.n_classes_-1)
-        self.n_trees_,_,_ = _fit_plan(n_rows, self.n_trees, self.bootstrap_fraction, self.bootstrap_max,
-            replacement, self.oob, outputs)
-        self.replacement_ = replacement
-        config = _native_config(self.get_params(), replacement, (self.n_trees_, sample_rows), len(y), self.seed, self.oob)
-        native = _ClassifierForest.fit(X, y, self.n_classes_, self._encoder.fit_layout, config, None)
-        return _finish_classifier(self, self._encoder, native, pool_indices, y)
 
     def predict_proba(self, X):
         "Return one probability per `(row, class)`, ordered as `classes_`."
