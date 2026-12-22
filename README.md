@@ -815,13 +815,11 @@ For mixed data, the sklearn benchmarks use a custom pipeline based on [scikit-le
 
 ### Reproducing the benchmarks
 
-Install the development dependencies and release build, then reproduce one dataset with:
+To benchmark California Housing, activate a virtual environment and run these commands from the repository root. `metadata-only=1` skips the Rust build during installation. `cargo develop` builds the Python extension and command-line tools.
 
 ```bash
-pip install -e '.[dev]'
-cargo build --release --bins
-python tools/stage_binaries.py
-maturin develop --release
+pip install -C metadata-only=1 -e '.[dev]'
+cargo develop
 python tools/accuracy.py --dataset california
 ```
 
@@ -956,7 +954,7 @@ importance = concrete.feature_importance(Xc_valid, yc_valid)
 importance.plot();
 ```
 
-![](index_files/0163a33824a0.png)
+![](index_files/a9ba08abd33e.png)
 
 Correlated features can substitute for one another and therefore look individually unimportant. Permute them together to measure their joint importance:
 
@@ -989,7 +987,7 @@ explanation.row(0)
 explanation.plot(0);
 ```
 
-![](index_files/724f23d500cd.png)
+![](index_files/bfacda795e7c.png)
 
 ```python
 tree_predictions = concrete.predict_trees(Xc_valid)
@@ -1011,20 +1009,20 @@ age = concrete.partial_dependence(Xc_train, "age")
 age.plot();
 ```
 
-![](index_files/aaea570b40b7.png)
+![](index_files/e4836563bd21.png)
 
 ```python
 age.plot(clusters=5);
 ```
 
-![](index_files/147638be44df.png)
+![](index_files/edadf801ea73.png)
 
 ```python
 interaction = concrete.partial_dependence(Xc_train, ["cement", "water"])
 interaction.plot();
 ```
 
-![](index_files/d7ba49ab6b06.png)
+![](index_files/c779195efb4f.png)
 
 Partial dependence repeatedly replaces the selected feature values and averages the resulting predictions. ICE retains the individual prediction lines. These plots describe the fitted model rather than a causal intervention, and highly correlated features can produce unrealistic synthetic rows.
 
@@ -1057,13 +1055,13 @@ relations.groups(threshold=0.2)
 relations.plot_dendrogram();
 ```
 
-![](index_files/32b602c9cf12.png)
+![](index_files/a60b3257f3d9.png)
 
 ```python
 relations.plot();
 ```
 
-![](index_files/e6d0288d0bbf.png)
+![](index_files/076484b55b38.png)
 
 `feature_dependence` complements correlation: it measures how predictable each feature is from the others, in any nonlinear form the forest can capture.
 
@@ -1081,6 +1079,6 @@ array([ 0.91981745,  0.87221277,  0.93467766,  0.91137922,  0.9297995 ,
 dependence.plot();
 ```
 
-![](index_files/184b2141145e.png)
+![](index_files/1f13b3b83f71.png)
 
 `feature_relations` uses tie-aware Spearman correlation and average linkage implemented directly with NumPy. `feature_dependence` detects nonlinear redundancy by treating each feature in turn as a target, fitting a small forest from the remaining features, and measuring grouped prediction and permutation dependence.
