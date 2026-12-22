@@ -49,11 +49,17 @@ jobs:
           cargo stage --profile dist ${{ runner.os == 'Linux' && '--zig --manylinux 2_31' || '' }}
       - uses: AnswerDotAI/workflows/maturin-build@master
         with:
-          args: --profile dist --out dist ${{ runner.os == 'Linux' && '--zig' || '' }}
+          args: --profile dist --out dist/wheels ${{ runner.os == 'Linux' && '--zig' || '' }}
           manylinux: '2_31'
+      - name: Package Unix CLIs
+        if: runner.os != 'Windows' && matrix.os != 'ubuntu-24.04-arm'
+        run: tar -czf "dist/fastforest-cli-${RUNNER_OS}-${RUNNER_ARCH}.tar.gz" LICENSE README.md -C target/wheel-data/scripts .
+      - name: Package Windows CLIs
+        if: runner.os == 'Windows'
+        run: Compress-Archive -Path LICENSE,README.md,target/wheel-data/scripts/* -DestinationPath "dist/fastforest-cli-$env:RUNNER_OS-$env:RUNNER_ARCH.zip"
       - uses: actions/upload-artifact@v7
         with:
-          name: wheels-${{ matrix.os }}
+          name: dist-${{ matrix.os }}
           path: dist
 
   cli:
@@ -68,32 +74,25 @@ jobs:
         with:
           r2-url: ${{ secrets.SCCACHE_R2 }}
       - run: cargo test --release -p fastforest
-      - run: cargo build -p fastforest --profile dist --bins
-      - run: cargo test -p fastforest --profile dist compiled::tests::standalone_executable_story -- --ignored
-      - name: Package Unix CLIs
-        if: runner.os != 'Windows'
-        shell: bash
-        run: |
-          mkdir -p package dist
-          cp target/dist/fastforest-fit target/dist/fastforest-predict target/dist/fastforest-compile target/dist/fastforest-convert target/dist/viewcsv package/
-          cp LICENSE README.md package/
-          tar -czf "dist/fastforest-cli-${RUNNER_OS}-${RUNNER_ARCH}.tar.gz" -C package .
-      - name: Package Windows CLIs
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force package,dist
-          Copy-Item target/dist/fastforest-fit.exe,target/dist/fastforest-predict.exe,target/dist/fastforest-compile.exe,target/dist/fastforest-convert.exe,target/dist/viewcsv.exe package/
-          Copy-Item LICENSE,README.md package/
-          Compress-Archive -Path package/* -DestinationPath "dist/fastforest-cli-$env:RUNNER_OS-$env:RUNNER_ARCH.zip"
-      - uses: actions/upload-artifact@v7
-        with:
-          name: cli-${{ matrix.os }}
-          path: dist
+      - run: cargo test -p fastforest --profile dist --test file -- --ignored
 
-  publish:
+  publish-crate:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [test, build, cli]
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - id: auth
+        uses: rust-lang/crates-io-auth-action@v1
+      - run: cargo publish -p fastforest
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+
+  publish:
+    needs: publish-crate
     runs-on: ubuntu-latest
     permissions:
       id-token: write
@@ -102,20 +101,15 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with:
-          pattern: wheels-*
+          pattern: dist-*
           path: dist
-          merge-multiple: true
-      - uses: actions/download-artifact@v8
-        with:
-          pattern: cli-*
-          path: release
           merge-multiple: true
       - uses: softprops/action-gh-release@v3
         with:
           files: |
-            dist/*
-            release/*
+            dist/wheels/*
+            dist/fastforest-cli-*
           generate_release_notes: true
       - uses: pypa/gh-action-pypi-publish@release/v1
         with:
-          packages-dir: dist/
+          packages-dir: dist/wheels/

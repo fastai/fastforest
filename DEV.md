@@ -19,7 +19,7 @@ src/file.rs                   bounded CSV/Arrow ingestion around one shared Arro
 src/csv_view.rs               typed compact CSV inspection and sampling
 src/cli.rs                    shared argument parsing for the native executables
 src/compiled.rs               Cargo-built predictor with embedded model bytes
-src/bin/                      four pure Rust command-line executables
+src/bin/                      five pure Rust command-line executables
 py/src/lib.rs                 private PyO3 Arrow boundary and NumPy result bindings
 python/fastforest/__init__.py thin public API re-export
 python/fastforest/core.py     public estimators and model orchestration
@@ -48,7 +48,7 @@ meta/meta_benchmark/          large 24-configuration meta-sweep (untracked)
 meta/meta_advisor/            held-out advisor artifacts (untracked)
 ```
 
-The published `fastforest` crate has no Python dependency and builds all five native binaries. The unpublished `fastforest-py` crate in `py/` contains PyO3, rust-numpy, and the PyArrow boundary. `cargo develop` builds both and installs the extension and executables into the active venv. Bare `cargo test` shares their ordinary library builds. Build a local distribution wheel with `ship-rs-build --profile dist`. Wheels use `fastws.build_backend` to stage native binaries before maturin packages them.
+The `fastforest` crate builds all five command-line tools without Python. The unpublished `fastforest-py` crate in `py/` contains the PyO3 bindings and interfaces to NumPy and PyArrow. `cargo develop` installs the extension and tools into the active virtual environment. To build a local wheel with `fastws.build_backend`, run `ship-rs-build --profile dist`.
 
 ## Design
 
@@ -115,7 +115,7 @@ pytest -q
 chkstyle python/fastforest tests tools
 ```
 
-The `release` profile is the default development and research build (`[tool.fastws] dev-profile = "release"`). It compiles optimized and incremental with `debug = false` to keep local binaries small and `cargo develop` fast. Set `CARGO_PROFILE_RELEASE_DEBUG=true` (or `line-tables-only`) when profiling needs debug symbols, and use `--profile debugging` for an unoptimized, checked build. CI ships the `dist` profile, which enables thin LTO with 16 codegen units, disables incremental compilation, and strips the result.
+`cargo develop` defaults to `release` (optimized, incremental, `debug = false`). For profiling, set `CARGO_PROFILE_RELEASE_DEBUG` to `true` or `line-tables-only`. Use `--profile debugging` for an unoptimized build with checks. The `dist` profile uses thin LTO with 16 codegen units, disables incremental compilation and strips the binaries.
 
 For performance measurements:
 
@@ -251,4 +251,6 @@ Once the repository has been created and added to the workspace, release flow is
 2. Confirm the release version in `Cargo.toml`.
 3. Run `ship-release`.
 
-GitHub Actions builds Linux, macOS, and Windows wheels containing the Python extension and all five native binaries. The shared `fastws.build_backend` stages the binaries for source builds. CI currently publishes wheels, tests and archives the binaries independently on those operating systems, and attaches the CLI archives to tagged GitHub releases.
+GitHub Actions packages the binaries from `cargo stage --profile dist` in both wheels and CLI archives on Linux x86-64, macOS ARM64 and Windows x86-64. Linux ARM64 gets a wheel only. Linux builds use Zig to target glibc 2.31. The Rust tests run independently of packaging.
+
+Before the first CI publication, publish the initial Rust crate manually and register `fastai/fastforest` and `ci.yml` as its trusted publisher on crates.io. On subsequent version tags, CI publishes the crate before uploading wheels to PyPI and attaching wheels and CLI archives to the GitHub release.
