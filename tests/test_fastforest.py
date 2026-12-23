@@ -7,14 +7,14 @@ from fastforest import FastForest,FastForestClassifier,feature_dependence,featur
 from fastforest.auto import AutoForest,AutoForestClassifier
 from fastforest._core import _sample_indices
 from fastforest.preprocessing import _Encoder
-from fastforest.tools import forest_suite,screen,validate
+from fastforest.tools import advisor_features,forest_suite,screen,sweep_rows,validate
 
 def test_signed_zero_and_new_missing_preprocessing(tmp_path):
     X = np.array([[0.], [-0.], [1.], [-1.]], dtype=np.float32)
     tiny = FastForest(n_trees=2, seed=42).fit(X, X[:,0])
     assert tiny.replacement_ and np.isfinite(tiny.predict(X)).all()
-    train = pd.DataFrame({"number":[1.,2.,3.,4.], "label":["a","b","b","c"]})
-    missing = pd.DataFrame({"number":[np.nan,2.], "label":[None,"a"]})
+    train = pd.DataFrame({"number":[1.,2.,3.,4.], "label":["001","1","1","c"]})
+    missing = pd.DataFrame({"number":[np.nan,2.], "label":[None,"001"]})
     with pytest.raises(ValueError, match="had none during training"):
         FastForest(n_trees=2, seed=42).fit(train, X[:,0]).predict(missing)
     permissive = FastForest(n_trees=2, seed=42, allow_new_missing=True).fit(train, X[:,0])
@@ -27,7 +27,7 @@ def test_signed_zero_and_new_missing_preprocessing(tmp_path):
     restored = load(tmp_path/"permissive.ffm")
     assert restored.allow_new_missing and np.array_equal(restored.predict(missing), permissive.predict(missing))
     assert np.array_equal(restored.explain(missing).prediction, restored.predict(missing))
-    assert restored.partial_dependence(missing.assign(number=np.nan), "label").grids[0].tolist() == ["a"]
+    assert restored.partial_dependence(missing.assign(number=np.nan), "label").grids[0].tolist() == ["001"]
     assert feature_relations(missing.assign(number=np.nan, other=np.nan)).correlation[0,2] == 0
 
 def test_fit_predict_oob_story(tmp_path):
@@ -117,9 +117,7 @@ def test_fit_predict_oob_story(tmp_path):
     assert mixed_model.column_info_[3].all_int and mixed_model.column_info_[3].encoded_features == ("x3",)
     assert mixed_model.column_info_[4].encoded_features == ()
     assert mixed_model.column_info_[2].encoded_features == ("x2",) # the agreement gate rejects a non-transferable statistic
-    assert len(mixed_model._encoder.missing_ranks) == len(mixed_model._encoder.encoded_names)
     assert mixed_model.column_info_[0].encoded_features == ("x0",) and not any(name.endswith("_missing") for name in mixed_model._encoder.encoded_names)
-    assert mixed_model._encoder.missing_ranks[0] != np.iinfo(np.uint32).max
     assert mixed_model.column_info_[1].encoded_features == ("x1",)
     stat_model = FastForest(n_trees=20, seed=42, missing_values={0:"NA"}, target_statistics=True, frequency=True,
         min_rows_per_level=1, min_stat_agreement=0).fit(mixed_frame, mixed_y)
@@ -230,7 +228,6 @@ def test_fit_predict_oob_story(tmp_path):
     borrowed_values = borrowed.fit_transform(mixed_frame, pool)
     owned_values = owned.fit_transform(mixed_frame.iloc[pool])
     assert np.array_equal(borrowed_values, owned_values)
-    assert np.array_equal(borrowed.cutoff_values, owned.cutoff_values)
     assert borrowed.column_info == owned.column_info and borrowed.encoded_names == owned.encoded_names
 
     dated = pd.DataFrame({"eventDate":["2023-12-31 23:30:15", "2024-01-01 00:00:00", "2024-02-29 12:05:09", "2024-04-01 08:15:30",
@@ -335,6 +332,20 @@ def test_bounded_pool_defaults_story(tmp_path):
     labels = np.where(y[:600]>np.median(y[:600]), "high", "low")
     auto_classifier = AutoForestClassifier(autogrow=True, tree_batch_size=8, max_trees=16, min_improvement=.99, seed=42).fit(X[:600], labels)
     assert auto_classifier.n_trees_ == 8 and auto_classifier.predict_proba(X[:4]).shape == (4,2)
+
+def test_advisor_features():
+    model = FastForest(seed=42)
+    suite = forest_suite(model)[:8]
+    X = np.random.default_rng(42).random((200, 3))
+    rows,expected = [],[]
+    for name,y in (("sum", X[:,0]+X[:,1]), ("difference", 10*(X[:,1]-X[:,2]))):
+        report = screen(model, X[:150], y[:150], suite)
+        valid = validate(model, X[:150], y[:150], X[150:], y[150:], suite, trees=4)
+        rows.extend(sweep_rows(suite, report, valid, dict(dataset=name, rows=len(X))))
+        expected.append(report.results[-1].oob_loss/report.results[0].oob_loss)
+    features = advisor_features(pd.DataFrame(rows), sweep_labels=[label for label,_,_ in reversed(suite)])
+    assert np.allclose(features.hparam_rel_oob1, np.repeat(expected, len(suite)))
+    assert (features.hparam_rel_oob8 == 1).all()
 
 def test_multiclass_prediction_oob_and_analysis_story(tmp_path):
     rng = np.random.default_rng(42)

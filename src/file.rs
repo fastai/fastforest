@@ -159,8 +159,7 @@ fn fit_sampled(
                     detrend: options.detrend })?;
             let y = match &trend { Some(trend) => Array1::from_iter(y.iter().zip(&trend.values).map(|(&y, &fitted)| y - fitted)), None => Array1::from_vec(y) };
             let config = fit_config(options, replacement, plan.n_trees, plan.rows_per_tree.min(x.nrows()));
-            let (cutoff_values, cutoff_offsets, missing_ranks, _, _, _, _) = encoder.training_layout();
-            let mut forest = Forest::fit(x.view(), encoder.projections(), y.view(), &cutoff_values, &cutoff_offsets, &missing_ranks, &config)?;
+            let mut forest = Forest::fit(x.view(), &encoder, y.view(), &config, None)?;
             forest.trend = trend.map(|trend| (trend.feature, trend.intercept, trend.slope));
             Ok(SavedModel::regression(encoder, forest, metadata))
         }
@@ -177,9 +176,7 @@ fn fit_sampled(
                 predictors, &metadata.markers, options.allow_new_missing, dates, options.seed, &options.stat_options,
                 StatContext { target, order_column, agreement_sample_rows: plan.rows_per_tree.min(predictors.num_rows()), detrend: options.detrend })?;
             let config = fit_config(options, replacement, plan.n_trees, plan.rows_per_tree.min(x.nrows()));
-            let (cutoff_values, cutoff_offsets, missing_ranks, _, _, _, _) = encoder.training_layout();
-            let forest =
-                ClassifierForest::fit(x.view(), encoder.projections(), y.view(), classes.len(), &cutoff_values, &cutoff_offsets, &missing_ranks, &config)?;
+            let forest = ClassifierForest::fit(x.view(), &encoder, y.view(), classes.len(), &config, None)?;
             Ok(SavedModel::classification(encoder, forest, metadata, classes))
         }
     }

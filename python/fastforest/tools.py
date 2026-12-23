@@ -13,13 +13,6 @@ class Metric:
     label: str
     maximize: bool
 
-@dataclass(frozen=True)
-class DatasetView:
-    dataset: str
-    comparison: str = None
-    link: bool = True
-    models: tuple = None
-
 REGRESSION = (Metric("rmse", "RMSE ↓", False), Metric("r2", "R² ↑", True),
     Metric("fit", "Fit (s) ↓", False), Metric("predict", "Predict (s) ↓", False))
 CLASSIFICATION = (Metric("f1", "F1 acc ↑", True), Metric("log_loss", "Log loss ↓", False),
@@ -165,33 +158,33 @@ def advisor_features(data, categorical=False, task=None, sweep_labels=None, para
     "Build advisor inputs from one row per screened forest configuration."
     import pandas as pd
     data = data.copy()
-    tasks = data.task.unique()
+    tasks = set(data.task)
     if task is None:
         if len(tasks) != 1: raise ValueError("task is required when advisor rows contain multiple tasks")
-        task = tasks[0]
-    if task not in ("regression", "classification") or set(tasks) != {task}: raise ValueError(f"invalid advisor task {task!r}")
+        task, = tasks
+    if task not in ("regression", "classification") or tasks != {task}: raise ValueError(f"invalid advisor task {task!r}")
     if "n_rows" not in data: data["n_rows"] = data.rows
     for name in ("n_missing_cols", "n_observed_missing_cols", "n_date_cols", "n_grouped_cols"):
         if name not in data: data[name] = 0
-    screen_default = data.loc[data.label == "defaults", ["dataset", "screen_oob_loss", "screen_train_loss"]].set_index("dataset")
-    data["screen_oob_relative"] = data.screen_oob_loss/data.dataset.map(screen_default.screen_oob_loss)
-    data["screen_train_relative"] = data.screen_train_loss/data.dataset.map(screen_default.screen_train_loss)
-    if sweep_labels is not None:
-        if len(sweep_labels) != 8 or len(set(sweep_labels)) != 8: raise ValueError("sweep_labels must contain eight unique configurations")
-        for number,label in enumerate(sweep_labels, 1):
-            values = data.loc[data.label == label, ["dataset", "screen_oob_relative"]].set_index("dataset").screen_oob_relative
-            if len(values) != data.dataset.nunique(): raise ValueError(f"every dataset must contain {label!r}")
-            data[f"hparam_rel_oob{number}"] = data.dataset.map(values)
+    measures = ["screen_oob_loss", "screen_train_loss", "screen_nodes_mean", "screen_depth_mean"]
+    defaults = data.loc[data.label == "defaults", ["dataset", *measures]].set_index("dataset")
+    for name in measures:
+        data[name.removesuffix("_loss")+"_relative"] = data[name]/data.dataset.map(defaults[name])
     data["changed_param"] = data.label.str.partition("=")[0].where(~data.label.str.startswith("joint_"), "joint")
-    for name in ("screen_nodes_mean", "screen_depth_mean"):
-        baseline = data.loc[data.label == "defaults", ["dataset", name]].set_index("dataset")[name]
-        data[f"{name}_relative"] = data[name]/data.dataset.map(baseline)
     inputs = ["n_rows", "n_raw_cols", "n_logical_cols", "n_encoded_cols", "n_numeric_cols", "n_lexical_cols",
         "n_binary_cols", "n_low_card_cols", "n_high_card_cols", "n_constant_cols", "n_observed_missing_cols", "n_date_cols",
         "screen_oob_loss", "screen_train_loss", "screen_oob_relative", "screen_train_relative",
         "screen_coverage", "screen_evaluated_rows", "screen_nodes_mean", "screen_depth_mean",
         "screen_nodes_mean_relative", "screen_depth_mean_relative", "full_trees", "full_pool_rows", "changed_param"]
-    if sweep_labels is not None: inputs += [f"hparam_rel_oob{number}" for number in range(1,9)]
+    if sweep_labels is not None:
+        if len(sweep_labels) != 8 or len(set(sweep_labels)) != 8: raise ValueError("sweep_labels must contain eight unique configurations")
+        n_datasets = data.dataset.nunique()
+        for number,label in enumerate(sweep_labels, 1):
+            values = data.loc[data.label == label, ["dataset", "screen_oob_relative"]].set_index("dataset").screen_oob_relative
+            if len(values) != n_datasets: raise ValueError(f"every dataset must contain {label!r}")
+            name = f"hparam_rel_oob{number}"
+            data[name] = data.dataset.map(values)
+            inputs.append(name)
     inputs += (["target_mean", "target_std", "target_unique_fraction"] if task == "regression" else
         ["n_classes", "majority_fraction", "target_entropy", "target_unique_fraction"])
     upstream = ["task_type", "domain", "source", "has_datetime", "has_categorical", "has_numerical", "has_binary",
@@ -264,7 +257,8 @@ class _Sweep:
         if not self.configs: raise ValueError("configs must contain at least one configuration")
         if len(X) != len(y): raise ValueError(f"X has {len(X)} rows but y has {len(y)} values")
         self.rows,self.trees,self.oob = len(X),trees,oob
-        self.replacements = [_resolve_replacement(params["replacement"], self.rows, classifier) for _,_,params in self.configs]
+        self.replacements = [_resolve_replacement(self.rows, params["replacement"], classifier) for _,_,params in self.configs]
+        self.statistics = [params.get("target_statistics", model.target_statistics) for _,_,params in self.configs]
         outputs = _estimated_outputs(y, self.seed) if classifier else 1
         self.plans = [self.plan(i, outputs) for i in range(len(self.configs))]
 
@@ -283,7 +277,7 @@ def screen(model, X, y, configs=None, trees=8, seed=None):
     if trees < 1: raise ValueError("trees must be positive")
     sweep = _Sweep(model, X, y, configs, seed, trees, True)
     task,seed,configs = sweep.task,sweep.seed,sweep.configs
-    if any(params.get("target_statistics", model.target_statistics) != model.target_statistics for _,_,params in configs):
+    if any(value != model.target_statistics for value in sweep.statistics):
         raise ValueError("screen shares one encoder across configurations; use validate for target_statistics changes")
     for (_,_,params),replacement,plan in zip(configs, sweep.replacements, sweep.plans):
         if not replacement and plan[1] >= plan[2]:
@@ -296,9 +290,8 @@ def screen(model, X, y, configs=None, trees=8, seed=None):
     native_configs = [sweep.config(i, pool) for i in range(len(configs))]
     oob_rows = min(len(target), 40_000*pool.outputs)
     started = perf_counter()
-    layout = encoder.fit_layout
-    if task == "classification": forests = _ClassifierForest.fit_batch(encoded, target, len(pool.classes), layout, native_configs, oob_rows)
-    else: forests = _Forest.fit_batch(encoded, target, layout, native_configs, oob_rows)
+    if task == "classification": forests = _ClassifierForest.fit_batch(encoded, target, len(pool.classes), encoder._native, native_configs, oob_rows)
+    else: forests = _Forest.fit_batch(encoded, target, encoder._native, native_configs, oob_rows)
     batch_seconds = perf_counter()-started
 
     def result(config, forest):
@@ -311,32 +304,36 @@ def screen(model, X, y, configs=None, trees=8, seed=None):
     results = tuple(result(config, forest) for config,forest in zip(configs, forests))
     return ScreenReport(task, trees, pool_rows, batch_seconds, results, _feature_metadata(encoder) | _target_metadata(y, task))
 
-def validate(model, X_train, y_train, X_valid, y_valid, configs=None, seed=None, trees=None, allow_unseen_classes=False):
-    "Fit the same one-axis configurations and score train/validation data; `trees` overrides the ordinary resolved tree counts."
-    from .core import _TrainingPool,_pool_indices,_target,_vector
-    y_valid = _target(y_valid)
-    if len(X_valid) != len(y_valid): raise ValueError("feature and target row counts must match")
+def _validation_target(y, classes, allow_unseen_classes):
+    "Map validation labels to this pool's class IDs. For Brier loss, permitted unseen classes have zero predicted probability."
+    if classes is None: return y
+    lookup = {value:index for index,value in enumerate(classes)}
+    unseen = len(classes)
+    target = np.asarray([lookup.get(value, unseen) for value in y], dtype=np.uint32)
+    if not allow_unseen_classes and unseen in target:
+        raise ValueError(f"validation target contains unseen class {y[target == unseen][0]!r}")
+    return target
+
+def validate(model, X_train, y_train, X_valid, y_valid, configs=None, seed=None, trees=None, allow_unseen_classes=False, *, score_train=True):
+    """Fit one-axis configurations and score each on validation and training data.
+
+    `trees` overrides the resolved tree counts. Pass `score_train=False` to skip training predictions and report NaN for training loss."""
+    from .core import _TrainingPool,_pool_indices,_target
     sweep = _Sweep(model, X_train, y_train, configs, seed, trees, False)
     task,seed,configs = sweep.task,sweep.seed,sweep.configs
+    y_valid = _target(y_valid, regression=task == "regression")
+    if len(X_valid) != len(y_valid): raise ValueError("feature and target row counts must match")
     grouped = {}
-    for index,plan in enumerate(sweep.plans):
-        statistics = configs[index][2].get("target_statistics", model.target_statistics)
-        grouped.setdefault((tuple(plan), statistics), []).append(index)
+    for index,key in enumerate(zip(sweep.plans, sweep.statistics)): grouped.setdefault(key, []).append(index)
     results = [None]*len(configs)
     batch_seconds = 0.
     for ((_,rows_per_tree,pool_rows),statistics),indices_in_group in grouped.items():
         started = perf_counter()
         indices = _pool_indices(len(X_train), pool_rows, seed)
         pool = _TrainingPool(model, X_train, y_train, indices, seed, rows_per_tree, statistics)
-        if task == "regression": valid_target = _vector(y_valid)
-        else:
-            lookup = {value:index for index,value in enumerate(pool.classes)}
-            unseen = len(lookup)
-            valid_target = np.asarray([lookup.get(value,unseen) for value in y_valid], dtype=np.uint32)
-            if not allow_unseen_classes and unseen in valid_target:
-                raise ValueError(f"validation target contains unseen class {y_valid[valid_target == unseen][0]!r}")
+        valid_target = _validation_target(y_valid, pool.classes, allow_unseen_classes)
         fit_preprocess_seconds = perf_counter()-started
-        training = pool.encoder.transform(_take_rows(X_train, indices))
+        if score_train: training = pool.encoder.transform(_take_rows(X_train, indices))
         started = perf_counter()
         validation = pool.encoder.transform(X_valid)
         predict_preprocess_seconds = perf_counter()-started
@@ -351,10 +348,9 @@ def validate(model, X_train, y_train, X_valid, y_valid, configs=None, seed=None,
             native_predict_seconds = perf_counter()-started
             validation_loss = _prediction_loss(task, prediction, valid_target)
             label,changes,_ = configs[index]
-            results[index] = ValidationResult(label, changes, validation_loss,
-                _prediction_loss(task, _predict(task, forest, training), pool.target), fit_preprocess_seconds+native_fit_seconds,
-                predict_preprocess_seconds+native_predict_seconds, forest.n_trees, pool_rows,
-                *_tree_means(forest))
+            train_loss = _prediction_loss(task, _predict(task, forest, training), pool.target) if score_train else np.nan
+            results[index] = ValidationResult(label, changes, validation_loss, train_loss, fit_preprocess_seconds+native_fit_seconds,
+                predict_preprocess_seconds+native_predict_seconds, forest.n_trees, pool_rows, *_tree_means(forest))
     return ValidationReport(task, batch_seconds, tuple(results))
 
 def _read_csv(path):
@@ -387,48 +383,36 @@ def _display(metric, value):
     else: text = f"{value:.2f}"
     return text,float(text.replace(",", ""))
 
-def _dataset_rows(results, view):
-    rows = [row for row in results if row["dataset"] == view.dataset]
-    if view.comparison:
-        models = {row["model"] for row in rows}
-        rows += [row for row in results if row["dataset"] == view.comparison and row["model"] not in models]
-    if view.models: rows = [row for row in rows if row["model"] in view.models]
-    return sorted(rows, key=lambda row: MODEL_ORDER.index(row["model"]))
-
 def _inline(*children):
     from fastcore.xml import Safe,to_xml
     return Safe(to_xml(children, indent=False))
 
-def _dataset_cell(row, detail, rowspan, link):
+def _dataset_cell(row, detail, rowspan):
     from fastcore.xml import A,Br,Strong,Sub,Td
-    label = A(row["label"], href=row["url"]) if link else row["label"]
+    label = A(row["label"], href=row["url"])
     children = Strong(label),Br(),Sub(f'{int(row["rows"]):,} rows · {row[f"{detail}_detail"]}')
     return Td(_inline(*children), rowspan=rowspan if rowspan > 1 else None)
 
-def mk_table(results, datasets, metrics, detail="benchmark", dataset_col=True):
-    "Render benchmark rows as HTML, bolding every best value after display rounding."
+def mk_table(results, datasets, metrics, detail="benchmark"):
+    "Render HTML rows for the requested dataset names in order, bolding every best value after display rounding."
     from fastcore.xml import Strong,Table,Tbody,Td,Th,Thead,Tr,to_xml
-    headers = ([Th("Dataset")] if dataset_col else [])+[Th("Model")]+[Th(metric.label, align="right") for metric in metrics]
+    from fastcore.basics import groupby
+    by_dataset = groupby(results, lambda r: r["dataset"])
+    headers = [Th("Dataset"), Th("Model")]+[Th(metric.label, align="right") for metric in metrics]
     body = []
-    for view in datasets:
-        rows = _dataset_rows(results, view)
-        if not rows: raise ValueError(f"no benchmark rows for {view.dataset!r}")
-        shown = [{metric.key:_display(metric, row[metric.key]) for metric in metrics if row[metric.key]} for row in rows]
-        best = {}
-        for metric in metrics:
-            values = [display[metric.key][1] for display in shown if metric.key in display]
-            best[metric.key] = (max if metric.maximize else min)(values) if values else None
+    for name in datasets:
+        rows = sorted(by_dataset.get(name, ()), key=lambda r: MODEL_ORDER.index(r["model"]))
+        if not rows: raise ValueError(f"no benchmark rows for {name!r}")
+        shown = [[] if row["status"] else [_display(metric, row[metric.key]) for metric in metrics] for row in rows]
+        columns = zip(*(display for display in shown if display))
+        best = [(max if metric.maximize else min)(value for _,value in col) for metric,col in zip(metrics, columns)]
         for index,(row,display) in enumerate(zip(rows, shown)):
-            cells = []
-            if dataset_col and index == 0: cells.append(_dataset_cell(rows[0], detail, len(rows), view.link))
+            cells = [_dataset_cell(row, detail, len(rows))] if index == 0 else []
             model = _inline(Strong(row["model"])) if row["model"].startswith("fastforest") else row["model"]
             cells.append(Td(model))
-            if row["status"]:
-                cells.append(Td(row["note"], colspan=len(metrics), align="center"))
-            else:
-                for metric in metrics:
-                    text,value = display[metric.key]
-                    value = _inline(Strong(text)) if value == best[metric.key] else text
-                    cells.append(Td(value, align="right"))
+            if row["status"]: cells.append(Td(row["note"], colspan=len(metrics), align="center"))
+            for (text,value),winner in zip(display, best):
+                if value == winner: text = _inline(Strong(text))
+                cells.append(Td(text, align="right"))
             body.append(Tr(*cells))
     return str(to_xml(Table(Thead(Tr(*headers)), Tbody(*body)))).rstrip()

@@ -8,11 +8,11 @@ use arrow_array::{
 use arrow_cast::display::array_value_to_string;
 use arrow_schema::DataType;
 use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, NaiveTime, Timelike};
-use ndarray::Array2;
+use ndarray::{Array2, ArrayView2};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::projection::Projections;
+use crate::projection::{Projections, TrainingData};
 use crate::{ForestError, SavedValue};
 
 const DATE_PARTS: [&str; 16] = [
@@ -142,12 +142,6 @@ impl FittedColumn { fn training_codes(&self) -> Option<&FitCodes> { self.encodin
 struct DateBase { codes: Arc<[u32]>, distinct: Arc<[NaiveDateTime]>, had_missing: bool }
 
 enum ArrangedColumn<T> { Raw(RawColumn), DatePart { date: T, part: u8 } }
-
-struct Parts<T> { unique: Vec<T>, codes: Vec<u32>, counts: Vec<usize>, median: T }
-
-struct PreparedColumn {
-    values: Values, codes: Vec<u32>, counts: Vec<usize>, median_numeric: Option<f32>, median_text: Option<String>, missing: Vec<bool>, all_int: bool
-}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Encoder {
@@ -607,26 +601,30 @@ fn date_base_codes(values: &[Option<NaiveDateTime>]) -> (Vec<u32>, Vec<NaiveDate
     (codes, distinct)
 }
 
-fn numeric_parts(values: Vec<Option<f32>>, name: &str) -> Result<Parts<f32>, ForestError> {
-    let observed: Vec<_> = values.iter().flatten().copied().collect();
-    if observed.iter().any(|value| !value.is_finite()) { return Err(invalid(format!("column {name:?} contains a non-finite numeric value"))); }
-    let mut unique = observed.clone();
-    unique.sort_unstable_by(|a, b| a.total_cmp(b));
-    unique.dedup_by(|left, right| left.total_cmp(right).is_eq());
-    let mut counts = vec![0; unique.len()];
-    let mut codes = Vec::with_capacity(values.len());
-    for value in &values {
-        if let Some(value) = value {
-            let code = unique.binary_search_by(|candidate| candidate.total_cmp(value)).unwrap();
-            counts[code] += 1;
-            codes.push(code as u32);
-        } else { codes.push(u32::MAX); }
-    }
-    let mut ordered = observed;
-    let middle = ordered.len() / 2;
-    ordered.select_nth_unstable_by(middle, |a, b| a.total_cmp(b));
-    let median = ordered[middle];
-    Ok(Parts { unique, codes, counts, median })
+/// Sorts values and drops repeats.
+fn distinct_floats(mut values: Vec<f32>) -> Vec<f32> {
+    values.sort_unstable_by(f32::total_cmp);
+    values.dedup_by(|left, right| left.total_cmp(right).is_eq());
+    values
+}
+
+/// Each row's level, with `u32::MAX` for a missing value, and the number of rows at each level.
+fn level_codes<T>(values: impl Iterator<Item = Option<T>>, levels: usize, level: impl Fn(T) -> usize) -> (Vec<u32>, Vec<usize>) {
+    let mut counts = vec![0; levels];
+    let codes = values.map(|value| {
+        value.map_or(u32::MAX, |value| {
+            let level = level(value);
+            counts[level] += 1;
+            level as u32
+        })
+    }).collect();
+    (codes, counts)
+}
+
+/// The level of the middle row in level order.
+fn median_level(counts: &[usize]) -> Option<usize> {
+    let (middle, mut seen) = (counts.iter().sum::<usize>() / 2, 0);
+    counts.iter().position(|count| { seen += count; seen > middle })
 }
 
 fn digit_run(bytes: &[u8]) -> usize { bytes.iter().take_while(|byte| byte.is_ascii_digit()).count() }
@@ -676,32 +674,19 @@ fn natural_cmp_suffix(mut l: &[u8], mut r: &[u8]) -> std::cmp::Ordering {
 
 pub(crate) fn level_cmp(natural: bool, left: &str, right: &str) -> std::cmp::Ordering { if natural { natural_cmp(left, right) } else { left.cmp(right) } }
 
-fn sorted_levels(mut values: Vec<String>, natural: bool) -> Vec<String> {
-    values.sort_unstable_by(|left, right| level_cmp(natural, left, right));
-    values.dedup();
-    values
-}
-
 fn level_code(levels: &[String], value: &str, natural: bool) -> Result<usize, usize> {
     levels.binary_search_by(|candidate| level_cmp(natural, candidate, value))
 }
 
-fn text_parts(values: Vec<Option<String>>, natural: bool) -> Parts<String> {
-    let mut observed: Vec<_> = values.iter().flatten().cloned().collect();
-    let unique = sorted_levels(observed.clone(), natural);
-    let mut counts = vec![0; unique.len()];
-    let mut codes = Vec::with_capacity(values.len());
-    for value in &values {
-        if let Some(value) = value {
-            let code = level_code(&unique, value, natural).unwrap();
-            counts[code] += 1;
-            codes.push(code as u32);
-        } else { codes.push(u32::MAX); }
-    }
-    let middle = observed.len() / 2;
-    observed.select_nth_unstable_by(middle, |left, right| level_cmp(natural, left, right));
-    let median = observed[middle].clone();
-    Parts { unique, codes, counts, median }
+/// Hashing finds the distinct labels, so only those are copied and sorted.
+fn fit_text(labels: &[Option<&String>], name: String, natural: bool) -> FittedColumn {
+    let distinct: HashSet<_> = labels.iter().flatten().copied().collect();
+    if distinct.is_empty() { return empty_fitted_column(name); }
+    let mut unique: Vec<_> = distinct.into_iter().cloned().collect();
+    unique.sort_unstable_by(|left, right| level_cmp(natural, left, right));
+    let levels: HashMap<_, _> = unique.iter().enumerate().map(|(level, label)| (label, level)).collect();
+    let (codes, counts) = level_codes(labels.iter().copied(), unique.len(), |label| levels[label]);
+    finish_column(name, Values::Text(unique), codes, counts, false)
 }
 
 fn empty_fitted_column(name: String) -> FittedColumn {
@@ -709,24 +694,26 @@ fn empty_fitted_column(name: String) -> FittedColumn {
             encodings: Vec::new(), stats: None }, encodings: Vec::new() }
 }
 
-fn finish_column(name: String, prepared: PreparedColumn) -> FittedColumn {
-    let PreparedColumn { values, mut codes, counts, median_numeric, median_text, missing, all_int } = prepared;
-    let had_missing = missing.iter().any(|value| *value);
-    if had_missing {
-        let missing_rank = counts.len() as u32;
-        codes.iter_mut().filter(|code| **code == u32::MAX).for_each(|code| *code = missing_rank);
-    }
+/// `codes` holds each row's level in `values`, or `u32::MAX` for a missing value, and `counts` the rows at each level.
+fn finish_column(name: String, values: Values, mut codes: Vec<u32>, counts: Vec<usize>, all_int: bool) -> FittedColumn {
     let cardinality = counts.len();
-    let mut fitted = Vec::new();
+    let mut had_missing = false;
+    for code in codes.iter_mut().filter(|code| **code == u32::MAX) { (*code, had_missing) = (cardinality as u32, true); }
+    let median = median_level(&counts);
+    let (median_numeric, median_text) = match &values {
+        Values::Numeric(unique) => (median.map(|level| unique[level]), None),
+        Values::Text(unique) | Values::Categorical(unique) => (None, median.map(|level| unique[level].clone())),
+    };
+    let mut encodings = Vec::new();
     if cardinality > 1 || had_missing {
-        let mut cutoff: Vec<_> = match &values {
+        let mut bounds: Vec<_> = match &values {
             Values::Numeric(unique) => rank_bounds(unique),
-            Values::Text(unique) | Values::Categorical(unique) => (0..unique.len()).map(|index| index.saturating_sub(1) as f32).collect(),
+            Values::Text(_) | Values::Categorical(_) => (0..cardinality).map(|level| level.saturating_sub(1) as f32).collect(),
         };
-        if had_missing { cutoff.push(f32::MAX); }
-        fitted.push(FittedEncoding { kind: Encoding::Ordered, bounds: cutoff, codes: FitCodes::Materialized(codes.into()) });
+        if had_missing { bounds.push(f32::MAX); }
+        encodings.push(FittedEncoding { kind: Encoding::Ordered, bounds, codes: FitCodes::Materialized(codes.into()) });
     }
-    FittedColumn { column: Column { name, values, all_int, median_numeric, median_text, had_missing, encodings: Vec::new(), stats: None }, encodings: fitted }
+    FittedColumn { column: Column { name, values, all_int, median_numeric, median_text, had_missing, encodings: Vec::new(), stats: None }, encodings }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -781,9 +768,7 @@ fn fit_counter(counts: &[u32]) -> (Vec<u32>, Vec<f32>) {
 }
 
 fn fit_float_ranks(values: &[f32]) -> (Vec<u32>, Vec<f32>) {
-    let mut distinct = values.to_vec();
-    distinct.sort_unstable_by(f32::total_cmp);
-    distinct.dedup_by(|left, right| left.total_cmp(right).is_eq());
+    let distinct = distinct_floats(values.to_vec());
     let bounds = rank_bounds(&distinct);
     let table = values.iter().map(|value| distinct.binary_search_by(|candidate| candidate.total_cmp(value)).unwrap() as u32).collect();
     (table, bounds)
@@ -1090,18 +1075,11 @@ fn derived_features(fitted: &mut FittedColumn, target: Option<&StatTarget<'_>>, 
 fn fit_date_part(base: DateBase, part: u8, name: String) -> FittedColumn {
     if base.distinct.is_empty() { return empty_fitted_column(name); }
     let values: Vec<f32> = base.distinct.iter().map(|&value| date_value(value, part)).collect();
-    let mut unique = values.clone();
-    unique.sort_unstable_by(f32::total_cmp);
-    unique.dedup_by(|left, right| left.total_cmp(right).is_eq());
+    let unique = distinct_floats(values.clone());
     let mut table: Vec<u32> = values.iter().map(|value| unique.binary_search_by(|candidate| candidate.total_cmp(value)).unwrap() as u32).collect();
     let mut counts = vec![0usize; unique.len()];
     for &code in base.codes.iter() { if let Some(&rank) = table.get(code as usize) { counts[rank as usize] += 1; } }
-    let observed = counts.iter().sum::<usize>();
-    let mut cumulative = 0;
-    let median = counts.iter().position(|count| {
-        cumulative += count;
-        cumulative > observed / 2
-    }).map(|index| unique[index]);
+    let median = median_level(&counts).map(|level| unique[level]);
     let mut encodings = Vec::new();
     if unique.len() > 1 || base.had_missing {
         let mut cutoff = rank_bounds(&unique);
@@ -1120,74 +1098,28 @@ fn fit_arranged(column: ArrangedColumn<DateBase>, name: String, natural: bool) -
 }
 
 fn fit_column(raw: RawColumn, name: String, natural: bool) -> Result<FittedColumn, ForestError> {
-    let raw = match raw {
+    let values = match raw {
         RawColumn::Bundle { codes, categories } => {
-            let mut counts = vec![0; categories.len()];
-            for code in codes.iter().flatten() { counts[*code as usize] += 1; }
-            let observed = codes.iter().flatten().count();
-            let mut cumulative = 0;
-            let median_code = counts.iter().position(|count| {
-                cumulative += count;
-                cumulative > observed / 2
-            }).unwrap_or(0) as u32;
-            let missing = codes.iter().map(Option::is_none).collect();
-            return Ok(finish_column(
-                name, PreparedColumn { values: Values::Categorical(categories.to_vec()),
-                    codes: codes.into_iter().map(|code| code.unwrap_or(u32::MAX)).collect(), counts, median_numeric: None,
-                    median_text: Some(categories[median_code as usize].clone()), missing, all_int: false }));
+            let (codes, counts) = level_codes(codes.into_iter(), categories.len(), |code| code as usize);
+            return Ok(finish_column(name, Values::Categorical(categories.to_vec()), codes, counts, false));
         }
         RawColumn::Categorical { codes, categories, null_value } => {
             let labels: Vec<_> =
-                codes.iter().map(|code| if *code < 0 { null_value.as_ref() } else { categories.get(*code as usize).and_then(Option::as_ref) }).collect();
-            let unique = sorted_levels(labels.iter().filter_map(|value| (*value).cloned()).collect(), natural);
-            if unique.is_empty() { return Ok(empty_fitted_column(name)); }
-            let mut counts = vec![0; unique.len()];
-            let ranked: Vec<_> = labels.iter().map(|value| {
-                value.map_or(u32::MAX, |value| {
-                    let code = level_code(&unique, value, natural).unwrap();
-                    counts[code] += 1;
-                    code as u32
-                })
-            }).collect();
-            let missing: Vec<_> = labels.iter().map(|value| value.is_none()).collect();
-            let observed = ranked.len() - missing.iter().filter(|value| **value).count();
-            let mut cumulative = 0;
-            let median_code = counts.iter().position(|count| {
-                cumulative += count;
-                cumulative > observed / 2
-            }).unwrap() as u32;
-            return Ok(finish_column(
-                name, PreparedColumn { median_text: Some(unique[median_code as usize].clone()), values: Values::Text(unique), codes: ranked, counts,
-                    median_numeric: None, missing, all_int: false }));
+                codes.iter().map(|&code| if code < 0 { null_value.as_ref() } else { categories.get(code as usize).and_then(Option::as_ref) }).collect();
+            return Ok(fit_text(&labels, name, natural));
         }
-        raw => raw,
-    };
-    let observed = match &raw {
-        RawColumn::Numeric(values) => values.iter().flatten().count(), RawColumn::Text(values) => values.iter().flatten().count(),
-        RawColumn::Categorical { .. } | RawColumn::Bundle { .. } => unreachable!()
-    };
-    if observed == 0 { return Ok(empty_fitted_column(name)); }
-    let numeric = match raw {
-        RawColumn::Numeric(values) => Some(values),
         RawColumn::Text(values) => match parse_numeric(&values, &name)? {
-            Some(parsed) => Some(parsed),
-            None => {
-                let missing: Vec<_> = values.iter().map(Option::is_none).collect();
-                let parts = text_parts(values, natural);
-                return Ok(finish_column(
-                    name, PreparedColumn { values: Values::Text(parts.unique), codes: parts.codes, counts: parts.counts, median_numeric: None,
-                        median_text: Some(parts.median), missing, all_int: false }));
-            }
+            Some(parsed) => parsed, None => return Ok(fit_text(&values.iter().map(Option::as_ref).collect::<Vec<_>>(), name, natural))
         },
-        RawColumn::Categorical { .. } | RawColumn::Bundle { .. } => unreachable!(),
+        RawColumn::Numeric(values) => values,
     };
-    let values = numeric.unwrap();
-    let missing: Vec<_> = values.iter().map(Option::is_none).collect();
-    let all_int = values.iter().flatten().all(|value| value.fract() == 0.0);
-    let parts = numeric_parts(values, &name)?;
-    Ok(finish_column(
-        name, PreparedColumn { values: Values::Numeric(parts.unique), codes: parts.codes, counts: parts.counts, median_numeric: Some(parts.median),
-            median_text: None, missing, all_int }))
+    let observed: Vec<_> = values.iter().flatten().copied().collect();
+    if observed.is_empty() { return Ok(empty_fitted_column(name)); }
+    if observed.iter().any(|value| !value.is_finite()) { return Err(invalid(format!("column {name:?} contains a non-finite numeric value"))); }
+    let all_int = observed.iter().all(|value| value.fract() == 0.0);
+    let unique = distinct_floats(observed);
+    let (codes, counts) = level_codes(values.into_iter(), unique.len(), |value| unique.binary_search_by(|candidate| candidate.total_cmp(&value)).unwrap());
+    Ok(finish_column(name, Values::Numeric(unique), codes, counts, all_int))
 }
 
 fn assemble_range<T: Copy + Default + Send + Sync>(features: &[Vec<T>], start: usize, rows: usize) -> Array2<T> {
@@ -1334,8 +1266,7 @@ impl Encoder {
         // Group by exact timestamps even when float32 elapsed seconds coincide.
         let date_codes = order.and_then(|pos| match &columns[pos] { ArrangedColumn::DatePart { date, .. } => Some(date.codes.clone()), _ => None });
         let natural = stats.natural_sort;
-        let fitted: Result<Vec<_>, _> = columns.into_par_iter().zip(logical_names).map(|(column, name)| fit_arranged(column, name, natural)).collect();
-        let mut fitted = fitted?;
+        let mut fitted = columns.into_par_iter().zip(logical_names).map(|(column, name)| fit_arranged(column, name, natural)).collect::<Result<Vec<_>, _>>()?;
         let explicit_order = if let Some(pos) = order && (stats.target_statistics || detrend) {
             let codes = match &date_codes {
                 Some(codes) => codes,
@@ -1446,21 +1377,35 @@ impl Encoder {
         Ok(Array2::from_shape_vec((batch.num_rows(), dates.len() * DATE_PARTS.len()), data).unwrap())
     }
 
-    pub fn training_layout(&self) -> (Vec<f32>, Vec<usize>, Vec<u32>, Vec<u32>, Vec<u32>, Vec<u32>, Vec<usize>) {
-        let projections = &self.projections;
-        (self.cutoff_values.clone(), self.cutoff_offsets.clone(), self.missing_ranks(), projections.phys.clone(), projections.base.clone(),
-            projections.tables.clone(), projections.offsets.clone())
+    /// Pair `x` with the projections it was encoded for, after checking that this encoder could have produced it.
+    pub(crate) fn training_data<'a>(&'a self, x: ArrayView2<'a, u32>, y_len: usize) -> Result<TrainingData<'a>, ForestError> {
+        if x.nrows() == 0 { return Err(invalid("training data must contain at least one row")); }
+        if x.nrows() > u32::MAX as usize { return Err(invalid("training data cannot exceed 2^32-1 rows")); }
+        if x.nrows() != y_len { return Err(invalid(format!("X has {} rows but y has {y_len} values", x.nrows()))); }
+        if self.projections.n_features() != self.encoded_to_raw.len() { return Err(invalid("an encoder loaded from a file cannot train a new forest")); }
+        let columns = self.projections.n_columns();
+        if x.ncols() != columns { return Err(invalid(format!("the encoder produced {columns} training columns, got {}", x.ncols()))); }
+        let data = TrainingData { matrix: x, projections: &self.projections };
+        for (feature, cutoffs) in self.cutoff_offsets.windows(2).enumerate() {
+            let (column, table) = data.source(feature);
+            let ranks = if table.is_empty() { cutoffs[1] - cutoffs[0] } else { table.len() };
+            if x.column(column).iter().any(|&rank| rank as usize >= ranks) {
+                return Err(invalid(format!("encoded feature {feature} contains a rank outside its cutoffs")));
+            }
+        }
+        Ok(data)
     }
 
-    pub fn projections(&self) -> &Projections { &self.projections }
+    /// The training matrix column that each encoded feature reads directly, or `u32::MAX` for one that reads a column through a lookup table.
+    pub fn direct_columns(&self) -> &[u32] { &self.projections.phys }
 
-    pub fn cutoff_values(&self) -> &[f32] { &self.cutoff_values }
+    pub(crate) fn cutoff_values(&self) -> &[f32] { &self.cutoff_values }
 
-    pub fn cutoff_offsets(&self) -> &[usize] { &self.cutoff_offsets }
+    pub(crate) fn cutoff_offsets(&self) -> &[usize] { &self.cutoff_offsets }
 
     pub fn encoded_to_raw(&self) -> &[usize] { &self.encoded_to_raw }
 
-    pub fn missing_ranks(&self) -> Vec<u32> {
+    pub(crate) fn missing_ranks(&self) -> Vec<u32> {
         self.columns.iter().flat_map(|column| {
             let rank = if column.had_missing { column.cardinality() as u32 } else { u32::MAX };
             column.encodings.iter().map(move |encoding| match encoding { Encoding::Ordered => rank, Encoding::Statistic(_) | Encoding::Counter => u32::MAX })
@@ -1495,44 +1440,31 @@ fn text_input(raw: RawColumn) -> Vec<Option<String>> {
 
 fn transform_column(raw: RawColumn, fitted: &Column, allow_new_missing: bool, natural: bool) -> Result<Vec<Vec<f32>>, ForestError> {
     if fitted.encodings.is_empty() { return Ok(Vec::new()); }
-    let missing = raw.missing();
-    if !fitted.had_missing && !allow_new_missing && let Some(row) = missing.iter().position(|missing| *missing) {
+    if !fitted.had_missing && !allow_new_missing && let Some(row) = raw.missing().iter().position(|missing| *missing) {
         return Err(invalid(format!("column {:?} has a missing value at row {row}, but had none during training", fitted.name)));
     }
+    let missing_code = fitted.had_missing.then(|| fitted.cardinality());
     let (ordered, codes): (Vec<f32>, Vec<Option<usize>>) = match &fitted.values {
         Values::Numeric(unique) => {
             let values = numeric_input(raw, fitted)?;
-            let codes = values.iter().map(|value| value.and_then(|value| unique.binary_search_by(|candidate| candidate.total_cmp(&value)).ok())).collect();
-            (values.iter().map(|value| value.unwrap_or(f32::NAN)).collect(), codes)
+            // Only statistics read a number's code, which takes a search to find.
+            let codes = if fitted.stats.is_none() { Vec::new() } else {
+                values.iter().map(|value| value.map_or(missing_code, |value| unique.binary_search_by(|candidate| candidate.total_cmp(&value)).ok())).collect()
+            };
+            (values.into_iter().map(|value| value.unwrap_or(f32::NAN)).collect(), codes)
         }
-        Values::Text(unique) => {
-            let values = text_input(raw);
-            let mut ordered = Vec::with_capacity(values.len());
-            let codes = values.iter().map(|value| match value {
-                None => { ordered.push(f32::NAN); None }
-                Some(value) => match level_code(unique, value, natural) {
-                    Ok(index) => { ordered.push(index as f32); Some(index) } Err(index) => { ordered.push(index as f32 - 0.5); None }
-                },
-            }).collect();
-            (ordered, codes)
-        }
+        Values::Text(unique) => text_input(raw).iter().map(|value| match value.as_ref().map(|value| level_code(unique, value, natural)) {
+            None => (f32::NAN, missing_code), Some(Ok(index)) => (index as f32, Some(index)), Some(Err(index)) => (index as f32 - 0.5, None)
+        }).unzip(),
         Values::Categorical(_) => {
             let RawColumn::Bundle { codes, .. } = raw else { return Err(invalid(format!("column {:?} expected bundled input", fitted.name))); };
-            (codes.iter().map(|code| code.map_or(f32::NAN, |code| code as f32)).collect(),
-                codes.into_iter().map(|code| code.map(|code| code as usize)).collect())
+            codes.into_iter().map(|code| code.map_or((f32::NAN, missing_code), |code| (code as f32, Some(code as usize)))).unzip()
         }
     };
-    let codes: Vec<Option<usize>> = if fitted.had_missing {
-        let missing_code = fitted.cardinality();
-        codes.iter().zip(&missing).map(|(&code, &is_missing)| if is_missing { Some(missing_code) } else { code }).collect()
-    } else { codes };
-    let result = fitted.encodings.iter().map(|encoding| match encoding {
+    let stats = || fitted.stats.as_ref().unwrap();
+    Ok(fitted.encodings.iter().map(|encoding| match encoding {
         Encoding::Ordered => ordered.clone(),
-        Encoding::Statistic(component) => {
-            let stats = fitted.stats.as_ref().unwrap();
-            codes.iter().map(|&code| stats.statistic(code, *component as usize)).collect()
-        }
-        Encoding::Counter => { let stats = fitted.stats.as_ref().unwrap(); codes.iter().map(|&code| stats.count(code)).collect() }
-    }).collect();
-    Ok(result)
+        Encoding::Statistic(component) => codes.iter().map(|&code| stats().statistic(code, *component as usize)).collect(),
+        Encoding::Counter => codes.iter().map(|&code| stats().count(code)).collect(),
+    }).collect())
 }

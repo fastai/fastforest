@@ -3,7 +3,7 @@ import numpy as np
 from ._core import Forest as _Forest
 from ._core import ClassifierForest as _ClassifierForest
 from ._core import _defaults as _native_defaults
-from ._core import _fit_plan,_resolve_replacement as _native_resolve_replacement,_sample_indices
+from ._core import _fit_plan,_resolve_replacement,_sample_indices
 from ._core import _load_model,_save_classification,_save_regression
 from ._core import _predict_classification_file,_predict_regression_file
 from ._core import _compile_classification,_compile_regression
@@ -17,14 +17,11 @@ __all__ = ["FastForest", "FastForestClassifier", "load", "ColumnInfo", "Importan
     "permutation_importance", "drop_column_importance", "partial_dependence", "feature_relations", "feature_dependence",
     "sklearn_preprocessor", "sklearn_hist_preprocessor", "__version__"]
 
-def _target(y, indices=None):
+def _target(y, indices=None, *, regression=False):
+    "Select a one-dimensional target, converting regression values to contiguous float32."
     y = np.asarray(_take_rows(y, indices))
     if y.ndim != 1: raise ValueError("y must be a one-dimensional array")
-    return y
-
-def _vector(y, indices=None):
-    "Convert regression targets to a contiguous float32 vector."
-    y = _target(y, indices)
+    if not regression: return y
     try: return np.ascontiguousarray(y, dtype=np.float32)
     except (TypeError,ValueError) as error: raise ValueError("y must be numeric") from error
 
@@ -47,12 +44,6 @@ def _estimated_outputs(y, seed):
     try: return max(1, len(np.unique(sample))-1)
     except TypeError: return 1
 
-def _resolve_replacement(replacement, n_rows, classification=False):
-    "Resolve adaptive row sampling or validate an explicit override."
-    if replacement is not None and not isinstance(replacement, (bool, np.bool_)):
-        raise ValueError("replacement must be True, False, or None")
-    return _native_resolve_replacement(n_rows, None if replacement is None else bool(replacement), classification)
-
 def _pool_indices(n_rows, pool_rows, seed):
     "Sorted pool selection: pool order carries nothing, and a sorted take is much faster."
     if pool_rows >= n_rows: return None
@@ -71,14 +62,14 @@ class _TrainingPool:
             self.outputs = len(self.classes)-1
         else:
             self.classes,self.outputs = None,1
-            self.target = _vector(y, indices)
+            self.target = _target(y, indices, regression=True)
             self.encoded = self.encoder.fit_transform(X, indices, y=self.target)
         self.fit_target = self.target if self.encoder.trend is None else self.target-self.encoder.trend[3]
 
     def fit(self, config, tracking=None):
-        layout,trend = self.encoder.fit_layout,self.encoder.trend
-        if self.classes is not None: return _ClassifierForest.fit(self.encoded, self.target, len(self.classes), layout, config, tracking)
-        return _Forest.fit(self.encoded, self.fit_target, layout, config, tracking, None if trend is None else trend[:3])
+        native,trend = self.encoder._native,self.encoder.trend
+        if self.classes is not None: return _ClassifierForest.fit(self.encoded, self.target, len(self.classes), native, config, tracking)
+        return _Forest.fit(self.encoded, self.fit_target, native, config, tracking, None if trend is None else trend[:3])
 
 def _original_indices(pool_indices, local_indices):
     "Map fitted-pool rows back to the caller's original row positions."
@@ -184,7 +175,7 @@ class _ForestFacade:
     def _fit(self, X, y, trees, seed, grow=None):
         if len(X) != len(y): raise ValueError(f"X has {len(X)} rows but y has {len(y)} values")
         classifier = isinstance(self, FastForestClassifier)
-        self.replacement_ = _resolve_replacement(self.replacement, len(X), classifier)
+        self.replacement_ = _resolve_replacement(len(X), self.replacement, classifier)
         def plan(outputs): return _fit_plan(len(X), trees, self.bootstrap_fraction, self.bootstrap_max, self.replacement_, self.oob, outputs)
         estimate = _estimated_outputs(y, seed) if classifier else 1
         resolved = plan(estimate)
@@ -293,7 +284,6 @@ class FastForest(_ForestFacade):
 
     def partial_dependence(self, X, features, **kwargs):
         "Compute partial dependence and ICE values for one or two features."
-        kwargs.setdefault("feature_names", self._encoder.input_names)
         return partial_dependence(self, X, features, **kwargs)
 
 class FastForestClassifier(_ForestFacade):

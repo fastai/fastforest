@@ -93,7 +93,7 @@ class _Auto:
         tracking = np.sort(_sample_indices(len(X), tracking_rows, self.seed_, 5))
         rest = np.setdiff1d(np.arange(len(X)), tracking)
         report = validate(self, _take_rows(X, rest), _take_rows(y, rest), _take_rows(X, tracking), _take_rows(y, tracking),
-            configs, seed=self.seed_, trees=8, allow_unseen_classes=True)
+            configs, seed=self.seed_, trees=8, allow_unseen_classes=True, score_train=False)
         baseline = report.results[0].validation_loss
         stats_losses = {}
         rung_baseline = baseline
