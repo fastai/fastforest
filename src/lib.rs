@@ -22,4 +22,3 @@ pub use file::{FileFitOptions, Task, convert_csv_to_arrow, fit_arrow, fit_csv, f
 pub use forest::{Config, FitPlan, Forest, ForestError, MaxFeatures, plan_fit, resolve_replacement, uniform_sample_indices};
 pub use model::{ModelMetadata, SavedModel, SavedValue};
 pub use preprocessing::{Column, Encoder, EncoderOptions, Encoding, StatContext, StatTarget, TrendFit, detect_dates};
-pub use projection::Projections;

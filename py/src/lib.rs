@@ -2,14 +2,14 @@ use arrow_array::RecordBatch;
 use arrow_pyarrow::PyArrowType;
 use ndarray::{Array2, ArrayView2};
 
-use numpy::{IntoPyArray, PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2};
+use numpy::{IntoPyArray, PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2, ToPyArray};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
 use fastforest::{
-    ClassifierForest, Config, Encoder, EncoderOptions, Encoding, Forest, ForestError, MaxFeatures, ModelMetadata, Projections, SavedModel, SavedValue,
-    StatContext, StatTarget, detect_dates, plan_fit, resolve_replacement,
+    ClassifierForest, Config, Encoder, EncoderOptions, Encoding, Forest, ForestError, MaxFeatures, ModelMetadata, SavedModel, SavedValue, StatContext,
+    StatTarget, detect_dates, plan_fit, resolve_replacement,
 };
 const PREDICTION_BLOCK_BYTES: usize = 64 << 20;
 
@@ -203,15 +203,6 @@ impl PyEncoder {
         Ok((Self { inner }, ranked.into_pyarray(py), trend))
     }
 
-    #[allow(clippy::type_complexity)]
-    fn training_layout<'py>(
-        &self, py: Python<'py>) -> PyResult<(Bound<'py, PyArray1<f32>>, Bound<'py, PyArray1<usize>>, Bound<'py, PyArray1<u32>>, Bound<'py, PyArray1<u32>>,
-        Bound<'py, PyArray1<u32>>, Bound<'py, PyArray1<u32>>, Bound<'py, PyArray1<usize>>,)> {
-        let (values, offsets, ranks, phys, base, tables, table_offsets) = self.inner.training_layout();
-        Ok((values.into_pyarray(py), offsets.into_pyarray(py), ranks.into_pyarray(py), phys.into_pyarray(py), base.into_pyarray(py), tables.into_pyarray(py),
-            table_offsets.into_pyarray(py)))
-    }
-
     #[staticmethod]
     #[pyo3(signature = (batch, markers, seed=None))]
     fn detect_dates(py: Python<'_>, batch: PyArrowType<RecordBatch>, markers: Vec<(u8, String)>, seed: Option<u64>) -> PyResult<Vec<(usize, String)>> {
@@ -241,9 +232,6 @@ impl PyEncoder {
     }
 
     #[getter]
-    fn cutoff_values<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f32>> { self.inner.cutoff_values().to_vec().into_pyarray(py) }
-
-    #[getter]
     fn input_names(&self) -> Vec<String> { self.inner.input_names().to_vec() }
 
     #[getter]
@@ -256,55 +244,27 @@ impl PyEncoder {
     fn bundle_layout(&self) -> Vec<(String, Vec<usize>, Vec<String>)> { self.inner.bundle_layout() }
 
     #[getter]
-    fn cutoff_offsets<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<usize>> { self.inner.cutoff_offsets().to_vec().into_pyarray(py) }
-
-    #[getter]
     fn encoded_to_raw<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<usize>> { self.inner.encoded_to_raw().to_vec().into_pyarray(py) }
 
     #[getter]
-    fn missing_ranks<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<u32>> { self.inner.missing_ranks().into_pyarray(py) }
+    fn direct_columns<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<u32>> { self.inner.direct_columns().to_pyarray(py) }
 }
 
 #[pyclass(name = "Forest", frozen)]
 struct PyForest { inner: Forest }
 
-type PyLayout<'py> = (
-    PyReadonlyArray1<'py, f32>,
-    PyReadonlyArray1<'py, usize>,
-    PyReadonlyArray1<'py, u32>,
-    PyReadonlyArray1<'py, u32>,
-    PyReadonlyArray1<'py, u32>,
-    PyReadonlyArray1<'py, u32>,
-    PyReadonlyArray1<'py, usize>,
-);
-
-struct NativeLayout<'a> { cutoff_values: &'a [f32], cutoff_offsets: &'a [usize], missing_ranks: &'a [u32], projections: Projections }
-
-fn native_layout<'a>(layout: &'a PyLayout<'_>) -> PyResult<NativeLayout<'a>> {
-    let (cutoff_values, cutoff_offsets, missing_ranks, phys, base, tables, table_offsets) = layout;
-    Ok(NativeLayout { cutoff_values: cutoff_values.as_slice()?, cutoff_offsets: cutoff_offsets.as_slice()?, missing_ranks: missing_ranks.as_slice()?,
-        projections: Projections { phys: phys.as_slice()?.to_vec(), base: base.as_slice()?.to_vec(), tables: tables.as_slice()?.to_vec(),
-            offsets: table_offsets.as_slice()?.to_vec() } })
-}
-
 #[pymethods]
 impl PyForest {
     #[staticmethod]
     fn fit(
-        py: Python<'_>, x: PyReadonlyArray2<'_, u32>, y: PyReadonlyArray1<'_, f32>, layout: PyLayout<'_>, config: PyBatchConfig,
+        py: Python<'_>, x: PyReadonlyArray2<'_, u32>, y: PyReadonlyArray1<'_, f32>, encoder: PyRef<'_, PyEncoder>, config: PyBatchConfig,
         tracking_indices: Option<PyReadonlyArray1<'_, usize>>, trend: Option<(usize, f64, f64)>) -> PyResult<Self> {
         let config = config.into_config()?;
         let x = x.as_array();
         let y = y.as_array();
-        let layout = native_layout(&layout)?;
+        let encoder: &Encoder = &encoder.inner;
         let tracking_indices = tracking_indices.as_ref().map(PyReadonlyArray1::as_slice).transpose()?;
-        let mut inner = py.detach(|| {
-            let (values, offsets, ranks) = (layout.cutoff_values, layout.cutoff_offsets, layout.missing_ranks);
-            match tracking_indices {
-                Some(indices) => Forest::fit_on_tracking(x, &layout.projections, y, values, offsets, ranks, &config, indices),
-                None => Forest::fit(x, &layout.projections, y, values, offsets, ranks, &config),
-            }
-        }).map_err(value_error)?;
+        let mut inner = py.detach(|| Forest::fit(x, encoder, y, &config, tracking_indices)).map_err(value_error)?;
         inner.trend = trend;
         Ok(Self { inner })
     }
@@ -313,15 +273,13 @@ impl PyForest {
 
     #[staticmethod]
     fn fit_batch(
-        py: Python<'_>, x: PyReadonlyArray2<'_, u32>, y: PyReadonlyArray1<'_, f32>, layout: PyLayout<'_>, configs: Vec<PyBatchConfig>, oob_rows: Option<usize>
-    ) -> PyResult<Vec<Py<PyForest>>> {
+        py: Python<'_>, x: PyReadonlyArray2<'_, u32>, y: PyReadonlyArray1<'_, f32>, encoder: PyRef<'_, PyEncoder>, configs: Vec<PyBatchConfig>,
+        oob_rows: Option<usize>) -> PyResult<Vec<Py<PyForest>>> {
         let configs = configs.into_iter().map(PyBatchConfig::into_config).collect::<PyResult<Vec<_>>>()?;
         let x = x.as_array();
         let y = y.as_array();
-        let layout = native_layout(&layout)?;
-        let forests = py
-            .detach(|| Forest::fit_batch(x, &layout.projections, y, layout.cutoff_values, layout.cutoff_offsets, layout.missing_ranks, &configs, oob_rows))
-            .map_err(value_error)?;
+        let encoder: &Encoder = &encoder.inner;
+        let forests = py.detach(|| Forest::fit_batch(x, encoder, y, &configs, oob_rows)).map_err(value_error)?;
         forests.into_iter().map(|inner| Py::new(py, PyForest { inner })).collect()
     }
 
@@ -391,20 +349,14 @@ struct PyClassifierForest { inner: ClassifierForest }
 impl PyClassifierForest {
     #[staticmethod]
     fn fit(
-        py: Python<'_>, x: PyReadonlyArray2<'_, u32>, y: PyReadonlyArray1<'_, u32>, n_classes: usize, layout: PyLayout<'_>, config: PyBatchConfig,
+        py: Python<'_>, x: PyReadonlyArray2<'_, u32>, y: PyReadonlyArray1<'_, u32>, n_classes: usize, encoder: PyRef<'_, PyEncoder>, config: PyBatchConfig,
         tracking_indices: Option<PyReadonlyArray1<'_, usize>>) -> PyResult<Self> {
         let config = config.into_config()?;
         let x = x.as_array();
         let y = y.as_array();
-        let layout = native_layout(&layout)?;
+        let encoder: &Encoder = &encoder.inner;
         let tracking_indices = tracking_indices.as_ref().map(PyReadonlyArray1::as_slice).transpose()?;
-        let inner = py.detach(|| {
-            let (values, offsets, ranks) = (layout.cutoff_values, layout.cutoff_offsets, layout.missing_ranks);
-            match tracking_indices {
-                Some(indices) => ClassifierForest::fit_on_tracking(x, &layout.projections, y, n_classes, values, offsets, ranks, &config, indices),
-                None => ClassifierForest::fit(x, &layout.projections, y, n_classes, values, offsets, ranks, &config),
-            }
-        }).map_err(value_error)?;
+        let inner = py.detach(|| ClassifierForest::fit(x, encoder, y, n_classes, &config, tracking_indices)).map_err(value_error)?;
         Ok(Self { inner })
     }
 
@@ -412,16 +364,13 @@ impl PyClassifierForest {
 
     #[staticmethod]
     fn fit_batch(
-        py: Python<'_>, x: PyReadonlyArray2<'_, u32>, y: PyReadonlyArray1<'_, u32>, n_classes: usize, layout: PyLayout<'_>, configs: Vec<PyBatchConfig>,
-        oob_rows: Option<usize>) -> PyResult<Vec<Py<PyClassifierForest>>> {
+        py: Python<'_>, x: PyReadonlyArray2<'_, u32>, y: PyReadonlyArray1<'_, u32>, n_classes: usize, encoder: PyRef<'_, PyEncoder>,
+        configs: Vec<PyBatchConfig>, oob_rows: Option<usize>) -> PyResult<Vec<Py<PyClassifierForest>>> {
         let configs = configs.into_iter().map(PyBatchConfig::into_config).collect::<PyResult<Vec<_>>>()?;
         let x = x.as_array();
         let y = y.as_array();
-        let layout = native_layout(&layout)?;
-        let forests = py.detach(|| {
-            ClassifierForest::fit_batch(
-                x, &layout.projections, y, n_classes, layout.cutoff_values, layout.cutoff_offsets, layout.missing_ranks, &configs, oob_rows)
-        }).map_err(value_error)?;
+        let encoder: &Encoder = &encoder.inner;
+        let forests = py.detach(|| ClassifierForest::fit_batch(x, encoder, y, n_classes, &configs, oob_rows)).map_err(value_error)?;
         forests.into_iter().map(|inner| Py::new(py, PyClassifierForest { inner })).collect()
     }
 

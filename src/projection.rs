@@ -1,16 +1,10 @@
 use ndarray::ArrayView2;
 
-use crate::ForestError;
-
 #[derive(Clone, Debug, Default)]
-pub struct Projections { pub phys: Vec<u32>, pub base: Vec<u32>, pub tables: Vec<u32>, pub offsets: Vec<usize> }
+pub(crate) struct Projections { pub phys: Vec<u32>, pub base: Vec<u32>, pub tables: Vec<u32>, pub offsets: Vec<usize> }
 
 impl Projections {
-    pub fn direct(n_features: usize) -> Self {
-        Self { phys: (0..n_features as u32).collect(), base: vec![0; n_features], tables: Vec::new(), offsets: vec![0; n_features + 1] }
-    }
-
-    pub fn n_features(&self) -> usize { self.phys.len() }
+    pub(crate) fn n_features(&self) -> usize { self.phys.len() }
 
     pub(crate) fn push_direct(&mut self, column: u32) {
         self.phys.push(column);
@@ -25,21 +19,9 @@ impl Projections {
         self.offsets.push(self.tables.len());
     }
 
-    pub(crate) fn validate(&self, columns: usize) -> Result<(), ForestError> {
-        let n = self.phys.len();
-        if self.base.len() != n || self.offsets.len() != n + 1 || self.offsets.first() != Some(&0) {
-            return Err(ForestError::new("projection dimensions are invalid"));
-        }
-        for feature in 0..n {
-            let table = self.offsets[feature + 1] - self.offsets[feature];
-            if self.phys[feature] == u32::MAX {
-                if table == 0 || self.base[feature] as usize >= columns { return Err(ForestError::new("projection base is invalid")); }
-            } else if self.phys[feature] as usize >= columns || table != 0 { return Err(ForestError::new("projection column is invalid")); }
-        }
-        if self.offsets.last() != Some(&self.tables.len()) || self.offsets.windows(2).any(|pair| pair[0] > pair[1]) {
-            return Err(ForestError::new("projection tables are invalid"));
-        }
-        Ok(())
+    /// The number of training matrix columns these features read.
+    pub(crate) fn n_columns(&self) -> usize {
+        self.phys.iter().zip(&self.base).map(|(&phys, &base)| if phys == u32::MAX { base } else { phys }).max().map_or(0, |last| last as usize + 1)
     }
 }
 

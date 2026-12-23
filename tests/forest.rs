@@ -31,9 +31,7 @@ fn regression_and_classification_behaviour_story() {
     let (encoder, x, native, _) = encoded(&batch);
     let y = Array1::from_iter((0..x.nrows()).map(|row| 4. * native[[row, 0]] - 2. * native[[row, 1]] + native[[row, 4]]));
     let config = Config { n_trees: 24, min_node_size: 8, max_node_samples: 80, seed: Some(42), oob: true, ..Config::default() };
-    let fit = |config: &Config| {
-        Forest::fit(x.view(), encoder.projections(), y.view(), encoder.cutoff_values(), encoder.cutoff_offsets(), &encoder.missing_ranks(), config).unwrap()
-    };
+    let fit = |config: &Config| Forest::fit(x.view(), &encoder, y.view(), config, None).unwrap();
     let forest = fit(&config);
     let predictions = forest.predict(native.view()).unwrap();
     let baseline = y.iter().sum::<f32>() / y.len() as f32;
@@ -54,21 +52,17 @@ fn regression_and_classification_behaviour_story() {
 
     let configs = [Config { n_trees: 8, ..config.clone() }, Config { n_trees: 8, min_node_size: 16, ..config.clone() }];
     let standalone = configs.iter().map(|config| fit(config)).collect::<Vec<_>>();
-    let batched = Forest::fit_batch(
-        x.view(), encoder.projections(), y.view(), encoder.cutoff_values(), encoder.cutoff_offsets(), &encoder.missing_ranks(), &configs, None).unwrap();
+    let batched = Forest::fit_batch(x.view(), &encoder, y.view(), &configs, None).unwrap();
     for (standalone, batched) in standalone.iter().zip(&batched) {
         assert!(same_floats(&standalone.predict(native.view()).unwrap(), &batched.predict(native.view()).unwrap()));
         assert_eq!(standalone.oob_counts(), batched.oob_counts());
         assert!(same_floats(standalone.oob_prediction().unwrap(), batched.oob_prediction().unwrap()));
     }
-    let reversed = Forest::fit_batch(
-        x.view(), encoder.projections(), y.view(), encoder.cutoff_values(), encoder.cutoff_offsets(), &encoder.missing_ranks(),
-        &[configs[1].clone(), configs[0].clone()], None).unwrap();
+    let reversed = Forest::fit_batch(x.view(), &encoder, y.view(), &[configs[1].clone(), configs[0].clone()], None).unwrap();
     assert!(same_floats(&batched[0].predict(native.view()).unwrap(), &reversed[1].predict(native.view()).unwrap()));
 
     let classes = Array1::from_iter((0..x.nrows()).map(|row| ((x[[row, 0]] + 2 * x[[row, 1]]) % 3) as u32));
-    let classifier = ClassifierForest::fit(
-        x.view(), encoder.projections(), classes.view(), 3, encoder.cutoff_values(), encoder.cutoff_offsets(), &encoder.missing_ranks(), &config).unwrap();
+    let classifier = ClassifierForest::fit(x.view(), &encoder, classes.view(), 3, &config, None).unwrap();
     let predicted = classifier.predict(native.view()).unwrap();
     let probabilities = classifier.predict_proba(native.view()).unwrap();
     assert!(predicted.iter().zip(&classes).filter(|(a, b)| a == b).count() > x.nrows() * 9 / 10);
@@ -87,10 +81,9 @@ fn regression_and_classification_behaviour_story() {
         vec![Arc::new(Float32Array::from_iter_values((0..120).map(|row| (row % 4) as f32))) as ArrayRef]).unwrap();
     let (encoder, categorical_x, native, _) = encoded(&categorical);
     let categorical_y = Array1::from_iter((0..120).map(|row| if row % 4 == 2 { 10. } else { 0. }));
-    let equality = Forest::fit(
-        categorical_x.view(), encoder.projections(), categorical_y.view(), encoder.cutoff_values(), encoder.cutoff_offsets(), &encoder.missing_ranks(),
-        &Config { n_trees: 1, bootstrap_fraction: Some(1.), bootstrap_max: None, max_node_samples: 120, min_node_size: 2,
-            max_features: MaxFeatures::Fraction(1.), seed: Some(42), ..Config::default() }).unwrap();
+    let config = Config { n_trees: 1, bootstrap_fraction: Some(1.), bootstrap_max: None, max_node_samples: 120, min_node_size: 2,
+        max_features: MaxFeatures::Fraction(1.), seed: Some(42), ..Config::default() };
+    let equality = Forest::fit(categorical_x.view(), &encoder, categorical_y.view(), &config, None).unwrap();
     assert_eq!(equality.predict(native.view()).unwrap(), categorical_y.to_vec());
     assert_eq!(equality.tree_structures(), vec![(3, 2, 1)]);
 

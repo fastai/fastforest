@@ -225,8 +225,7 @@ def main(
     tasks.to_csv(output/"manifest.csv", index=False)
     slow = _read_slow(slow_path)
     done = {p.stem for p in results_dir.glob("*.csv")}
-    pending = tasks[~tasks.dataset.isin(done if include_slow else done|slow)].to_dict("records")
-    if limit is not None: pending = pending[:limit]
+    pending = tasks[~tasks.dataset.isin(done if include_slow else done|slow)].iloc[:limit].to_dict("records")
     failures = []
     print(f"{len(tasks)} tasks · {len(pending)} pending · {len(slow)} slow", flush=True)
     for number,task in enumerate(pending, 1):

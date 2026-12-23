@@ -136,7 +136,6 @@ class _Encoder:
         native,ranked,trend = _NativeEncoder.fit(batch, [_saved_scalar(marker) for marker in markers], self.allow_new_missing, dates,
             self.seed, y, y_class, order_column=order, agreement_sample_rows=agreement_sample_rows, detrend=self.detrend, **stats)
         self.trend = None if trend is None else (trend[0], trend[1], trend[2], np.asarray(trend[3]))
-        self.fit_layout = tuple(np.asarray(part) for part in native.training_layout())
         self._set_native(native, markers)
         return np.asarray(ranked)
 
@@ -160,9 +159,6 @@ class _Encoder:
         self.columns = tuple(fitted)
         self.encoded_names = tuple(encoded_names)
         self.encoded_to_raw = np.asarray(self._native.encoded_to_raw)
-        self.missing_ranks = np.asarray(self._native.missing_ranks)
-        self.cutoff_offsets = np.asarray(self._native.cutoff_offsets)
-        self.cutoff_values = np.asarray(self._native.cutoff_values)
         bundle_members = {name:members for name,_,members in self._bundles}
         self.column_info = tuple(ColumnInfo(column.name, "discarded" if not len(column.values) else "numeric" if column.numeric else "lexical",
             len(column.values), column.all_int, column.had_missing, int(column.median) if column.all_int and column.median is not None else column.median,

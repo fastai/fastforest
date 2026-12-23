@@ -1,5 +1,6 @@
 "Benchmark dataset loading and canonical train/validation splits."
 import io,json,re,urllib.request,zipfile
+from functools import partial
 from pathlib import Path
 
 import numpy as np,pandas as pd
@@ -12,6 +13,9 @@ Dataset = str_enum("Dataset", "california", "concrete", "sgemm", "diamonds", "al
     "adult", "bank", "click", "shuttle", "airlines", "higgs", "kddcup99", "sf_police",
     "bluebook", "bluebook_raw", "walmart", "walmart_raw", "ashrae", "rossmann")
 
+def _openml(data_id, as_frame=True):
+    return partial(fetch_openml, data_id=data_id, return_X_y=True, as_frame=as_frame)
+
 _amlb = {
     Dataset.click:("click_prediction_small", "Click Prediction Small"),
     Dataset.shuttle:("shuttle", "Statlog Shuttle"),
@@ -21,7 +25,8 @@ _amlb = {
 }
 
 _classification = frozenset((Dataset.covertype, Dataset.adult, Dataset.bank, Dataset.sf_police, *_amlb))
-_orders = {Dataset.bluebook:"saledate", Dataset.bluebook_raw:"saledate", Dataset.walmart:"Date", Dataset.walmart_raw:"Date",
+_raw_dates = {Dataset.bluebook_raw:Dataset.bluebook, Dataset.walmart_raw:Dataset.walmart}
+_orders = {Dataset.bluebook:"saledate", Dataset.walmart:"Date",
     Dataset.rossmann:"Date", Dataset.ashrae:"timestamp", Dataset.sf_police:"Dates"}
 
 def dataset_task(dataset):
@@ -30,7 +35,7 @@ def dataset_task(dataset):
 
 def order_column(dataset):
     "Return the chronological feature used by a canonical time split, or None."
-    return _orders.get(Dataset(dataset))
+    return _orders.get(Dataset(_raw_dates.get(dataset, dataset)))
 
 _sgemm_url = "https://archive.ics.uci.edu/static/public/440/sgemm%2Bgpu%2Bkernel%2Bperformance.zip"
 _diabetes_url = "https://archive.ics.uci.edu/static/public/296/diabetes%2B130-us%2Bhospitals%2Bfor%2Byears%2B1999-2008.zip"
@@ -118,78 +123,71 @@ def load_ashrae(data_home):
     X["timestamp"] = pd.Categorical(X.timestamp, ordered=True)
     return X,y
 
+def _load_bluebook(data_home):
+    path = Path(data_home)/"bluebook"/"TrainAndValid.csv"
+    if not path.exists(): raise FileNotFoundError(f"download the Kaggle Blue Book TrainAndValid.csv to {path}")
+    X = pd.read_csv(path, low_memory=False, keep_default_na=False)
+    y = np.log(X.pop("SalePrice").to_numpy(dtype=np.float32))
+    return X,y
+
+def _load_walmart(data_home):
+    folder = Path(data_home)/"walmart"
+    paths = [folder/name for name in ("train.csv", "features.csv", "stores.csv")]
+    if not all(path.exists() for path in paths): raise FileNotFoundError(f"download the Walmart train, features, and stores CSVs to {folder}")
+    train,features,stores = (pd.read_csv(path) for path in paths)
+    X = train.merge(features, on=["Store", "Date", "IsHoliday"], validate="many_to_one").merge(stores, on="Store", validate="many_to_one")
+    y = X.pop("Weekly_Sales").to_numpy(dtype=np.float32)
+    return X,y
+
+def _load_rossmann(data_home):
+    folder = Path(data_home)/"rossmann"
+    paths = [folder/name for name in ("train.csv", "store.csv")]
+    if not all(path.exists() for path in paths): raise FileNotFoundError(f"download the Rossmann train and store CSVs to {folder}")
+    train = pd.read_csv(paths[0], dtype={"StateHoliday":str})
+    stores = pd.read_csv(paths[1])
+    train = train[train.Sales > 0].drop(columns="Customers")
+    y = np.log1p(train.pop("Sales").to_numpy(dtype=np.float32))
+    X = train.merge(stores, on="Store", how="left", validate="many_to_one")
+    return X,y
+
+_rossmann_missing = ("CompetitionDistance", "CompetitionOpenSinceMonth", "CompetitionOpenSinceYear",
+    "Promo2SinceWeek", "Promo2SinceYear", "PromoInterval")
+
+def _load_sf_police(data_home):
+    path = Path(data_home)/"sf_police"/"sf-crime.zip"
+    if not path.exists(): raise FileNotFoundError(f"download the Kaggle sf-crime competition zip to {path}")
+    with zipfile.ZipFile(path) as archive: X = pd.read_csv(io.BytesIO(archive.read("train.csv.zip")), compression="zip")
+    y = X.pop("Category").to_numpy()
+    X = X.drop(columns=["Descript", "Resolution"])
+    return X,y
+
+_loaders = {
+    **{dataset:(name, partial(load_amlb, dataset)) for dataset,(_,name) in _amlb.items()},
+    Dataset.concrete:("Concrete Compressive Strength", _openml(44959, as_frame=False)),
+    Dataset.diamonds:("Diamonds", _openml(42225)),
+    Dataset.allstate:("Allstate Claims Severity", _openml(42571)),
+    Dataset.adult:("Adult Census Income", _openml(1590)),
+    Dataset.bank:("Bank Marketing", _openml(1461)),
+    Dataset.rossmann:("Rossmann Store Sales", _load_rossmann),
+    Dataset.california:("California Housing", partial(fetch_california_housing, return_X_y=True)),
+    Dataset.covertype:("Covertype", partial(fetch_covtype, return_X_y=True)),
+    Dataset.sgemm:("SGEMM GPU Kernel Performance", load_sgemm),
+    Dataset.diabetes:("Diabetes 130-US Hospitals", load_diabetes),
+    Dataset.bluebook:("Blue Book for Bulldozers", _load_bluebook),
+    Dataset.walmart:("Walmart Store Sales", _load_walmart),
+    Dataset.ashrae:("ASHRAE Great Energy Predictor III", load_ashrae),
+    Dataset.sf_police:("SF Crime", _load_sf_police),
+}
+
 def load_data(dataset, data_home):
-    "Load a dataset and return its name, features, target, and missing-value rules."
-    if dataset == Dataset.california:
-        X,y = fetch_california_housing(return_X_y=True, data_home=data_home)
-        return "California Housing",X,y,None,"regression"
-    if dataset == Dataset.concrete:
-        X,y = fetch_openml(data_id=44959, return_X_y=True, as_frame=False, data_home=data_home)
-        return "Concrete Compressive Strength",X,y,None,"regression"
-    if dataset == Dataset.sgemm:
-        X,y = load_sgemm(data_home)
-        return "SGEMM GPU Kernel Performance",X,y,None,"regression"
-    if dataset == Dataset.diamonds:
-        X,y = fetch_openml(data_id=42225, return_X_y=True, as_frame=True, data_home=data_home)
-        return "Diamonds",X,y,None,"regression"
-    if dataset == Dataset.allstate:
-        X,y = fetch_openml(data_id=42571, return_X_y=True, as_frame=True, data_home=data_home)
-        return "Allstate Claims Severity",X,y,None,"regression"
-    if dataset == Dataset.diabetes:
-        X,y = load_diabetes(data_home)
-        return "Diabetes 130-US Hospitals",X,y,None,"regression"
-    if dataset == Dataset.covertype:
-        X,y = fetch_covtype(return_X_y=True, data_home=data_home)
-        return "Covertype",X,y,None,"classification"
-    if dataset == Dataset.adult:
-        X,y = fetch_openml(data_id=1590, return_X_y=True, as_frame=True, data_home=data_home)
-        return "Adult Census Income",X,y,None,"classification"
-    if dataset == Dataset.bank:
-        X,y = fetch_openml(data_id=1461, return_X_y=True, as_frame=True, data_home=data_home)
-        return "Bank Marketing",X,y,None,"classification"
-    if dataset in _amlb:
-        X,y = load_amlb(dataset, data_home)
-        return _amlb[dataset][1],X,y,None,"classification"
-    if dataset in (Dataset.bluebook, Dataset.bluebook_raw):
-        path = Path(data_home)/"bluebook"/"TrainAndValid.csv"
-        if not path.exists(): raise FileNotFoundError(f"download the Kaggle Blue Book TrainAndValid.csv to {path}")
-        X = pd.read_csv(path, low_memory=False, keep_default_na=False)
-        y = np.log(X.pop("SalePrice").to_numpy(dtype=np.float32))
-        name = "Blue Book for Bulldozers"+(" (raw date)" if dataset == Dataset.bluebook_raw else "")
-        return name,X,y,None,"regression"
-    if dataset in (Dataset.walmart, Dataset.walmart_raw):
-        folder = Path(data_home)/"walmart"
-        paths = [folder/name for name in ("train.csv", "features.csv", "stores.csv")]
-        if not all(path.exists() for path in paths): raise FileNotFoundError(f"download the Walmart train, features, and stores CSVs to {folder}")
-        train,features,stores = (pd.read_csv(path) for path in paths)
-        X = train.merge(features, on=["Store", "Date", "IsHoliday"], validate="many_to_one").merge(stores, on="Store", validate="many_to_one")
-        y = X.pop("Weekly_Sales").to_numpy(dtype=np.float32)
-        suffix = " (raw date)" if dataset == Dataset.walmart_raw else ""
-        return "Walmart Store Sales"+suffix,X,y,None,"regression"
-    if dataset == Dataset.ashrae:
-        X,y = load_ashrae(data_home)
-        return "ASHRAE Great Energy Predictor III",X,y,None,"regression"
-    if dataset == Dataset.rossmann:
-        folder = Path(data_home)/"rossmann"
-        paths = [folder/name for name in ("train.csv", "store.csv")]
-        if not all(path.exists() for path in paths): raise FileNotFoundError(f"download the Rossmann train and store CSVs to {folder}")
-        train = pd.read_csv(paths[0], dtype={"StateHoliday":str})
-        stores = pd.read_csv(paths[1])
-        train = train[train.Sales > 0].copy()
-        y = np.log1p(train.pop("Sales").to_numpy(dtype=np.float32))
-        X = train.drop(columns="Customers").merge(stores, on="Store", how="left", validate="many_to_one")
-        missing = {name:np.nan for name in ("CompetitionDistance", "CompetitionOpenSinceMonth", "CompetitionOpenSinceYear",
-            "Promo2SinceWeek", "Promo2SinceYear", "PromoInterval")}
-        return "Rossmann Store Sales",X,y,missing,"regression"
-    if dataset == Dataset.sf_police:
-        path = Path(data_home)/"sf_police"/"sf-crime.zip"
-        if not path.exists(): raise FileNotFoundError(f"download the Kaggle sf-crime competition zip to {path}")
-        with zipfile.ZipFile(path) as archive:
-            X = pd.read_csv(io.BytesIO(archive.read("train.csv.zip")), compression="zip")
-        y = X.pop("Category").to_numpy()
-        X = X.drop(columns=["Descript", "Resolution"])
-        return "SF Crime",X,y,None,"classification"
-    raise ValueError(f"unknown dataset: {dataset}")
+    "Return the dataset name, features, target, missing-value rules and modelling task."
+    source = _raw_dates.get(dataset, dataset)
+    if source not in _loaders: raise ValueError(f"unknown dataset: {dataset}")
+    name,loader = _loaders[source]
+    if source != dataset: name += " (raw date)"
+    X,y = loader(data_home=data_home)
+    missing = dict.fromkeys(_rossmann_missing, np.nan) if dataset == Dataset.rossmann else None
+    return name,X,y,missing,dataset_task(dataset)
 
 def _rows(X, indexes): return X.iloc[indexes] if hasattr(X, "iloc") else X[indexes]
 
@@ -200,9 +198,10 @@ def split_indices(
     seed=42, # Random state for the default 80/20 split
 ):
     "Return the dataset's canonical training and validation row indexes."
+    dataset = _raw_dates.get(dataset, dataset)
     idx = np.arange(len(X))
-    if dataset in (Dataset.bluebook, Dataset.bluebook_raw): return idx[:-12_000],idx[-12_000:],"final 12,000 rows"
-    if dataset in (Dataset.walmart, Dataset.walmart_raw):
+    if dataset == Dataset.bluebook: return idx[:-12_000],idx[-12_000:],"final 12,000 rows"
+    if dataset == Dataset.walmart:
         dates = pd.to_datetime(X.Date)
         cutoff = np.sort(dates.unique())[-12]
         return idx[dates < cutoff],idx[dates >= cutoff],"final 12 weeks"

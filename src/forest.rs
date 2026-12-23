@@ -3,11 +3,12 @@ use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::fmt;
+use std::{fmt, slice::from_ref};
 
 use crate::ensemble::{assemble_forest, combined_importance, combined_oob, tree_seeds};
 use crate::prediction::{PredictionTree, predict_outputs};
-use crate::projection::{Projections, TrainingData};
+use crate::preprocessing::Encoder;
+use crate::projection::TrainingData;
 use crate::split::{SplitScratch, find_split};
 use crate::tree::{Branch, TreeNode, grow_tree, leaf_index, native_node, structure};
 
@@ -209,47 +210,34 @@ impl Forest {
         Ok(())
     }
 
-    pub fn fit(
-        x: ArrayView2<'_, u32>, projections: &Projections, y: ArrayView1<'_, f32>, cutoff_values: &[f32], cutoff_offsets: &[usize], missing_ranks: &[u32],
-        config: &Config) -> Result<Self, ForestError> {
-        let data = validate_training_data(x, projections, y, cutoff_values, cutoff_offsets)?;
-        config.validate()?;
-        validate_missing_ranks(data.n_features(), missing_ranks)?;
-        Self::fit_fixed(data, y, cutoff_values, cutoff_offsets, missing_ranks, config, None, None)
+    /// Fit to `x`, the ranks `encoder` produced from its training rows. With OOB enabled, `tracking` names the rows to evaluate.
+    pub fn fit(x: ArrayView2<'_, u32>, encoder: &Encoder, y: ArrayView1<'_, f32>, config: &Config, tracking: Option<&[usize]>) -> Result<Self, ForestError> {
+        Ok(Self::fit_all(x, encoder, y, from_ref(config), None, tracking)?.remove(0))
     }
 
-    pub fn fit_on_tracking(
-        x: ArrayView2<'_, u32>, projections: &Projections, y: ArrayView1<'_, f32>, cutoff_values: &[f32], cutoff_offsets: &[usize], missing_ranks: &[u32],
-        config: &Config, tracking_indices: &[usize]) -> Result<Self, ForestError> {
-        let data = validate_training_data(x, projections, y, cutoff_values, cutoff_offsets)?;
-        config.validate()?;
-        validate_missing_ranks(data.n_features(), missing_ranks)?;
-        validate_tracking(config, tracking_indices, data.n_rows())?;
-        Self::fit_fixed(data, y, cutoff_values, cutoff_offsets, missing_ranks, config, None, Some(tracking_indices))
-    }
-
+    /// Fit one forest per configuration. With OOB enabled, each evaluates at most `oob_rows` rows.
     pub fn fit_batch(
-        x: ArrayView2<'_, u32>, projections: &Projections, y: ArrayView1<'_, f32>, cutoff_values: &[f32], cutoff_offsets: &[usize], missing_ranks: &[u32],
-        configs: &[Config], oob_rows: Option<usize>) -> Result<Vec<Self>, ForestError> {
-        let data = validate_training_data(x, projections, y, cutoff_values, cutoff_offsets)?;
-        validate_batch(configs, oob_rows)?;
-        validate_missing_ranks(data.n_features(), missing_ranks)?;
-        configs.par_iter().map(|config| Self::fit_fixed(data, y, cutoff_values, cutoff_offsets, missing_ranks, config, oob_rows, None)).collect()
+        x: ArrayView2<'_, u32>, encoder: &Encoder, y: ArrayView1<'_, f32>, configs: &[Config], oob_rows: Option<usize>) -> Result<Vec<Self>, ForestError> {
+        Self::fit_all(x, encoder, y, configs, oob_rows, None)
     }
 
-    fn fit_fixed(
-        x: TrainingData<'_>, y: ArrayView1<'_, f32>, cutoff_values: &[f32], cutoff_offsets: &[usize], missing_ranks: &[u32], config: &Config,
-        oob_row_override: Option<usize>, tracking_rows: Option<&[usize]>) -> Result<Self, ForestError> {
-        let built: Vec<_> =
-            tree_seeds(config).into_par_iter().map(|seed| TrainingTree::build(x, y, cutoff_offsets, missing_ranks, config, seed, config.oob)).collect();
-
-        let oob_indices = tracking_rows.map(<[usize]>::to_vec).or_else(|| oob_rows(x.n_rows(), config, oob_row_override));
-        let (trees, feature_importances, oob_prediction, oob_counts, oob_indices) = assemble_forest(
-            built, x.n_features(), 1, oob_indices, config.oob, |tree, row, output| {
-                output[0] += tree.predict_by(|col| x.value(row, col), missing_ranks);
-            }, |tree| tree.into_native(cutoff_values, cutoff_offsets));
-
-        Ok(Self { trees, n_features: x.n_features(), feature_importances, trend: None, oob_prediction, oob_counts, oob_indices })
+    fn fit_all(
+        x: ArrayView2<'_, u32>, encoder: &Encoder, y: ArrayView1<'_, f32>, configs: &[Config], oob_sample: Option<usize>, tracking: Option<&[usize]>
+    ) -> Result<Vec<Self>, ForestError> {
+        let x = encoder.training_data(x, y.len())?;
+        if y.iter().any(|v| !v.is_finite()) { return Err(ForestError::new("targets must all be finite")); }
+        validate_fits(configs, oob_sample, tracking, x.n_rows())?;
+        let (cutoff_values, cutoff_offsets, missing_ranks) = (encoder.cutoff_values(), encoder.cutoff_offsets(), &encoder.missing_ranks());
+        Ok(configs.par_iter().map(|config| {
+            let built: Vec<_> =
+                tree_seeds(config).into_par_iter().map(|seed| TrainingTree::build(x, y, cutoff_offsets, missing_ranks, config, seed, config.oob)).collect();
+            let oob_indices = tracking.map(<[usize]>::to_vec).or_else(|| oob_rows(x.n_rows(), config, oob_sample));
+            let (trees, feature_importances, oob_prediction, oob_counts, oob_indices) = assemble_forest(
+                built, x.n_features(), 1, oob_indices, config.oob, |tree, row, output| {
+                    output[0] += tree.predict_by(|col| x.value(row, col), missing_ranks);
+                }, |tree| tree.into_native(cutoff_values, cutoff_offsets));
+            Self { trees, n_features: x.n_features(), feature_importances, trend: None, oob_prediction, oob_counts, oob_indices }
+        }).collect())
     }
 
     pub fn combined(&self, other: &Self) -> Result<Self, ForestError> {
@@ -358,52 +346,16 @@ impl fmt::Display for ForestError { fn fmt(&self, f: &mut fmt::Formatter<'_>) ->
 
 impl std::error::Error for ForestError {}
 
-pub(crate) fn validate_missing_ranks(n_features: usize, missing_ranks: &[u32]) -> Result<(), ForestError> {
-    if missing_ranks.len() != n_features { return Err(ForestError::new(format!("expected {n_features} missing ranks, got {}", missing_ranks.len()))); }
-    Ok(())
-}
-
-pub(crate) fn validate_tracking(config: &Config, rows: &[usize], n_rows: usize) -> Result<(), ForestError> {
-    if !config.oob { return Err(ForestError::new("tracking rows require oob=true")); }
-    if rows.is_empty() || rows.iter().any(|&row| row >= n_rows) { return Err(ForestError::new("tracking rows are empty or out of range")); }
-    Ok(())
-}
-
-pub(crate) fn validate_batch(configs: &[Config], oob_rows: Option<usize>) -> Result<(), ForestError> {
+/// Checks everything about a batch of fits except its targets. `tracking` replaces the OOB sample that each configuration would draw.
+pub(crate) fn validate_fits(configs: &[Config], oob_sample: Option<usize>, tracking: Option<&[usize]>, n_rows: usize) -> Result<(), ForestError> {
     if configs.is_empty() { return Err(ForestError::new("batch must contain at least one configuration")); }
     configs.iter().try_for_each(Config::validate)?;
-    if oob_rows == Some(0) { return Err(ForestError::new("OOB evaluation rows must be greater than zero")); }
-    Ok(())
-}
-
-pub(crate) fn validate_training_data<'a>(
-    x: ArrayView2<'a, u32>, projections: &'a Projections, y: ArrayView1<'_, f32>, cutoff_values: &[f32], cutoff_offsets: &[usize]
-) -> Result<TrainingData<'a>, ForestError> {
-    let data = validate_encoded_data(x, projections, y.len(), cutoff_values, cutoff_offsets)?;
-    if y.iter().any(|v| !v.is_finite()) { return Err(ForestError::new("targets must all be finite")); }
-    Ok(data)
-}
-
-pub(crate) fn validate_encoded_data<'a>(
-    x: ArrayView2<'a, u32>, projections: &'a Projections, y_len: usize, cutoff_values: &[f32], cutoff_offsets: &[usize]
-) -> Result<TrainingData<'a>, ForestError> {
-    if x.nrows() == 0 { return Err(ForestError::new("training data must contain at least one row")); }
-    if x.nrows() > u32::MAX as usize { return Err(ForestError::new("training data cannot exceed 2^32-1 rows")); }
-    if x.nrows() != y_len { return Err(ForestError::new(format!("X has {} rows but y has {} values", x.nrows(), y_len))); }
-    projections.validate(x.ncols())?;
-    let data = TrainingData { matrix: x, projections };
-    if cutoff_offsets.len() != data.n_features() + 1 || cutoff_offsets.first() != Some(&0) || cutoff_offsets.last() != Some(&cutoff_values.len())
-        || cutoff_offsets.windows(2).any(|pair| pair[0] >= pair[1]) { return Err(ForestError::new("invalid native cutoff offsets")); }
-    if cutoff_values.iter().any(|value| !value.is_finite()) { return Err(ForestError::new("native cutoff values must all be finite")); }
-    for col in 0..data.n_features() {
-        let cardinality = cutoff_offsets[col + 1] - cutoff_offsets[col];
-        let (column, table) = data.source(col);
-        let valid = if table.is_empty() { x.column(column).iter().all(|&value| (value as usize) < cardinality) } else {
-            table.iter().all(|&value| (value as usize) < cardinality) && x.column(column).iter().all(|&value| (value as usize) < table.len())
-        };
-        if !valid { return Err(ForestError::new(format!("encoded feature {col} contains a value outside its cutoff mapping"))); }
+    if oob_sample == Some(0) { return Err(ForestError::new("OOB evaluation rows must be greater than zero")); }
+    if let Some(rows) = tracking {
+        if configs.iter().any(|config| !config.oob) { return Err(ForestError::new("tracking rows require oob=true")); }
+        if rows.is_empty() || rows.iter().any(|&row| row >= n_rows) { return Err(ForestError::new("tracking rows are empty or out of range")); }
     }
-    Ok(data)
+    Ok(())
 }
 
 pub(crate) fn validate_prediction_data(x: ArrayView2<'_, f32>, n_features: usize) -> Result<(), ForestError> {

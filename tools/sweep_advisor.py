@@ -91,10 +91,8 @@ def main(
                 selections.append(selected)
                 summaries.append(_summary(task, encoding, predicted, selected))
             fit(X, data.relative_quality).save(output/f"{task}_{encoding}.ffm")
-        pd.concat(matrices, ignore_index=True).to_csv(output/f"features_{encoding}.csv", index=False)
-        if not quick:
-            pd.concat(predictions, ignore_index=True).to_csv(output/f"predictions_{encoding}.csv", index=False)
-            pd.concat(selections, ignore_index=True).to_csv(output/f"selection_{encoding}.csv", index=False)
+        for name,frames in (("features",matrices), ("predictions",predictions), ("selection",selections)):
+            if frames: pd.concat(frames, ignore_index=True).to_csv(output/f"{name}_{encoding}.csv", index=False)
     summary = pd.DataFrame(summaries)
     summary.to_csv(output/"summary.csv", index=False)
     print(summary.to_string(index=False, float_format=lambda value:f"{value:.4f}"))
