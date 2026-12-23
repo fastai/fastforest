@@ -370,9 +370,11 @@ fn automatic_bundles(columns: &[RawColumn], names: &[String], excluded: &[bool],
     let candidates: Vec<_> = columns.iter().enumerate().filter(|(index, _)| !excluded[*index])
         .filter_map(|(index, column)| binary_sample(column, &sample).map(|values| (index, values))).collect();
     let mut conflicts: Vec<HashSet<usize>> = (0..candidates.len()).map(|_| HashSet::new()).collect();
+    let mut counts = vec![0usize; candidates.len()];
     for row in 0..sample.len() {
         let active: Vec<_> = candidates.iter().enumerate().filter_map(|(index, (_, values))| values[row].then_some(index)).collect();
         for (position, &left) in active.iter().enumerate() {
+            counts[left] += 1;
             for &right in &active[position + 1..] {
                 conflicts[left].insert(right);
                 conflicts[right].insert(left);
@@ -391,12 +393,9 @@ fn automatic_bundles(columns: &[RawColumn], names: &[String], excluded: &[bool],
     let mut bundles = Vec::new();
     for mut color in colors {
         if color.len() < 2 { continue; }
-        let covered = (0..sample.len()).filter(|&row| color.iter().any(|&candidate| candidates[candidate].1[row])).count();
-        if covered * 2 <= sample.len() { continue; }
-        color.sort_unstable_by_key(|&candidate| {
-            let active = candidates[candidate].1.iter().filter(|value| **value).count();
-            (active, candidates[candidate].0)
-        });
+        // Indicators of one color are disjoint on the sample.
+        if color.iter().map(|&i| counts[i]).sum::<usize>() * 2 <= sample.len() { continue; }
+        color.sort_unstable_by_key(|&i| (counts[i], candidates[i].0));
         let indices: Vec<_> = color.iter().map(|&candidate| candidates[candidate].0).collect();
         let categories: Vec<_> = indices.iter().map(|&index| names[index].clone()).collect();
         let mut name = bundle_prefix(&categories);
@@ -1013,45 +1012,30 @@ fn signal_reliability(counts: &[u32], sums: &[f64], sumsqs: &[f64], floor: u32) 
 
 pub struct TrendFit { pub feature: usize, pub intercept: f64, pub slope: f64, pub values: Vec<f32> }
 
-fn trend_fit(
-    target: &Option<StatTarget<'_>>, date_order: &Option<(Arc<[u32]>, Arc<[NaiveDateTime]>, usize)>, explicit_position: Option<usize>, fitted: &[FittedColumn],
-    rows: usize) -> Result<Option<(usize, f64, f64, Vec<f32>)>, ForestError> {
-    let Some(StatTarget::Regression(y)) = target else { return Err(invalid("detrend requires a regression target")); };
-    let (position, axis): (usize, Vec<f64>) = match (date_order, explicit_position) {
-        (Some((codes, distinct, position)), _) => (*position, (0..rows).map(|row| {
-            let code = codes[row] as usize;
-            if code < distinct.len() { date_value(distinct[code], DATE_PARTS.len() as u8 - 1) as f64 } else { f64::NAN }
-        }).collect()),
-        (None, Some(position)) => {
-            let codes = fitted[position].training_codes().ok_or_else(|| invalid("order column must contain at least two distinct values"))?;
-            let column = &fitted[position].column;
-            let cardinality = column.cardinality();
-            let values = (0..rows).map(|row| {
-                let code = codes.at(row) as usize;
-                if code >= cardinality { return f64::NAN; }
-                match &column.values { Values::Numeric(unique) => unique[code] as f64, _ => code as f64 }
-            }).collect();
-            (position, values)
-        }
-        (None, None) => return Err(invalid("detrend requires an order column")),
-    };
+fn trend_fit(column: &Column, codes: &FitCodes, feature: usize, y: &[f32]) -> Option<TrendFit> {
+    let cardinality = column.cardinality();
+    let axis = (0..codes.len()).map(|row| {
+        let code = codes.at(row) as usize;
+        if code >= cardinality { return f64::NAN; }
+        match &column.values { Values::Numeric(unique) => unique[code] as f64, _ => code as f64 }
+    });
     let (mut n, mut sum_t, mut sum_y, mut sum_tt, mut sum_ty) = (0f64, 0f64, 0f64, 0f64, 0f64);
-    for (row, &value) in axis.iter().enumerate() {
+    for (value, &target) in axis.clone().zip(y) {
         if value.is_nan() { continue; }
         n += 1.0;
         sum_t += value;
-        sum_y += y[row] as f64;
+        sum_y += target as f64;
         sum_tt += value * value;
-        sum_ty += value * y[row] as f64;
+        sum_ty += value * target as f64;
     }
-    if n < 2.0 { return Ok(None); }
+    if n < 2.0 { return None; }
     let variance = sum_tt - sum_t * sum_t / n;
-    if variance <= 0.0 { return Ok(None); }
+    if variance <= 0.0 { return None; }
     let slope = (sum_ty - sum_t * sum_y / n) / variance;
     let intercept = (sum_y - slope * sum_t) / n;
     let mean = (sum_y / n) as f32;
-    let values = axis.iter().map(|&value| if value.is_nan() { mean } else { (intercept + slope * value) as f32 }).collect();
-    Ok(Some((position, intercept, slope, values)))
+    let values = axis.map(|value| if value.is_nan() { mean } else { (intercept + slope * value) as f32 }).collect();
+    Some(TrendFit { feature, intercept, slope, values })
 }
 
 fn class_stats(
@@ -1341,37 +1325,32 @@ impl Encoder {
         let bundles = automatic_bundles(&columns, &names, &excluded, seed);
         let (input_columns, logical_names) = input_layout(&names, &bundles, &date_parts)?;
         let columns = arrange_training_columns(columns, &input_columns, &logical_names)?;
-        let date_order = order_column.and_then(|order| {
-            input_columns.iter().zip(&columns).enumerate().find_map(|(position, (source, arranged))| match (source, arranged) {
-                (InputColumn::DatePart { index, .. }, ArrangedColumn::DatePart { date, part }) if *index == order && *part as usize == DATE_PARTS.len() - 1 => {
-                    Some((date.codes.clone(), date.distinct.clone(), position))
-                }
-                _ => None,
-            })
-        });
-        let explicit_position = match (order_column, &date_order) {
-            (Some(order), None) => Some(
-                input_columns.iter().position(|source| matches!(source, InputColumn::Direct(index) if *index == order))
-                    .ok_or_else(|| invalid("order column is unavailable after feature arrangement"))?), _ => None
-        };
+        let order = order_column.map(|i| {
+            input_columns.iter().position(|source| match source {
+                InputColumn::Direct(index) => *index == i, InputColumn::DatePart { index, part, .. } => *index == i && *part as usize == DATE_PARTS.len() - 1,
+                InputColumn::Bundle { .. } => false
+            }).ok_or_else(|| invalid("order column is unavailable after feature arrangement"))
+        }).transpose()?;
+        // Group by exact timestamps even when float32 elapsed seconds coincide.
+        let date_codes = order.and_then(|pos| match &columns[pos] { ArrangedColumn::DatePart { date, .. } => Some(date.codes.clone()), _ => None });
         let natural = stats.natural_sort;
         let fitted: Result<Vec<_>, _> = columns.into_par_iter().zip(logical_names).map(|(column, name)| fit_arranged(column, name, natural)).collect();
         let mut fitted = fitted?;
-        let explicit_order = if stats.target_statistics {
-            match (&date_order, explicit_position) {
-                (Some((codes, _, _)), _) => Some(grouped_order(codes)),
-                (None, Some(position)) => {
-                    let codes = fitted[position].training_codes().ok_or_else(|| invalid("order column must contain at least two distinct values"))?;
-                    Some(grouped_order(&(0..codes.len()).map(|row| codes.at(row)).collect::<Vec<_>>()))
-                }
-                (None, None) => None,
-            }
+        let explicit_order = if let Some(pos) = order && (stats.target_statistics || detrend) {
+            let codes = match &date_codes {
+                Some(codes) => codes,
+                None => fitted[pos].training_codes().ok_or_else(|| invalid("order column must contain at least two distinct values"))?.base_and_table().0,
+            };
+            stats.target_statistics.then(|| grouped_order(codes))
         } else { None };
         if let Some(target) = &target {
             let length = match target { StatTarget::Regression(y) => y.len(), StatTarget::Classes { codes, .. } => codes.len() };
             if length != rows { return Err(invalid("target length must match the training rows")); }
         }
-        let pending_trend = if detrend { trend_fit(&target, &date_order, explicit_position, &fitted, rows)? } else { None };
+        let trend_target = if detrend {
+            let Some(StatTarget::Regression(y)) = target.as_ref() else { return Err(invalid("detrend requires a regression target")); };
+            Some((order.ok_or_else(|| invalid("detrend requires an order column"))?, *y))
+        } else { None };
         let stat_target = if stats.target_statistics { target.as_ref() } else { None };
         let agreement_rows = stat_target.and_then(|_| explicit_order.as_ref().map(|(order, starts)| ordered_eras(order, starts, agreement_sample_rows, seed)));
         if stat_target.is_some() || stats.frequency {
@@ -1384,11 +1363,11 @@ impl Encoder {
         let mut cutoff_offsets = vec![0];
         let mut encoded_to_raw = Vec::new();
         let mut bases = HashMap::new();
-        let mut trend_feature = None;
+        let mut trend = None;
         for (raw, column) in fitted.iter().enumerate() {
             for encoding in &column.encodings {
-                if pending_trend.as_ref().is_some_and(|pending| pending.0 == raw) && matches!(encoding.kind, Encoding::Ordered) {
-                    trend_feature = Some(encoded_to_raw.len());
+                if let Some((position, y)) = trend_target && position == raw && matches!(encoding.kind, Encoding::Ordered) {
+                    trend = trend_fit(&column.column, &encoding.codes, encoded_to_raw.len(), y);
                 }
                 cutoff_values.extend(&encoding.bounds);
                 cutoff_offsets.push(cutoff_values.len());
@@ -1396,7 +1375,6 @@ impl Encoder {
                 append_codes(&encoding.codes, &mut physical, &mut bases, &mut projections);
             }
         }
-        let trend = pending_trend.and_then(|(_, intercept, slope, values)| trend_feature.map(|feature| TrendFit { feature, intercept, slope, values }));
         let matrix = assemble(&physical, rows);
         let encoder = Self { columns: fitted.into_iter().map(|mut fitted| {
             fitted.column.encodings = fitted.encodings.into_iter().map(|encoding| encoding.kind).collect();

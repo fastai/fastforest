@@ -3,6 +3,7 @@ use std::fs::File;
 use std::path::Path;
 use std::sync::Arc;
 
+use arrow_array::builder::StringBuilder;
 use arrow_array::{
     Array, ArrayRef, BooleanArray, Float32Array, Float64Array, Int8Array, Int16Array, Int32Array, Int64Array, RecordBatch, StringArray, UInt8Array,
     UInt16Array, UInt32Array, UInt64Array,
@@ -51,8 +52,14 @@ impl FileFitOptions {
 
 fn file_error(context: &str, error: impl std::fmt::Display) -> ForestError { ForestError::new(format!("{context}: {error}")) }
 
+fn csv_reader(path: &Path) -> Result<csv::Reader<File>, ForestError> { csv::Reader::from_path(path).map_err(|error| file_error("could not open CSV", error)) }
+
+fn string_schema(names: &[String]) -> Arc<Schema> {
+    Arc::new(Schema::new(names.iter().map(|name| Field::new(name, DataType::Utf8, false)).collect::<Vec<_>>()))
+}
+
 fn headers(path: &Path) -> Result<Vec<String>, ForestError> {
-    let mut reader = csv::Reader::from_path(path).map_err(|error| file_error("could not open CSV", error))?;
+    let mut reader = csv_reader(path)?;
     let names: Vec<_> = reader.headers().map_err(|error| file_error("could not read CSV header", error))?.iter().map(str::to_owned).collect();
     if names.is_empty() || names.iter().collect::<BTreeSet<_>>().len() != names.len() {
         return Err(ForestError::new("CSV column names must be present and unique"));
@@ -81,7 +88,7 @@ fn predictor_layout(
 }
 
 fn target_sample_and_rows(path: &Path, target: usize, seed: Option<u64>) -> Result<(usize, Vec<String>), ForestError> {
-    let mut reader = csv::Reader::from_path(path).map_err(|error| file_error("could not open CSV", error))?;
+    let mut reader = csv_reader(path)?;
     let mut sample = Vec::with_capacity(1_000);
     let mut rng = StdRng::seed_from_u64(seed.unwrap_or_else(rand::random) ^ 0x517c_c1b7_2722_0a95);
     let mut rows = 0;
@@ -102,24 +109,23 @@ fn selected_csv_rows(path: &Path, selected: &[usize], sources: &[usize], target:
     let mut selected = selected.to_vec();
     selected.sort_unstable();
     let mut next = 0;
-    let mut columns: Vec<Vec<String>> = sources.iter().map(|_| Vec::with_capacity(selected.len())).collect();
+    let mut columns: Vec<_> = sources.iter().map(|_| StringBuilder::new()).collect();
     let mut targets = Vec::with_capacity(selected.len());
-    let mut reader = csv::Reader::from_path(path).map_err(|error| file_error("could not open CSV", error))?;
+    let mut reader = csv_reader(path)?;
     for (row, record) in reader.records().enumerate() {
         if next == selected.len() { break; }
         if row != selected[next] { continue; }
         let record = record.map_err(|error| file_error("could not read CSV", error))?;
         for (output, &source) in columns.iter_mut().zip(sources) {
             let value = record.get(source).ok_or_else(|| ForestError::new("CSV row has the wrong number of columns"))?;
-            output.push(value.to_owned());
+            output.append_value(value);
         }
         targets.push(record.get(target).ok_or_else(|| ForestError::new("CSV row has the wrong number of columns"))?.to_owned());
         next += 1;
     }
     if next != selected.len() { return Err(ForestError::new("CSV ended before all sampled rows were found")); }
-    let fields: Vec<_> = names.iter().map(|name| Field::new(name, DataType::Utf8, false)).collect();
-    let arrays: Vec<ArrayRef> = columns.into_iter().map(|values| Arc::new(StringArray::from(values)) as ArrayRef).collect();
-    let batch = RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays).map_err(|error| file_error("could not build sampled Arrow table", error))?;
+    let arrays: Vec<ArrayRef> = columns.into_iter().map(|mut values| Arc::new(values.finish()) as ArrayRef).collect();
+    let batch = RecordBatch::try_new(string_schema(names), arrays).map_err(|error| file_error("could not build sampled Arrow table", error))?;
     Ok((batch, targets))
 }
 
@@ -195,34 +201,50 @@ pub fn fit_csv(path: impl AsRef<Path>, options: &FileFitOptions) -> Result<Saved
     fit_sampled(&batch, &targets, n_rows, options, metadata, dates)
 }
 
+fn positions<'a, 'b>(names: impl Iterator<Item = &'a str>, available: impl Iterator<Item = &'b str>) -> Result<Vec<usize>, ForestError> {
+    let lookup: HashMap<_, _> = available.enumerate().map(|(index, name)| (name, index)).collect();
+    names.map(|name| lookup.get(name).copied().ok_or_else(|| ForestError::new(format!("prediction column {name:?} is missing")))).collect()
+}
+
 fn prediction_columns(
-    path: &Path, names: &[String], batch_size: usize, mut predict: impl FnMut(RecordBatch) -> Result<(), ForestError>) -> Result<(), ForestError> {
+    path: &Path, names: &[String], batch_size: usize, predict: impl FnMut(RecordBatch) -> Result<(), ForestError>) -> Result<(), ForestError> {
     if batch_size == 0 { return Err(ForestError::new("batch_size must be greater than zero")); }
-    let mut reader = csv::Reader::from_path(path).map_err(|error| file_error("could not open CSV", error))?;
-    let source_names: Vec<_> = reader.headers().map_err(|error| file_error("could not read CSV header", error))?.iter().map(str::to_owned).collect();
-    let positions: HashMap<_, _> = source_names.iter().enumerate().map(|(index, name)| (name.as_str(), index)).collect();
-    let sources: Result<Vec<_>, _> = names.iter()
-        .map(|name| positions.get(name.as_str()).copied().ok_or_else(|| ForestError::new(format!("prediction column {name:?} is missing")))).collect();
-    let sources = sources?;
-    let batch = |columns: Vec<Vec<String>>| {
-        let fields: Vec<_> = names.iter().map(|name| Field::new(name, DataType::Utf8, false)).collect();
-        let arrays: Vec<ArrayRef> = columns.into_iter().map(|values| Arc::new(StringArray::from(values)) as ArrayRef).collect();
-        RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays).map_err(|error| file_error("could not build prediction Arrow table", error))
-    };
-    let mut columns: Vec<Vec<String>> = names.iter().map(|_| Vec::with_capacity(batch_size)).collect();
-    for record in reader.records() {
-        let record = record.map_err(|error| file_error("could not read CSV", error))?;
-        for (output, &source) in columns.iter_mut().zip(&sources) {
-            let value = record.get(source).ok_or_else(|| ForestError::new("CSV row has the wrong number of columns"))?;
-            output.push(value.to_owned());
+    csv_batches(path, string_schema(names), batch_size, predict)
+}
+
+fn csv_batches(
+    path: &Path, schema: Arc<Schema>, batch_size: usize, mut consume: impl FnMut(RecordBatch) -> Result<(), ForestError>) -> Result<(), ForestError> {
+    use arrow_array::builder::{Float64Builder, Int64Builder};
+    enum Output { Text(StringBuilder), Integer(Int64Builder), Float(Float64Builder) }
+    let mut reader = csv_reader(path)?;
+    let headers = reader.headers().map_err(|error| file_error("could not read CSV header", error))?;
+    let sources = positions(schema.fields().iter().map(|f| f.name().as_str()), headers.iter())?;
+    let mut columns: Vec<_> = schema.fields().iter().map(|f| match f.data_type() {
+        DataType::Utf8 => Output::Text(StringBuilder::new()), DataType::Int64 => Output::Integer(Int64Builder::new()),
+        DataType::Float64 => Output::Float(Float64Builder::new()), _ => unreachable!()
+    }).collect();
+    let mut record = csv::StringRecord::new();
+    loop {
+        let mut count = 0;
+        while count < batch_size && reader.read_record(&mut record).map_err(|e| file_error("could not read CSV", e))? {
+            for (&index, column) in sources.iter().zip(&mut columns) {
+                let value = &record[index];
+                match column {
+                    Output::Text(b) => b.append_value(value),
+                    Output::Integer(b) => {
+                        b.append_option((!value.is_empty()).then(|| value.parse()).transpose().map_err(|e| file_error("invalid integer", e))?)
+                    }
+                    Output::Float(b) => b.append_option((!value.is_empty()).then(|| value.parse()).transpose().map_err(|e| file_error("invalid float", e))?),
+                }
+            }
+            count += 1;
         }
-        if columns[0].len() == batch_size {
-            let full = std::mem::replace(&mut columns, names.iter().map(|_| Vec::with_capacity(batch_size)).collect());
-            predict(batch(full)?)?;
-        }
+        if count == 0 { return Ok(()); }
+        let arrays = columns.iter_mut().map(|column| -> ArrayRef {
+            match column { Output::Text(b) => Arc::new(b.finish()), Output::Integer(b) => Arc::new(b.finish()), Output::Float(b) => Arc::new(b.finish()) }
+        }).collect();
+        consume(RecordBatch::try_new(schema.clone(), arrays).map_err(|e| file_error("could not build Arrow batch", e))?)?;
     }
-    if !columns[0].is_empty() { predict(batch(columns)?)?; }
-    Ok(())
 }
 
 fn class_text(value: &SavedValue) -> String {
@@ -393,10 +415,7 @@ pub fn predict_arrow(model: &SavedModel, input: impl AsRef<Path>, output: impl A
     let encoder = model.encoder();
     let mut reader = arrow_reader(input)?;
     let schema = reader.schema();
-    let positions: HashMap<_, _> = schema.fields().iter().enumerate().map(|(index, field)| (field.name().as_str(), index)).collect();
-    let sources: Result<Vec<_>, _> = encoder.input_names().iter()
-        .map(|name| positions.get(name.as_str()).copied().ok_or_else(|| ForestError::new(format!("prediction column {name:?} is missing")))).collect();
-    let sources = sources?;
+    let sources = positions(encoder.input_names().iter().map(String::as_str), schema.fields().iter().map(|field| field.name().as_str()))?;
     let output_schema = match model {
         SavedModel::Regression { .. } => Arc::new(Schema::new(vec![Field::new("prediction", DataType::Float32, false)])),
         SavedModel::Classification { classes, .. } if proba => {
@@ -444,52 +463,24 @@ pub fn predict_file(model: &SavedModel, input: impl AsRef<Path>, output: impl As
     } else { predict_csv(model, input, output, batch_size, proba) }
 }
 
-#[derive(Clone, Copy)]
-enum ConvertedKind { Integer, Float }
-
 pub fn convert_csv_to_arrow(input: impl AsRef<Path>, output: impl AsRef<Path>, batch_size: usize) -> Result<(), ForestError> {
+    use crate::csv_view::Kind;
     if batch_size == 0 { return Err(ForestError::new("batch_size must be greater than zero")); }
     let input = input.as_ref();
-    let output = output.as_ref();
     let names = headers(input)?;
-    let mut kinds = vec![ConvertedKind::Integer; names.len()];
-    let mut reader = csv::Reader::from_path(input).map_err(|error| file_error("could not open CSV", error))?;
+    let mut kinds = vec![Kind::Integer; names.len()];
+    let mut reader = csv_reader(input)?;
     for (row, record) in reader.records().enumerate() {
         let record = record.map_err(|error| file_error("could not read CSV", error))?;
-        for (column, value) in record.iter().enumerate() {
-            if value.is_empty() || value.parse::<i64>().is_ok() { continue; }
-            if value.parse::<f64>().is_ok_and(f64::is_finite) { kinds[column] = ConvertedKind::Float; }
-            else { return Err(ForestError::new(format!("column {:?} has nonnumeric value {value:?} at row {row}", names[column]))); }
+        for ((name, kind), value) in names.iter().zip(&mut kinds).zip(&record) {
+            kind.include(value);
+            if matches!(kind, Kind::Text) { return Err(ForestError::new(format!("column {name:?} has nonnumeric value {value:?} at row {row}"))); }
         }
     }
-    let schema = Arc::new(Schema::new(
-        names.iter().zip(&kinds)
-            .map(|(name, kind)| Field::new(name, if matches!(kind, ConvertedKind::Integer) { DataType::Int64 } else { DataType::Float64 }, true))
-            .collect::<Vec<_>>()));
-    let mut writer = arrow_output_writer(output, schema.clone())?;
-    let mut reader = csv::Reader::from_path(input).map_err(|error| file_error("could not open CSV", error))?;
-    let mut rows: Vec<Vec<Option<String>>> = names.iter().map(|_| Vec::with_capacity(batch_size)).collect();
-    let write_rows = |rows: &mut Vec<Vec<Option<String>>>, writer: &mut FileWriter<File>| -> Result<(), ForestError> {
-        if rows[0].is_empty() { return Ok(()); }
-        let arrays: Result<Vec<ArrayRef>, ForestError> =
-            rows.iter().zip(&kinds).map(|(values, kind)| match kind {
-                ConvertedKind::Integer => {
-                    Ok(Arc::new(Int64Array::from(values.iter().map(|value| value.as_ref().map(|value| value.parse::<i64>().unwrap())).collect::<Vec<_>>()))
-                        as ArrayRef)
-                }
-                ConvertedKind::Float => Ok(Arc::new(Float64Array::from(
-                    values.iter().map(|value| value.as_ref().map(|value| value.parse::<f64>().unwrap())).collect::<Vec<_>>())) as ArrayRef),
-            }).collect();
-        let batch = RecordBatch::try_new(schema.clone(), arrays?).map_err(|error| file_error("could not construct Arrow batch", error))?;
-        writer.write(&batch).map_err(|error| file_error("could not write Arrow output", error))?;
-        rows.iter_mut().for_each(Vec::clear);
-        Ok(())
-    };
-    for record in reader.records() {
-        let record = record.map_err(|error| file_error("could not read CSV", error))?;
-        for (column, value) in record.iter().enumerate() { rows[column].push((!value.is_empty()).then(|| value.to_owned())); }
-        if rows[0].len() == batch_size { write_rows(&mut rows, &mut writer)?; }
-    }
-    write_rows(&mut rows, &mut writer)?;
+    let fields =
+        names.iter().zip(kinds).map(|(name, kind)| Field::new(name, if matches!(kind, Kind::Integer) { DataType::Int64 } else { DataType::Float64 }, true));
+    let schema = Arc::new(Schema::new(fields.collect::<Vec<_>>()));
+    let mut writer = arrow_output_writer(output.as_ref(), schema.clone())?;
+    csv_batches(input, schema, batch_size, |batch| writer.write(&batch).map_err(|error| file_error("could not write Arrow output", error)))?;
     writer.finish().map_err(|error| file_error("could not finish Arrow output", error))
 }

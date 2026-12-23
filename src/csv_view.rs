@@ -32,16 +32,18 @@ pub struct CsvViewOptions {
 }
 
 #[derive(Clone, Copy)]
-enum Kind { Integer, Float, Text }
+pub(crate) enum Kind { Integer, Float, Text }
+
+impl Kind {
+    pub(crate) fn include(&mut self, value: &str) {
+        if value.is_empty() || matches!(self, Kind::Text) || value.parse::<i64>().is_ok() { return; }
+        *self = if value.parse::<f64>().is_ok_and(f64::is_finite) { Kind::Float } else { Kind::Text };
+    }
+}
 
 fn kinds(rows: &[Vec<String>], columns: usize) -> Vec<Kind> {
     let mut result = vec![Kind::Integer; columns];
-    for row in rows {
-        for (kind, value) in result.iter_mut().zip(row) {
-            if value.is_empty() || matches!(kind, Kind::Text) || value.parse::<i64>().is_ok() { continue; }
-            *kind = if value.parse::<f64>().is_ok_and(f64::is_finite) { Kind::Float } else { Kind::Text };
-        }
-    }
+    for row in rows { for (kind, value) in result.iter_mut().zip(row) { kind.include(value); } }
     result
 }
 
