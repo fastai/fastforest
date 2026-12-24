@@ -4,198 +4,195 @@ use std::path::Path;
 use std::sync::Arc;
 
 use arrow_array::builder::StringBuilder;
-use arrow_array::{
-    Array, ArrayRef, BooleanArray, Float32Array, Float64Array, Int8Array, Int16Array, Int32Array, Int64Array, RecordBatch, StringArray, UInt8Array,
-    UInt16Array, UInt32Array, UInt64Array,
-};
-use arrow_cast::display::array_value_to_string;
+use arrow_array::cast::AsArray;
+use arrow_array::types::{Float32Type, Float64Type, UInt64Type};
+use arrow_array::{Array, ArrayRef, Float32Array, RecordBatch, StringArray, UInt32Array};
+use arrow_cast::display::{ArrayFormatter, FormatOptions};
 use arrow_ipc::reader::FileReader;
 use arrow_ipc::writer::FileWriter;
 use arrow_schema::{DataType, Field, Schema};
-use arrow_select::{concat::concat, take::take};
-use ndarray::Array1;
+use arrow_select::{concat::concat_batches, take::take_record_batch};
+use ndarray::{Array1, ArrayView1};
+use rand::SeedableRng;
 use rand::rngs::StdRng;
-use rand::{RngExt, SeedableRng};
 
+use crate::csv_view::{Kind, sample_slot};
 use crate::forest::uniform_sample_indices;
+use crate::preprocessing::is_text;
 use crate::{
-    ClassifierForest, Config, Encoder, EncoderOptions, Forest, ForestError, MaxFeatures, ModelMetadata, SavedModel, SavedValue, StatContext, StatTarget,
-    plan_fit, resolve_replacement,
+    ClassifierForest, Config, Encoder, EncoderOptions, FitPlan, Forest, ForestError, ModelMetadata, SavedModel, SavedValue, StatContext, StatTarget, plan_fit,
+    resolve_replacement,
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Task { Regression, Classification }
+/// Rows read at a time while fitting.
+const FIT_BATCH: usize = 65_536;
+/// Targets sampled to estimate the number of classes.
+const TARGET_SAMPLE: usize = 1_000;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Task { #[default] Regression, Classification }
+
+/// `n_trees` and `replacement` are used in place of those in `config`. None chooses them from the number of rows.
+#[derive(Clone, Debug, Default)]
 pub struct FileFitOptions {
-    pub task: Task, pub target: String, pub n_trees: Option<usize>, pub min_node_size: usize, pub bootstrap_fraction: Option<f32>,
-    pub bootstrap_max: Option<usize>, pub replacement: Option<bool>, pub max_node_samples: usize, pub split_prior_rows: f32, pub class_weight_power: f32,
-    pub cutoff_divisor: f32, pub seed: Option<u64>, pub oob: bool, pub random_splitter: bool, pub max_features: MaxFeatures, pub allow_new_missing: bool,
+    pub task: Task, pub target: String, pub config: Config, pub n_trees: Option<usize>, pub replacement: Option<bool>, pub allow_new_missing: bool,
     pub missing_values: Vec<(String, SavedValue)>, pub date_columns: Vec<(String, String)>, pub stat_options: EncoderOptions, pub order: Option<String>,
     pub detrend: bool
 }
 
-impl Default for FileFitOptions { fn default() -> Self { Self::for_task(Task::Regression) } }
-
 impl FileFitOptions {
     pub fn for_task(task: Task) -> Self {
         let config = if task == Task::Classification { Config::classification() } else { Config::default() };
-        Self { task, target: String::new(), n_trees: None, min_node_size: config.min_node_size, bootstrap_fraction: config.bootstrap_fraction,
-            bootstrap_max: config.bootstrap_max, replacement: None, max_node_samples: config.max_node_samples, split_prior_rows: config.split_prior_rows,
-            class_weight_power: config.class_weight_power, cutoff_divisor: config.cutoff_divisor, seed: config.seed, oob: config.oob,
-            random_splitter: config.random_splitter, max_features: config.max_features, allow_new_missing: false, missing_values: Vec::new(),
-            date_columns: Vec::new(), stat_options: EncoderOptions::default(), order: None, detrend: false }
+        Self { task, config, ..Self::default() }
     }
 
-    fn resolved_replacement(&self, rows: usize) -> bool { resolve_replacement(rows, self.replacement, self.task == Task::Classification) }
-}
+    fn replacement(&self, rows: usize) -> bool { resolve_replacement(rows, self.replacement, self.task == Task::Classification) }
 
-fn file_error(context: &str, error: impl std::fmt::Display) -> ForestError { ForestError::new(format!("{context}: {error}")) }
-
-fn csv_reader(path: &Path) -> Result<csv::Reader<File>, ForestError> { csv::Reader::from_path(path).map_err(|error| file_error("could not open CSV", error)) }
-
-fn string_schema(names: &[String]) -> Arc<Schema> {
-    Arc::new(Schema::new(names.iter().map(|name| Field::new(name, DataType::Utf8, false)).collect::<Vec<_>>()))
-}
-
-fn headers(path: &Path) -> Result<Vec<String>, ForestError> {
-    let mut reader = csv_reader(path)?;
-    let names: Vec<_> = reader.headers().map_err(|error| file_error("could not read CSV header", error))?.iter().map(str::to_owned).collect();
-    if names.is_empty() || names.iter().collect::<BTreeSet<_>>().len() != names.len() {
-        return Err(ForestError::new("CSV column names must be present and unique"));
+    /// `classes` is the number of classes, or 0 for regression.
+    fn plan(&self, rows: usize, classes: usize) -> Result<FitPlan, ForestError> {
+        let outputs = classes.saturating_sub(1).max(1);
+        plan_fit(rows, self.n_trees, self.config.bootstrap_fraction, self.config.bootstrap_max, self.replacement(rows), self.config.oob, outputs)
     }
-    Ok(names)
 }
 
-fn predictor_layout(
-    names: &[String], target: usize, options: &FileFitOptions) -> Result<(Vec<usize>, Vec<String>, ModelMetadata, Vec<(usize, String)>), ForestError> {
-    let sources: Vec<_> = (0..names.len()).filter(|&index| index != target).collect();
-    let predictor_names: Vec<_> = sources.iter().map(|&index| names[index].clone()).collect();
-    let positions: HashMap<_, _> = predictor_names.iter().enumerate().map(|(index, name)| (name.as_str(), index)).collect();
-    let mut markers = vec![SavedValue { kind: 5, value: String::new() }; predictor_names.len()];
+pub(crate) fn file_error(context: &str, error: impl std::fmt::Display) -> ForestError { ForestError::new(format!("{context}: {error}")) }
+
+pub(crate) fn csv_reader(path: &Path) -> Result<csv::Reader<File>, ForestError> {
+    csv::Reader::from_path(path).map_err(|error| file_error("could not open CSV", error))
+}
+
+/// A CSV or Arrow IPC file, passed on as Arrow batches.
+struct Table<'a> { path: &'a Path, is_arrow: bool }
+
+impl<'a> Table<'a> {
+    fn from_extension(path: &'a Path) -> Self {
+        let is_arrow = path.extension().is_some_and(|extension| ["arrow", "feather"].iter().any(|arrow| extension.eq_ignore_ascii_case(arrow)));
+        Self { path, is_arrow }
+    }
+
+    fn arrow_reader(&self) -> Result<FileReader<File>, ForestError> {
+        let file = File::open(self.path).map_err(|error| file_error("could not open Arrow file", error))?;
+        FileReader::try_new(file, None).map_err(|error| file_error("could not read Arrow file", error))
+    }
+
+    fn names(&self) -> Result<Vec<String>, ForestError> {
+        let names: Vec<_> = if self.is_arrow { self.arrow_reader()?.schema().fields().iter().map(|field| field.name().clone()).collect() } else {
+            csv_reader(self.path)?.headers().map_err(|error| file_error("could not read CSV header", error))?.iter().map(str::to_owned).collect()
+        };
+        if names.is_empty() || names.iter().collect::<BTreeSet<_>>().len() != names.len() {
+            return Err(ForestError::new("column names must be present and unique"));
+        }
+        Ok(names)
+    }
+
+    /// Pass the named columns to `consume`, at most `batch_size` rows at a time. CSV fields arrive as text, with an empty `target` field as null.
+    fn batches(
+        &self, names: &[String], target: Option<&String>, batch_size: usize, mut consume: impl FnMut(RecordBatch) -> Result<(), ForestError>
+    ) -> Result<(), ForestError> {
+        if batch_size == 0 { return Err(ForestError::new("batch_size must be greater than zero")); }
+        if !self.is_arrow {
+            let fields: Vec<_> =
+                names.iter().map(|name| Field::new(name, DataType::Utf8, false)).chain(target.map(|name| Field::new(name, DataType::Utf8, true))).collect();
+            return csv_batches(self.path, Arc::new(Schema::new(fields)), batch_size, consume);
+        }
+        let reader = self.arrow_reader()?;
+        let schema = reader.schema();
+        let columns = positions(names.iter().chain(target).map(String::as_str), schema.fields().iter().map(|field| field.name().as_str()))?;
+        for batch in reader {
+            let batch = batch.and_then(|batch| batch.project(&columns)).map_err(|error| file_error("could not read Arrow batch", error))?;
+            for start in (0..batch.num_rows()).step_by(batch_size) { consume(batch.slice(start, batch_size.min(batch.num_rows() - start)))?; }
+        }
+        Ok(())
+    }
+}
+
+/// The names of the columns to predict from, with the options that refer to them by position: missing values and dates in the metadata, then the order column.
+fn predictor_layout(names: &[String], options: &FileFitOptions) -> Result<(Vec<String>, ModelMetadata, Option<usize>), ForestError> {
+    let names: Vec<_> = names.iter().filter(|name| **name != options.target).cloned().collect();
+    let position =
+        |kind: &str, name: &String| names.iter().position(|column| column == name).ok_or_else(|| ForestError::new(format!("unknown {kind} column {name:?}")));
+    let mut markers = vec![SavedValue { kind: 5, value: String::new() }; names.len()];
     for (name, marker) in &options.missing_values {
-        let index = positions.get(name.as_str()).copied().ok_or_else(|| ForestError::new(format!("unknown missing-value column {name:?}")))?;
         marker.validate()?;
-        markers[index] = marker.clone();
+        markers[position("missing-value", name)?] = marker.clone();
     }
-    let mut dates = Vec::new();
-    for (name, format) in &options.date_columns {
-        let index = positions.get(name.as_str()).copied().ok_or_else(|| ForestError::new(format!("unknown date column {name:?}")))?;
-        dates.push((index, format.clone()));
-    }
-    let metadata = ModelMetadata { markers, date_columns: dates.clone(), parameters: Vec::new() };
-    Ok((sources, predictor_names, metadata, dates))
-}
-
-fn target_sample_and_rows(path: &Path, target: usize, seed: Option<u64>) -> Result<(usize, Vec<String>), ForestError> {
-    let mut reader = csv_reader(path)?;
-    let mut sample = Vec::with_capacity(1_000);
-    let mut rng = StdRng::seed_from_u64(seed.unwrap_or_else(rand::random) ^ 0x517c_c1b7_2722_0a95);
-    let mut rows = 0;
-    for record in reader.records() {
-        let record = record.map_err(|error| file_error("could not read CSV", error))?;
-        let value = record.get(target).ok_or_else(|| ForestError::new("CSV row has the wrong number of columns"))?;
-        if rows < 1_000 { sample.push(value.to_owned()); } else {
-            let replace = rng.random_range(0..=rows);
-            if replace < 1_000 { sample[replace] = value.to_owned(); }
-        }
-        rows += 1;
-    }
-    if rows == 0 { return Err(ForestError::new("training CSV must contain at least one row")); }
-    Ok((rows, sample))
-}
-
-fn selected_csv_rows(path: &Path, selected: &[usize], sources: &[usize], target: usize, names: &[String]) -> Result<(RecordBatch, Vec<String>), ForestError> {
-    let mut selected = selected.to_vec();
-    selected.sort_unstable();
-    let mut next = 0;
-    let mut columns: Vec<_> = sources.iter().map(|_| StringBuilder::new()).collect();
-    let mut targets = Vec::with_capacity(selected.len());
-    let mut reader = csv_reader(path)?;
-    for (row, record) in reader.records().enumerate() {
-        if next == selected.len() { break; }
-        if row != selected[next] { continue; }
-        let record = record.map_err(|error| file_error("could not read CSV", error))?;
-        for (output, &source) in columns.iter_mut().zip(sources) {
-            let value = record.get(source).ok_or_else(|| ForestError::new("CSV row has the wrong number of columns"))?;
-            output.append_value(value);
-        }
-        targets.push(record.get(target).ok_or_else(|| ForestError::new("CSV row has the wrong number of columns"))?.to_owned());
-        next += 1;
-    }
-    if next != selected.len() { return Err(ForestError::new("CSV ended before all sampled rows were found")); }
-    let arrays: Vec<ArrayRef> = columns.into_iter().map(|mut values| Arc::new(values.finish()) as ArrayRef).collect();
-    let batch = RecordBatch::try_new(string_schema(names), arrays).map_err(|error| file_error("could not build sampled Arrow table", error))?;
-    Ok((batch, targets))
-}
-
-fn fit_config(options: &FileFitOptions, replacement: bool, n_trees: usize, sample_rows: usize) -> Config {
-    Config { n_trees, min_node_size: options.min_node_size, bootstrap_fraction: options.bootstrap_fraction, bootstrap_max: options.bootstrap_max,
-        sample_rows: Some(sample_rows), replacement, max_node_samples: options.max_node_samples, split_prior_rows: options.split_prior_rows,
-        class_weight_power: options.class_weight_power, cutoff_divisor: options.cutoff_divisor, seed: options.seed, oob: options.oob,
-        random_splitter: options.random_splitter, max_features: options.max_features }
+    let date_columns = options.date_columns.iter().map(|(name, format)| Ok((position("date", name)?, format.clone()))).collect::<Result<_, ForestError>>()?;
+    let order = options.order.as_ref().map(|name| position("order", name)).transpose()?;
+    Ok((names, ModelMetadata { markers, date_columns, parameters: Vec::new() }, order))
 }
 
 fn fit_sampled(
-    predictors: &RecordBatch, targets: &[Option<SavedValue>], total_rows: usize, options: &FileFitOptions, metadata: ModelMetadata, dates: Vec<(usize, String)>
+    predictors: &RecordBatch, targets: &[SavedValue], total_rows: usize, options: &FileFitOptions, metadata: ModelMetadata, order_column: Option<usize>
 ) -> Result<SavedModel, ForestError> {
-    let replacement = options.resolved_replacement(total_rows);
-    let order_column = options.order.as_deref().map(|name| {
-        let schema = predictors.schema();
-        schema.fields().iter().position(|field| field.name() == name).ok_or_else(|| ForestError::new(format!("unknown order column {name:?}")))
-    }).transpose()?;
+    let encode = |target, classes| {
+        let plan = options.plan(total_rows, classes)?;
+        let sample_rows = plan.rows_per_tree.min(predictors.num_rows());
+        let context = StatContext { target: Some(target), order_column, agreement_sample_rows: sample_rows, detrend: options.detrend };
+        let (encoder, x, trend) = Encoder::fit_arrow(
+            predictors, &metadata.markers, options.allow_new_missing, metadata.date_columns.clone(), options.config.seed, &options.stat_options, context)?;
+        let config = Config { n_trees: plan.n_trees, sample_rows: Some(sample_rows), replacement: options.replacement(total_rows), ..options.config.clone() };
+        Ok::<_, ForestError>((encoder, x, trend, config))
+    };
     match options.task {
         Task::Regression => {
-            let y: Result<Vec<_>, _> = targets.iter().map(|value| {
-                let value = value.as_ref().ok_or_else(|| ForestError::new("regression targets cannot be missing"))?;
-                value.value.parse::<f32>().ok().filter(|value| value.is_finite())
-                    .ok_or_else(|| ForestError::new(format!("invalid regression target {:?}", value.value)))
-            }).collect();
-            let y = y?;
-            let plan = plan_fit(total_rows, options.n_trees, options.bootstrap_fraction, options.bootstrap_max, replacement, options.oob, 1)?;
-            let (encoder, x, trend) = Encoder::fit_arrow(
-                predictors, &metadata.markers, options.allow_new_missing, dates, options.seed, &options.stat_options, StatContext {
-                    target: Some(StatTarget::Regression(&y)), order_column, agreement_sample_rows: plan.rows_per_tree.min(predictors.num_rows()),
-                    detrend: options.detrend })?;
-            let y = match &trend { Some(trend) => Array1::from_iter(y.iter().zip(&trend.values).map(|(&y, &fitted)| y - fitted)), None => Array1::from_vec(y) };
-            let config = fit_config(options, replacement, plan.n_trees, plan.rows_per_tree.min(x.nrows()));
+            let mut y = targets.iter().map(|target| {
+                target.value.parse::<f32>().ok().filter(|value| value.is_finite())
+                    .ok_or_else(|| ForestError::new(format!("invalid regression target {:?}", target.value)))
+            }).collect::<Result<Array1<_>, _>>()?;
+            let (encoder, x, trend, config) = encode(StatTarget::Regression(y.as_slice().unwrap()), 0)?;
+            if let Some((_, values)) = &trend { y -= &ArrayView1::from(values); }
             let mut forest = Forest::fit(x.view(), &encoder, y.view(), &config, None)?;
-            forest.trend = trend.map(|trend| (trend.feature, trend.intercept, trend.slope));
+            forest.trend = trend.map(|(trend, _)| trend);
             Ok(SavedModel::regression(encoder, forest, metadata))
         }
         Task::Classification => {
-            if targets.iter().any(Option::is_none) { return Err(ForestError::new("classification targets cannot be missing")); }
-            let classes: Vec<_> = targets.iter().flatten().cloned().collect::<BTreeSet<_>>().into_iter().collect();
+            let classes: Vec<_> = targets.iter().cloned().collect::<BTreeSet<_>>().into_iter().collect();
             if classes.len() < 2 { return Err(ForestError::new("classification requires at least two classes")); }
-            let lookup: HashMap<_, _> = classes.iter().cloned().enumerate().map(|(index, value)| (value, index as u32)).collect();
-            let y = Array1::from_iter(targets.iter().flatten().map(|value| lookup[value]));
-            let target = Some(StatTarget::Classes { codes: y.as_slice().unwrap(), k: classes.len() });
-            let dimensions = classes.len().saturating_sub(1).max(1);
-            let plan = plan_fit(total_rows, options.n_trees, options.bootstrap_fraction, options.bootstrap_max, replacement, options.oob, dimensions)?;
-            let (encoder, x, _) = Encoder::fit_arrow(
-                predictors, &metadata.markers, options.allow_new_missing, dates, options.seed, &options.stat_options,
-                StatContext { target, order_column, agreement_sample_rows: plan.rows_per_tree.min(predictors.num_rows()), detrend: options.detrend })?;
-            let config = fit_config(options, replacement, plan.n_trees, plan.rows_per_tree.min(x.nrows()));
+            let y: Array1<_> = targets.iter().map(|target| classes.binary_search(target).unwrap() as u32).collect();
+            let (encoder, x, _, config) = encode(StatTarget::Classes { codes: y.as_slice().unwrap(), k: classes.len() }, classes.len())?;
             let forest = ClassifierForest::fit(x.view(), &encoder, y.view(), classes.len(), &config, None)?;
             Ok(SavedModel::classification(encoder, forest, metadata, classes))
         }
     }
 }
 
-pub fn fit_csv(path: impl AsRef<Path>, options: &FileFitOptions) -> Result<SavedModel, ForestError> {
-    let path = path.as_ref();
-    let names = headers(path)?;
-    let target =
-        names.iter().position(|name| name == &options.target).ok_or_else(|| ForestError::new(format!("target column {:?} was not found", options.target)))?;
-    let (n_rows, target_sample) = target_sample_and_rows(path, target, options.seed)?;
-    let estimated_outputs = if options.task == Task::Classification { target_sample.iter().collect::<BTreeSet<_>>().len().saturating_sub(1).max(1) } else { 1 };
-    let estimated = plan_fit(
-        n_rows, options.n_trees, options.bootstrap_fraction, options.bootstrap_max, options.resolved_replacement(n_rows), options.oob, estimated_outputs)?;
-    let selected = uniform_sample_indices(n_rows, estimated.pool_rows, options.seed, 2);
-    let (sources, predictor_names, metadata, dates) = predictor_layout(&names, target, options)?;
-    let (batch, targets) = selected_csv_rows(path, &selected, &sources, target, &predictor_names)?;
-    let targets: Vec<_> = targets.into_iter().map(|value| if value.is_empty() { None } else { Some(SavedValue { kind: 5, value }) }).collect();
-    fit_sampled(&batch, &targets, n_rows, options, metadata, dates)
+fn fit_table(table: Table<'_>, options: &FileFitOptions) -> Result<SavedModel, ForestError> {
+    let names = table.names()?;
+    let target = Some(&options.target);
+    if !names.contains(&options.target) { return Err(ForestError::new(format!("target column {:?} was not found", options.target))); }
+    let mut rng = StdRng::seed_from_u64(options.config.seed.unwrap_or_else(rand::random) ^ 0x517c_c1b7_2722_0a95);
+    let mut sample = vec![None; TARGET_SAMPLE];
+    let mut rows = 0;
+    table.batches(&[], target, FIT_BATCH, |batch| {
+        let value = saved_values(batch.column(0))?;
+        for row in 0..batch.num_rows() {
+            if let Some(slot) = sample_slot(rows, TARGET_SAMPLE, &mut rng) { sample[slot] = value(row); }
+            rows += 1;
+        }
+        Ok(())
+    })?;
+    let classes = if options.task == Task::Classification { sample.iter().flatten().collect::<BTreeSet<_>>().len() } else { 0 };
+    let mut selected = uniform_sample_indices(rows, options.plan(rows, classes)?.pool_rows, options.config.seed, 2);
+    selected.sort_unstable();
+    let (names, metadata, order_column) = predictor_layout(&names, options)?;
+    let (mut batches, mut start, mut taken) = (Vec::new(), 0, 0);
+    table.batches(&names, target, FIT_BATCH, |batch| {
+        let end = start + batch.num_rows();
+        let wanted = &selected[taken..][..selected[taken..].partition_point(|&row| row < end)];
+        let wanted = UInt32Array::from_iter_values(wanted.iter().map(|row| (row - start) as u32));
+        (start, taken) = (end, taken + wanted.len());
+        batches.push(take_record_batch(&batch, &wanted).map_err(|error| file_error("could not select sampled rows", error))?);
+        Ok(())
+    })?;
+    let mut batch = concat_batches(&batches[0].schema(), &batches).map_err(|error| file_error("could not join sampled rows", error))?;
+    let target = batch.remove_column(names.len());
+    let targets: Option<Vec<_>> = (0..target.len()).map(saved_values(&target)?).collect();
+    let targets = targets.ok_or_else(|| ForestError::new("targets cannot be missing"))?;
+    fit_sampled(&batch, &targets, rows, options, metadata, order_column)
+}
+
+pub fn fit_file(path: impl AsRef<Path>, options: &FileFitOptions) -> Result<SavedModel, ForestError> {
+    fit_table(Table::from_extension(path.as_ref()), options)
 }
 
 fn positions<'a, 'b>(names: impl Iterator<Item = &'a str>, available: impl Iterator<Item = &'b str>) -> Result<Vec<usize>, ForestError> {
@@ -203,21 +200,16 @@ fn positions<'a, 'b>(names: impl Iterator<Item = &'a str>, available: impl Itera
     names.map(|name| lookup.get(name).copied().ok_or_else(|| ForestError::new(format!("prediction column {name:?} is missing")))).collect()
 }
 
-fn prediction_columns(
-    path: &Path, names: &[String], batch_size: usize, predict: impl FnMut(RecordBatch) -> Result<(), ForestError>) -> Result<(), ForestError> {
-    if batch_size == 0 { return Err(ForestError::new("batch_size must be greater than zero")); }
-    csv_batches(path, string_schema(names), batch_size, predict)
-}
-
+/// Pass the columns of `schema` to `consume`. An empty field is null in a nullable column.
 fn csv_batches(
     path: &Path, schema: Arc<Schema>, batch_size: usize, mut consume: impl FnMut(RecordBatch) -> Result<(), ForestError>) -> Result<(), ForestError> {
     use arrow_array::builder::{Float64Builder, Int64Builder};
-    enum Output { Text(StringBuilder), Integer(Int64Builder), Float(Float64Builder) }
+    enum Output { Text(StringBuilder, bool), Integer(Int64Builder), Float(Float64Builder) }
     let mut reader = csv_reader(path)?;
     let headers = reader.headers().map_err(|error| file_error("could not read CSV header", error))?;
     let sources = positions(schema.fields().iter().map(|f| f.name().as_str()), headers.iter())?;
     let mut columns: Vec<_> = schema.fields().iter().map(|f| match f.data_type() {
-        DataType::Utf8 => Output::Text(StringBuilder::new()), DataType::Int64 => Output::Integer(Int64Builder::new()),
+        DataType::Utf8 => Output::Text(StringBuilder::new(), f.is_nullable()), DataType::Int64 => Output::Integer(Int64Builder::new()),
         DataType::Float64 => Output::Float(Float64Builder::new()), _ => unreachable!()
     }).collect();
     let mut record = csv::StringRecord::new();
@@ -227,7 +219,7 @@ fn csv_batches(
             for (&index, column) in sources.iter().zip(&mut columns) {
                 let value = &record[index];
                 match column {
-                    Output::Text(b) => b.append_value(value),
+                    Output::Text(b, nullable) => b.append_option((!value.is_empty() || !*nullable).then_some(value)),
                     Output::Integer(b) => {
                         b.append_option((!value.is_empty()).then(|| value.parse()).transpose().map_err(|e| file_error("invalid integer", e))?)
                     }
@@ -238,7 +230,7 @@ fn csv_batches(
         }
         if count == 0 { return Ok(()); }
         let arrays = columns.iter_mut().map(|column| -> ArrayRef {
-            match column { Output::Text(b) => Arc::new(b.finish()), Output::Integer(b) => Arc::new(b.finish()), Output::Float(b) => Arc::new(b.finish()) }
+            match column { Output::Text(b, _) => Arc::new(b.finish()), Output::Integer(b) => Arc::new(b.finish()), Output::Float(b) => Arc::new(b.finish()) }
         }).collect();
         consume(RecordBatch::try_new(schema.clone(), arrays).map_err(|e| file_error("could not build Arrow batch", e))?)?;
     }
@@ -248,223 +240,98 @@ fn class_text(value: &SavedValue) -> String {
     match value.kind { 0 => String::new(), 1 => "nan".to_owned(), 2 => if value.value == "1" { "true" } else { "false" }.to_owned(), _ => value.value.clone() }
 }
 
-pub fn predict_csv(model: &SavedModel, input: impl AsRef<Path>, output: impl AsRef<Path>, batch_size: usize, proba: bool) -> Result<(), ForestError> {
-    let input = input.as_ref();
-    let output = output.as_ref();
-    let encoder = model.encoder();
-    let markers = &model.metadata().markers;
-    let mut writer = csv::Writer::from_path(output).map_err(|error| file_error("could not create output CSV", error))?;
-    match model {
-        SavedModel::Regression { forest, .. } => {
-            writer.write_record(["prediction"]).map_err(|error| file_error("could not write CSV", error))?;
-            prediction_columns(input, encoder.input_names(), batch_size, |batch| {
-                let x = encoder.transform_arrow(&batch, markers)?;
-                for value in forest.predict(x.view())? { writer.serialize([value]).map_err(|error| file_error("could not write CSV", error))?; }
-                Ok(())
-            })?;
-        }
-        SavedModel::Classification { forest, classes, .. } if proba => {
-            writer.write_record(classes.iter().map(|class| format!("proba_{}", class_text(class)))).map_err(|error| file_error("could not write CSV", error))?;
-            prediction_columns(input, encoder.input_names(), batch_size, |batch| {
-                let x = encoder.transform_arrow(&batch, markers)?;
-                for row in forest.predict_proba(x.view())?.chunks_exact(classes.len()) {
-                    writer.serialize(row).map_err(|error| file_error("could not write CSV", error))?;
-                }
-                Ok(())
-            })?;
-        }
-        SavedModel::Classification { forest, classes, .. } => {
-            writer.write_record(["prediction"]).map_err(|error| file_error("could not write CSV", error))?;
-            prediction_columns(input, encoder.input_names(), batch_size, |batch| {
-                let x = encoder.transform_arrow(&batch, markers)?;
-                for class in forest.predict(x.view())? {
-                    writer.write_record([class_text(&classes[class as usize])]).map_err(|error| file_error("could not write CSV", error))?;
-                }
-                Ok(())
-            })?;
-        }
-    }
-    writer.flush().map_err(|error| file_error("could not finish output CSV", error))
-}
-
-fn is_arrow(path: &Path) -> bool {
-    path.extension().and_then(|extension| extension.to_str())
-        .is_some_and(|extension| extension.eq_ignore_ascii_case("arrow") || extension.eq_ignore_ascii_case("feather"))
-}
-
-fn arrow_reader(path: &Path) -> Result<FileReader<File>, ForestError> {
-    let file = File::open(path).map_err(|error| file_error("could not open Arrow file", error))?;
-    FileReader::try_new(file, None).map_err(|error| file_error("could not read Arrow file", error))
-}
-
-macro_rules! arrow_number {
-    ($array:expr, $row:expr, $ty:ty) => {
-        $array.as_any().downcast_ref::<$ty>().unwrap().value($row)
+/// Reads target values by row, with None for null.
+fn saved_values(array: &ArrayRef) -> Result<impl Fn(usize) -> Option<SavedValue>, ForestError> {
+    let data_type = array.data_type();
+    let kind = match data_type {
+        DataType::Boolean => 2, DataType::Float32 | DataType::Float64 => 4, DataType::Dictionary(_, _) => 5, _ if data_type.is_integer() => 3,
+        _ if is_text(data_type) => 5, _ => return Err(ForestError::new(format!("unsupported Arrow target type {data_type}")))
     };
-}
-
-fn arrow_saved_value(array: &dyn Array, row: usize) -> Result<Option<SavedValue>, ForestError> {
-    if array.is_null(row) { return Ok(None); }
-    let (kind, value) = match array.data_type() {
-        DataType::Int8 => (3, arrow_number!(array, row, Int8Array).to_string()),
-        DataType::Int16 => (3, arrow_number!(array, row, Int16Array).to_string()),
-        DataType::Int32 => (3, arrow_number!(array, row, Int32Array).to_string()),
-        DataType::Int64 => (3, arrow_number!(array, row, Int64Array).to_string()),
-        DataType::UInt8 => (3, arrow_number!(array, row, UInt8Array).to_string()),
-        DataType::UInt16 => (3, arrow_number!(array, row, UInt16Array).to_string()),
-        DataType::UInt32 => (3, arrow_number!(array, row, UInt32Array).to_string()),
-        DataType::UInt64 => {
-            let value = arrow_number!(array, row, UInt64Array);
-            if value > i64::MAX as u64 { (4, (value as f64).to_string()) } else { (3, value.to_string()) }
-        }
-        DataType::Float32 => (4, arrow_number!(array, row, Float32Array).to_string()),
-        DataType::Float64 => (4, arrow_number!(array, row, Float64Array).to_string()),
-        DataType::Boolean => (2, if arrow_number!(array, row, BooleanArray) { "1" } else { "0" }.to_owned()),
-        DataType::Utf8
-        | DataType::LargeUtf8
-        | DataType::Utf8View
-        | DataType::Dictionary(_, _)
-        | DataType::Date32
-        | DataType::Date64
-        | DataType::Timestamp(_, _)
-        | DataType::Time32(_)
-        | DataType::Time64(_) => (5, array_value_to_string(array, row).map_err(|error| file_error("could not read Arrow target", error))?),
-        data_type => { return Err(ForestError::new(format!("unsupported Arrow target type {data_type}"))); }
-    };
-    Ok(Some(SavedValue { kind, value }))
-}
-
-fn concat_batches(batches: &[RecordBatch], schema: Arc<Schema>) -> Result<RecordBatch, ForestError> {
-    let columns: Result<Vec<_>, _> = (0..schema.fields().len()).map(|column| {
-        let arrays: Vec<&dyn Array> = batches.iter().map(|batch| batch.column(column).as_ref()).collect();
-        concat(&arrays).map_err(|error| file_error("could not join sampled Arrow batches", error))
-    }).collect();
-    RecordBatch::try_new(schema, columns?).map_err(|error| file_error("could not build sampled Arrow table", error))
-}
-
-pub fn fit_arrow(path: impl AsRef<Path>, options: &FileFitOptions) -> Result<SavedModel, ForestError> {
-    let path = path.as_ref();
-    let mut reader = arrow_reader(path)?;
-    let schema = reader.schema();
-    let names: Vec<_> = schema.fields().iter().map(|field| field.name().clone()).collect();
-    if names.is_empty() || names.iter().collect::<BTreeSet<_>>().len() != names.len() {
-        return Err(ForestError::new("Arrow column names must be present and unique"));
-    }
-    let target =
-        names.iter().position(|name| name == &options.target).ok_or_else(|| ForestError::new(format!("target column {:?} was not found", options.target)))?;
-    let mut rows = 0;
-    let mut target_sample = Vec::with_capacity(1_000);
-    let mut rng = StdRng::seed_from_u64(options.seed.unwrap_or_else(rand::random) ^ 0x517c_c1b7_2722_0a95);
-    for batch in &mut reader {
-        let batch = batch.map_err(|error| file_error("could not read Arrow batch", error))?;
-        let array = batch.column(target);
-        for row in 0..batch.num_rows() {
-            let value = arrow_saved_value(array.as_ref(), row)?;
-            if rows < 1_000 { target_sample.push(value); } else {
-                let replace = rng.random_range(0..=rows);
-                if replace < 1_000 { target_sample[replace] = value; }
+    let text = ArrayFormatter::try_new(array, &FormatOptions::default()).map_err(|error| file_error("could not read Arrow target", error))?;
+    Ok(move |row: usize| {
+        if array.is_null(row) { return None; }
+        let (kind, value) = match data_type {
+            DataType::Boolean => (kind, u8::from(array.as_boolean().value(row)).to_string()),
+            DataType::Float32 => (kind, array.as_primitive::<Float32Type>().value(row).to_string()),
+            DataType::Float64 => (kind, array.as_primitive::<Float64Type>().value(row).to_string()),
+            DataType::UInt64 if array.as_primitive::<UInt64Type>().value(row) > i64::MAX as u64 => {
+                (4, (array.as_primitive::<UInt64Type>().value(row) as f64).to_string())
             }
-            rows += 1;
-        }
-    }
-    if rows == 0 { return Err(ForestError::new("training Arrow file must contain at least one row")); }
-    let estimated_outputs =
-        if options.task == Task::Classification { target_sample.iter().flatten().collect::<BTreeSet<_>>().len().saturating_sub(1).max(1) } else { 1 };
-    let estimated =
-        plan_fit(rows, options.n_trees, options.bootstrap_fraction, options.bootstrap_max, options.resolved_replacement(rows), options.oob, estimated_outputs)?;
-    let mut selected = uniform_sample_indices(rows, estimated.pool_rows, options.seed, 2);
-    selected.sort_unstable();
-    let (sources, _, metadata, dates) = predictor_layout(&names, target, options)?;
-    let mut batches = Vec::new();
-    let mut reader = arrow_reader(path)?;
-    let mut global_row = 0;
-    let mut next = 0;
-    for batch in &mut reader {
-        let batch = batch.map_err(|error| file_error("could not read Arrow batch", error))?;
-        let end = global_row + batch.num_rows();
-        let start = next;
-        while next < selected.len() && selected[next] < end { next += 1 }
-        if next > start {
-            let indices = UInt32Array::from(selected[start..next].iter().map(|row| (row - global_row) as u32).collect::<Vec<_>>());
-            let columns: Result<Vec<_>, _> = batch.columns().iter()
-                .map(|array| take(array.as_ref(), &indices, None).map_err(|error| file_error("could not select sampled Arrow rows", error))).collect();
-            batches.push(RecordBatch::try_new(batch.schema(), columns?).map_err(|error| file_error("could not build sampled Arrow batch", error))?);
-        }
-        global_row = end;
-    }
-    if next != selected.len() { return Err(ForestError::new("Arrow input ended before all sampled rows were found")); }
-    let selected_batch = concat_batches(&batches, schema)?;
-    let targets: Result<Vec<_>, _> = (0..selected_batch.num_rows()).map(|row| arrow_saved_value(selected_batch.column(target).as_ref(), row)).collect();
-    let targets = targets?;
-    let predictors = selected_batch.project(&sources).map_err(|error| file_error("could not select predictor columns", error))?;
-    fit_sampled(&predictors, &targets, rows, options, metadata, dates)
+            _ => (kind, text.value(row).to_string()),
+        };
+        Some(SavedValue { kind, value })
+    })
 }
 
-fn arrow_output_writer(path: &Path, schema: Arc<Schema>) -> Result<FileWriter<File>, ForestError> {
-    let file = File::create(path).map_err(|error| file_error("could not create Arrow output", error))?;
-    FileWriter::try_new(file, &schema).map_err(|error| file_error("could not create Arrow writer", error))
+enum Writer { Csv(csv::Writer<File>), Arrow(FileWriter<File>) }
+
+impl Writer {
+    fn new(table: &Table<'_>, schema: &Schema) -> Result<Self, ForestError> {
+        let file = File::create(table.path).map_err(|error| file_error("could not create output", error))?;
+        if table.is_arrow {
+            return Ok(Self::Arrow(FileWriter::try_new(file, schema).map_err(|error| file_error("could not create Arrow writer", error))?));
+        }
+        let mut writer = csv::Writer::from_writer(file);
+        writer.write_record(schema.fields().iter().map(|field| field.name())).map_err(|error| file_error("could not write CSV", error))?;
+        Ok(Self::Csv(writer))
+    }
+
+    /// CSV takes one text column or any number of Float32 columns.
+    fn write(&mut self, batch: &RecordBatch) -> Result<(), ForestError> {
+        let writer = match self {
+            Self::Csv(writer) => writer, Self::Arrow(writer) => return writer.write(batch).map_err(|error| file_error("could not write Arrow output", error))
+        };
+        let result = if let Some(text) = batch.column(0).as_string_opt::<i32>() { text.iter().try_for_each(|value| writer.write_record(value)) } else {
+            let columns: Vec<_> = batch.columns().iter().map(|column| column.as_primitive::<Float32Type>().values()).collect();
+            (0..batch.num_rows()).try_for_each(|row| writer.serialize(columns.iter().map(|column| column[row]).collect::<Vec<_>>()))
+        };
+        result.map_err(|error| file_error("could not write CSV", error))
+    }
+
+    fn finish(self) -> Result<(), ForestError> {
+        match self {
+            Self::Csv(mut writer) => writer.flush().map_err(|error| file_error("could not finish CSV output", error)),
+            Self::Arrow(mut writer) => writer.finish().map_err(|error| file_error("could not finish Arrow output", error)),
+        }
+    }
 }
 
-pub fn predict_arrow(model: &SavedModel, input: impl AsRef<Path>, output: impl AsRef<Path>, batch_size: usize, proba: bool) -> Result<(), ForestError> {
-    if batch_size == 0 { return Err(ForestError::new("batch_size must be greater than zero")); }
-    let input = input.as_ref();
-    let output = output.as_ref();
-    let encoder = model.encoder();
-    let mut reader = arrow_reader(input)?;
-    let schema = reader.schema();
-    let sources = positions(encoder.input_names().iter().map(String::as_str), schema.fields().iter().map(|field| field.name().as_str()))?;
-    let output_schema = match model {
-        SavedModel::Regression { .. } => Arc::new(Schema::new(vec![Field::new("prediction", DataType::Float32, false)])),
+fn predict_table(model: &SavedModel, input: Table<'_>, output: Table<'_>, batch_size: usize, proba: bool) -> Result<(), ForestError> {
+    let floats = |values: Vec<f32>| Arc::new(Float32Array::from(values)) as ArrayRef;
+    let fields = match model {
         SavedModel::Classification { classes, .. } if proba => {
-            Arc::new(Schema::new(classes.iter().map(|class| Field::new(format!("proba_{}", class_text(class)), DataType::Float32, false)).collect::<Vec<_>>()))
+            classes.iter().map(|class| Field::new(format!("proba_{}", class_text(class)), DataType::Float32, false)).collect()
         }
-        SavedModel::Classification { .. } => Arc::new(Schema::new(vec![Field::new("prediction", DataType::Utf8, false)])),
+        SavedModel::Classification { .. } => vec![Field::new("prediction", DataType::Utf8, false)],
+        SavedModel::Regression { .. } => vec![Field::new("prediction", DataType::Float32, false)],
     };
-    let mut writer = arrow_output_writer(output, output_schema.clone())?;
-    for batch in &mut reader {
-        let batch = batch.map_err(|error| file_error("could not read Arrow batch", error))?;
-        for offset in (0..batch.num_rows()).step_by(batch_size) {
-            let batch = batch.slice(offset, batch_size.min(batch.num_rows() - offset));
-            let predictors = batch.project(&sources).map_err(|error| file_error("could not select prediction columns", error))?;
-            let x = encoder.transform_arrow(&predictors, &model.metadata().markers)?;
-            let arrays: Vec<ArrayRef> = match model {
-                SavedModel::Regression { forest, .. } => { vec![Arc::new(Float32Array::from(forest.predict(x.view())?))] }
-                SavedModel::Classification { forest, classes, .. } if proba => {
-                    let probabilities = forest.predict_proba(x.view())?;
-                    (0..classes.len()).map(|class| {
-                        Arc::new(Float32Array::from(probabilities.chunks_exact(classes.len()).map(|row| row[class]).collect::<Vec<_>>())) as ArrayRef
-                    }).collect()
-                }
-                SavedModel::Classification { forest, classes, .. } => vec![Arc::new(StringArray::from(
-                    forest.predict(x.view())?.into_iter().map(|class| class_text(&classes[class as usize])).collect::<Vec<_>>(),
-                ))],
-            };
-            let output_batch = RecordBatch::try_new(output_schema.clone(), arrays).map_err(|error| file_error("could not construct Arrow output", error))?;
-            writer.write(&output_batch).map_err(|error| file_error("could not write Arrow output", error))?;
-        }
-    }
-    writer.finish().map_err(|error| file_error("could not finish Arrow output", error))
-}
-
-pub fn fit_file(path: impl AsRef<Path>, options: &FileFitOptions) -> Result<SavedModel, ForestError> {
-    let path = path.as_ref();
-    if is_arrow(path) { fit_arrow(path, options) } else { fit_csv(path, options) }
+    let schema = Arc::new(Schema::new(fields));
+    let mut writer = Writer::new(&output, &schema)?;
+    input.batches(model.encoder().input_names(), None, batch_size, |batch| {
+        let x = model.encoder().transform_arrow(&batch, &model.metadata().markers)?;
+        let columns = match model {
+            SavedModel::Regression { forest, .. } => vec![floats(forest.predict(x.view())?)],
+            SavedModel::Classification { forest, classes, .. } if proba => {
+                let probabilities = forest.predict_proba(x.view())?;
+                (0..classes.len()).map(|class| floats(probabilities.iter().skip(class).step_by(classes.len()).copied().collect())).collect()
+            }
+            SavedModel::Classification { forest, classes, .. } => {
+                vec![Arc::new(StringArray::from_iter_values(forest.predict(x.view())?.iter().map(|&class| class_text(&classes[class as usize])))) as ArrayRef]
+            }
+        };
+        writer.write(&RecordBatch::try_new(schema.clone(), columns).map_err(|error| file_error("could not build predictions", error))?)
+    })?;
+    writer.finish()
 }
 
 pub fn predict_file(model: &SavedModel, input: impl AsRef<Path>, output: impl AsRef<Path>, batch_size: usize, proba: bool) -> Result<(), ForestError> {
-    let input = input.as_ref();
-    let output = output.as_ref();
-    if is_arrow(input) || is_arrow(output) {
-        if !is_arrow(input) || !is_arrow(output) { return Err(ForestError::new("Arrow prediction currently requires both input and output to be Arrow")); }
-        predict_arrow(model, input, output, batch_size, proba)
-    } else { predict_csv(model, input, output, batch_size, proba) }
+    predict_table(model, Table::from_extension(input.as_ref()), Table::from_extension(output.as_ref()), batch_size, proba)
 }
 
 pub fn convert_csv_to_arrow(input: impl AsRef<Path>, output: impl AsRef<Path>, batch_size: usize) -> Result<(), ForestError> {
-    use crate::csv_view::Kind;
     if batch_size == 0 { return Err(ForestError::new("batch_size must be greater than zero")); }
     let input = input.as_ref();
-    let names = headers(input)?;
+    let names = Table { path: input, is_arrow: false }.names()?;
     let mut kinds = vec![Kind::Integer; names.len()];
     let mut reader = csv_reader(input)?;
     for (row, record) in reader.records().enumerate() {
@@ -477,7 +344,7 @@ pub fn convert_csv_to_arrow(input: impl AsRef<Path>, output: impl AsRef<Path>, b
     let fields =
         names.iter().zip(kinds).map(|(name, kind)| Field::new(name, if matches!(kind, Kind::Integer) { DataType::Int64 } else { DataType::Float64 }, true));
     let schema = Arc::new(Schema::new(fields.collect::<Vec<_>>()));
-    let mut writer = arrow_output_writer(output.as_ref(), schema.clone())?;
-    csv_batches(input, schema, batch_size, |batch| writer.write(&batch).map_err(|error| file_error("could not write Arrow output", error)))?;
-    writer.finish().map_err(|error| file_error("could not finish Arrow output", error))
+    let mut writer = Writer::new(&Table { path: output.as_ref(), is_arrow: true }, &schema)?;
+    csv_batches(input, schema, batch_size, |batch| writer.write(&batch))?;
+    writer.finish()
 }

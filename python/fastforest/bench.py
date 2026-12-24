@@ -175,8 +175,7 @@ def _forest_stats(model, task):
             encoded_diagnostics = np.column_stack((depth_counts[:,:,0].sum(axis=1), depth_counts[:,:,1].sum(axis=1),
                 depth_counts[:,:4,0].sum(axis=1), depth_counts[:,4:8,0].sum(axis=1)))
             stats["encoded_split_diagnostics"] = encoded_diagnostics
-            raw_ids = np.asarray(model._encoder._native.encoded_to_raw)
-            np.add.at(stats["split_diagnostics"], raw_ids, encoded_diagnostics)
+            np.add.at(stats["split_diagnostics"], model._encoder.encoded_to_raw, encoded_diagnostics)
     return stats
 
 # %% #0510aaf0
@@ -334,6 +333,16 @@ def fit_dataset(
     result["split"],result["dataset_rows"],result["dataset_features"] = split,len(X),X.shape[1]
     return result
 
+def _benchmark(dataset, timeout, runs):
+    dataset,results = Dataset(dataset),FitResults()
+    for model,label,kwargs in runs:
+        result = call_timed(fit_dataset, model, dataset, timeout=timeout, **kwargs)
+        if result is None: result = FitResult(status="timeout", dataset=dataset, task=dataset_task(dataset))
+        result.model = label
+        record_result(result, kwargs)
+        results.append(result)
+    return results
+
 def benchmark_dataset(
     dataset, # `Dataset` member or string id
     models=("FastForest", "RandomForest", "HistGBM"), # Models to compare
@@ -341,13 +350,7 @@ def benchmark_dataset(
     **kwargs, # Passed to `fit_dataset`
 ):
     "Run one dataset's canonical benchmark split."
-    dataset,results = Dataset(dataset),FitResults()
-    for model in models:
-        result = call_timed(fit_dataset, model, dataset, timeout=timeout, **kwargs)
-        result = result or FitResult(status="timeout", model=model, dataset=dataset, task=dataset_task(dataset))
-        record_result(result, kwargs)
-        results.append(result)
-    return results
+    return _benchmark(dataset, timeout, ((model,model,kwargs) for model in models))
 
 def benchmark_configs(
     dataset, # Dataset member or string id
@@ -357,17 +360,9 @@ def benchmark_configs(
     **kwargs, # Passed to fit_dataset
 ):
     "Compare named FastForest configurations on one canonical split."
-    dataset,results = Dataset(dataset),FitResults()
-    for label,overrides in configs.items():
-        ff_kwargs = dict(base or {})
-        ff_kwargs.update(overrides)
-        result = call_timed(fit_dataset, "FastForest", dataset, timeout=timeout, ff_kwargs=ff_kwargs, **kwargs)
-        if result is None: result = FitResult(status="timeout", dataset=dataset, task=dataset_task(dataset))
-        result.model = label
-        record_result(result, dict(ff_kwargs=ff_kwargs))
-        results.append(result)
-    return results
-
+    base = base or {}
+    runs = (("FastForest", label, dict(ff_kwargs={**base, **overrides}, **kwargs)) for label,overrides in configs.items())
+    return _benchmark(dataset, timeout, runs)
 
 def benchmark_datasets(
     datasets, # Iterable of `Dataset` members or string ids
@@ -404,16 +399,16 @@ def save_results(
     path = Path(results_dir)/("classification.csv" if task == "classification" else "regression.csv")
     table = pd.read_csv(path)
     names = dict(FastForest="fastforest", AutoForest="AutoForest", Autogrow="autogrow", RandomForest="sklearn RF", HistGBM="sklearn HistGBM")
+    replaced = (table.dataset == dataset_id)&table.model.isin([names[name] for name in results])
+    rows = []
     for name,result in results.items():
-        model = names[name]
-        table = table[~((table.dataset == dataset_id)&(table.model == model))]
         if name in ("AutoForest","Autogrow") and result is not None and not result["sizing_active"]: continue
-        row = dict(dataset=dataset_id, model=model, status="", note="")
+        row = dict(dataset=dataset_id, model=names[name], status="", note="")
         if result is None: row.update(status="timeout", note="timed out")
         elif task == "classification": row.update(f1=result["f1"], log_loss=result["log_loss"], fit=result["fit"], proba=result["predict"])
         else: row.update(rmse=result["rmse"], r2=result["r2"], fit=result["fit"], predict=result["predict"])
-        table = pd.concat([table,pd.DataFrame([row])], ignore_index=True)
-    table.to_csv(path, index=False)
+        rows.append(row)
+    pd.concat([table[~replaced], pd.DataFrame(rows)]).to_csv(path, index=False)
 
 # %% #f1d3956f
 def _check_dataset_meta(dataset_id, results, results_dir):

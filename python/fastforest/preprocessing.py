@@ -109,9 +109,8 @@ class _Column:
     values: np.ndarray
     median: object
     had_missing: bool
-    encoded: tuple
+    encoded: list # kind and component of each encoding
 
-_ENCODING_KINDS = {0:"ordered", 1:"stat", 2:"count"}
 _STATS_OFF = dict(target_statistics=False, min_rows_per_level=20, min_stat_agreement=.75, stat_components=1, frequency=False, natural_sort=True)
 
 
@@ -133,37 +132,29 @@ class _Encoder:
         order = _column_index(self.order, self.input_names, "order")
         stats = self.stats if self.stats is not None else _STATS_OFF
         agreement_sample_rows = len(X) if self.agreement_sample_rows is None else min(len(X), self.agreement_sample_rows)
-        native,ranked,trend = _NativeEncoder.fit(batch, [_saved_scalar(marker) for marker in markers], self.allow_new_missing, dates,
+        native,ranked,self.trend = _NativeEncoder.fit(batch, [_saved_scalar(marker) for marker in markers], self.allow_new_missing, dates,
             self.seed, y, y_class, order_column=order, agreement_sample_rows=agreement_sample_rows, detrend=self.detrend, **stats)
-        self.trend = None if trend is None else (trend[0], trend[1], trend[2], np.asarray(trend[3]))
         self._set_native(native, markers)
         return np.asarray(ranked)
 
     def _set_native(self, native, markers):
         "Attach fitted native state and reconstruct its small Python display metadata."
         self._native = native
-        self.names,self._dates = tuple(native.logical_names),tuple((index,format,tuple(parts)) for index,format,parts in native.date_layout)
+        self._dates = tuple(native.date_columns)
         self._bundles = tuple((name,tuple(indices),tuple(members)) for name,indices,members in native.bundle_layout)
         bundled = {index for _,indices,_ in self._bundles for index in indices}
         self._direct = [index for index in self._direct if index not in bundled]
         logical_markers = [markers[index] for index in self._direct]+[None]*len(self._bundles)+[np.nan]*(16*len(self._dates))
-        fitted,encoded_names = [],[]
-        for col,(name,marker) in enumerate(zip(self.names, logical_markers)):
-            numeric,all_int,had_missing,median_num,median_text,numeric_values,text_values,raw_encoded = self._native.metadata(col)
-            values = np.asarray(numeric_values, dtype=np.float32) if numeric else np.asarray(text_values, dtype=str)
-            median = median_num if numeric else median_text
-            encoded = tuple((_ENCODING_KINDS[kind], part if part >= 0 else None) for kind,part in raw_encoded)
-            for kind,part in encoded:
-                encoded_names.append(name if kind == "ordered" else f"{name}_{kind}" if not part else f"{name}_{kind}{part+1}")
-            fitted.append(_Column(name, marker, numeric, all_int, values, median, had_missing, encoded))
-        self.columns = tuple(fitted)
-        self.encoded_names = tuple(encoded_names)
-        self.encoded_to_raw = np.asarray(self._native.encoded_to_raw)
+        self.columns = tuple(_Column(name, marker, numeric, all_int, np.asarray(values, dtype=np.float32 if numeric else str), median, had_missing, encoded)
+            for marker,(name,numeric,all_int,had_missing,values,median,encoded) in zip(logical_markers, native.columns))
+        self.names = tuple(column.name for column in self.columns)
+        encoded = [tuple(c.name if kind == "ordered" else f"{c.name}_{kind}{part+1 if part else ''}" for kind,part in c.encoded) for c in self.columns]
+        self.encoded_names = tuple(name for names in encoded for name in names)
+        self.encoded_to_raw = np.repeat(np.arange(len(encoded)), [len(names) for names in encoded])
         bundle_members = {name:members for name,_,members in self._bundles}
         self.column_info = tuple(ColumnInfo(column.name, "discarded" if not len(column.values) else "numeric" if column.numeric else "lexical",
             len(column.values), column.all_int, column.had_missing, int(column.median) if column.all_int and column.median is not None else column.median,
-            tuple(self.encoded_names[i] for i in np.flatnonzero(self.encoded_to_raw == col)), bundle_members.get(column.name, ()))
-            for col,column in enumerate(self.columns))
+            names, bundle_members.get(column.name, ())) for column,names in zip(self.columns, encoded))
 
     @classmethod
     def from_native(cls, native, markers, date_columns):
@@ -225,5 +216,5 @@ class _Encoder:
     def analysis_groups(self):
         groups = [(self.names[i], [raw]) for i,raw in enumerate(self._direct)]
         groups += [(name, indices) for name,indices,_ in self._bundles]
-        groups += [(self.input_names[i], [i]) for i,_,_ in self._dates]
+        groups += [(self.input_names[i], [i]) for i,_ in self._dates]
         return dict(groups)

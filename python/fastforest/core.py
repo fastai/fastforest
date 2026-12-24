@@ -64,12 +64,14 @@ class _TrainingPool:
             self.classes,self.outputs = None,1
             self.target = _target(y, indices, regression=True)
             self.encoded = self.encoder.fit_transform(X, indices, y=self.target)
-        self.fit_target = self.target if self.encoder.trend is None else self.target-self.encoder.trend[3]
+        self.fit_target = self.target if self.encoder.trend is None else self.target-self.encoder.trend[1]
 
-    def fit(self, config, tracking=None):
+    def fit(self, configs, *, oob_rows=None, tracking=None):
+        "Fit one native forest per configuration."
         native,trend = self.encoder._native,self.encoder.trend
-        if self.classes is not None: return _ClassifierForest.fit(self.encoded, self.target, len(self.classes), native, config, tracking)
-        return _Forest.fit(self.encoded, self.fit_target, native, config, tracking, None if trend is None else trend[:3])
+        if self.classes is not None:
+            return _ClassifierForest.fit(self.encoded, self.target, len(self.classes), native, configs, oob_rows=oob_rows, tracking=tracking)
+        return _Forest.fit(self.encoded, self.fit_target, native, configs, oob_rows=oob_rows, tracking=tracking, trend=None if trend is None else trend[0])
 
 def _original_indices(pool_indices, local_indices):
     "Map fitted-pool rows back to the caller's original row positions."
@@ -89,7 +91,7 @@ def _loaded_scalar(value):
 
 def _saved_metadata(model):
     markers = [_saved_scalar(value) for value in _markers(model.missing_values, model._encoder.input_names)]
-    dates = [(index,format) for index,format,_ in model._encoder._dates]
+    dates = list(model._encoder._dates)
     excluded = {"missing_values", "date_columns"}
     params = [(name,_saved_scalar(value)) for name,value in _ForestFacade.get_params(model).items() if name not in excluded]
     return markers,dates,params
@@ -109,21 +111,20 @@ def load(path):
     return _finish_classifier(model, adapted, classifier, None, None)
 
 def _native_max_features(value):
-    "Convert the public square-root or fractional feature selection."
-    if value == "sqrt": return 1,0.
-    if isinstance(value, (float, np.floating)) and np.isfinite(value) and 0 < value <= 1: return 2,float(value)
+    "Check the public feature selection, returning None for the square root."
+    if value == "sqrt": return None
+    if isinstance(value, (float, np.floating)) and np.isfinite(value) and 0 < value <= 1: return float(value)
     raise ValueError("max_features must be 'sqrt' or a float in (0, 1]")
 
 _STAT_PARAMS = ("target_statistics", "min_rows_per_level", "min_stat_agreement", "stat_components", "frequency", "natural_sort")
 
 def _native_config(params, replacement, plan, target_rows, seed, oob):
     "Build the native fit-configuration dict from public parameters and a resolved `(n_trees, rows_per_tree)` plan."
-    kind,value = _native_max_features(params["max_features"])
     return dict(n_trees=plan[0], min_node_size=params["min_node_size"], bootstrap_fraction=params["bootstrap_fraction"],
         bootstrap_max=params["bootstrap_max"], sample_rows=min(plan[1], target_rows), replacement=replacement,
         max_node_samples=params["max_node_samples"], split_prior_rows=params.get("split_prior_rows", 0.),
         class_weight_power=params.get("class_weight_power", .75), cutoff_divisor=params["cutoff_divisor"], seed=seed, oob=oob,
-        random_splitter=params["random_splitter"], max_features_kind=kind, max_features_value=value)
+        random_splitter=params["random_splitter"], max_features=_native_max_features(params["max_features"]))
 
 def _finish_common(model, encoder, native, pool_indices):
     "Attach task-independent native results to a fitted estimator."
@@ -144,7 +145,7 @@ def _finish_regression(model, encoder, native, pool_indices):
     _finish_common(model, encoder, native, pool_indices)
     model.oob_prediction_ = native.oob_prediction
     if model.oob_prediction_ is not None and encoder.trend is not None:
-        model.oob_prediction_ = model.oob_prediction_ + encoder.trend[3][native.oob_indices]
+        model.oob_prediction_ = model.oob_prediction_ + encoder.trend[1][native.oob_indices]
     return model
 
 def _finish_classifier(model, encoder, native, pool_indices, target):
@@ -184,7 +185,7 @@ class _ForestFacade:
         if pool.outputs != estimate: resolved = plan(pool.outputs)
         def fit_batch(seed, tracking=None):
             config = _native_config(self.get_params(), self.replacement_, resolved, len(pool.target), seed, self.oob)
-            return pool.fit(config, tracking)
+            return pool.fit([config], tracking=tracking)[0]
         native = grow(fit_batch, pool.target, pool.outputs) if grow else fit_batch(seed)
         if not classifier: return _finish_regression(self, pool.encoder, native, indices)
         self.classes_,self.n_classes_ = pool.classes,len(pool.classes)

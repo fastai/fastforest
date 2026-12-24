@@ -5,12 +5,13 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::{fmt, slice::from_ref};
 
-use crate::ensemble::{assemble_forest, combined_importance, combined_oob, tree_seeds};
+use crate::ensemble::{FittedTrees, Oob, TrainingTree, combined_importance, fit_trees};
+use crate::mean_split::MeanTally;
 use crate::prediction::{PredictionTree, predict_outputs};
-use crate::preprocessing::Encoder;
+use crate::preprocessing::{Encoder, Trend};
 use crate::projection::TrainingData;
-use crate::split::{SplitScratch, find_split};
-use crate::tree::{Branch, TreeNode, grow_tree, leaf_index, native_node, structure};
+use crate::split::SplitFinder;
+use crate::tree::{TreeNode, grow_tree, native_leaf, native_nodes, structure, training_leaf};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum MaxFeatures { Sqrt, Fraction(f32) }
@@ -113,20 +114,15 @@ pub(crate) fn oob_rows(n_rows: usize, config: &Config, rows: Option<usize>) -> O
     })
 }
 
-type Node = TreeNode<f32, f32>;
-type TrainingNode = TreeNode<u32, f32>;
-
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-struct Tree { nodes: Vec<Node> }
+struct Tree<C = f32> { nodes: Vec<TreeNode<C, f32>> }
 
 impl Tree {
     fn root_value(&self) -> f32 { self.nodes[0].value }
 
     fn predict_by(&self, value: impl Fn(usize) -> f32) -> f32 { self.predict_dyn(&value) }
 
-    fn predict_dyn(&self, value: &dyn Fn(usize) -> f32) -> f32 {
-        self.nodes[leaf_index(&self.nodes, value, |_, observed| observed.is_nan(), |observed, cutoff| observed > cutoff)].value
-    }
+    fn predict_dyn(&self, value: &dyn Fn(usize) -> f32) -> f32 { native_leaf(&self.nodes, value) }
 
     fn structure(&self) -> (usize, usize, usize) { structure(&self.nodes) }
 
@@ -153,44 +149,14 @@ impl PredictionTree for Tree {
     fn add_prediction_by(&self, value: impl Fn(usize) -> f32, output: &mut [f32]) { output[0] += self.predict_by(value) }
 }
 
-#[derive(Clone, Debug, PartialEq)]
-struct TrainingTree { nodes: Vec<TrainingNode> }
-
-impl TrainingTree {
-    fn predict_by(&self, value: impl Fn(usize) -> u32, missing_ranks: &[u32]) -> f32 {
-        self.nodes[leaf_index(&self.nodes, value, |feature, observed| observed == missing_ranks[feature], |observed, cutoff| observed >= cutoff)].value
-    }
-
-    fn into_native(self, cutoff_values: &[f32], cutoff_offsets: &[usize]) -> Tree {
-        let nodes = self.nodes.into_iter().map(|node| native_node(node, cutoff_values, cutoff_offsets)).collect();
-        Tree { nodes }
-    }
-
-    fn build(
-        x: TrainingData<'_>, y: ArrayView1<'_, f32>, cutoff_offsets: &[usize], missing_ranks: &[u32], config: &Config, seed: u64, track_in_bag: bool
-    ) -> (Self, Option<Vec<bool>>, Vec<f32>) {
-        let mut rng = StdRng::seed_from_u64(seed);
-        let (mut rows, in_bag) = sampled_rows_with_mask(x.n_rows(), config, &mut rng, track_in_bag);
-
-        let mut nodes = vec![TrainingNode::new()];
-        let mut importance = vec![0.0; x.n_features()];
-        let mut split_scratch = SplitScratch::default();
-        grow_tree(x, &mut rows, &mut nodes, &mut importance, missing_ranks, |node, tree_node| {
-            let split = find_split(x, y, node, config, cutoff_offsets, missing_ranks, &mut rng, &mut split_scratch);
-            tree_node.value = split.value;
-            split.cut_col.map(|cut_col| Branch { cut_col, cut_val: split.cut_val, equality: split.equality, missing_right: split.missing_right, gain: split.gain
-            })
-        });
-
-        (Self { nodes }, in_bag, importance)
-    }
+impl TrainingTree for Tree<u32> {
+    type Native = Tree;
+    fn add_prediction(&self, x: TrainingData<'_>, row: usize, output: &mut [f32]) { output[0] += training_leaf(&self.nodes, x, row) }
+    fn into_native(self, x: TrainingData<'_>) -> Tree { Tree { nodes: native_nodes(self.nodes, x) } }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Forest {
-    trees: Vec<Tree>, n_features: usize, feature_importances: Vec<f32>, pub trend: Option<(usize, f64, f64)>, #[serde(skip)] oob_prediction: Option<Vec<f32>>,
-    #[serde(skip)] oob_counts: Option<Vec<u32>>, #[serde(skip)] oob_indices: Option<Vec<usize>>
-}
+pub struct Forest { trees: Vec<Tree>, n_features: usize, feature_importances: Vec<f32>, pub trend: Option<Trend>, #[serde(skip)] oob: Option<Oob> }
 
 impl Forest {
     pub(crate) fn validate_loaded(&self, encoded_features: usize) -> Result<(), ForestError> {
@@ -212,36 +178,30 @@ impl Forest {
 
     /// Fit to `x`, the ranks `encoder` produced from its training rows. With OOB enabled, `tracking` names the rows to evaluate.
     pub fn fit(x: ArrayView2<'_, u32>, encoder: &Encoder, y: ArrayView1<'_, f32>, config: &Config, tracking: Option<&[usize]>) -> Result<Self, ForestError> {
-        Ok(Self::fit_all(x, encoder, y, from_ref(config), None, tracking)?.remove(0))
+        Ok(Self::fit_batch(x, encoder, y, from_ref(config), None, tracking)?.remove(0))
     }
 
-    /// Fit one forest per configuration. With OOB enabled, each evaluates at most `oob_rows` rows.
+    /// Fit one forest per configuration. With OOB enabled, each evaluates the rows in `tracking`, or else samples at most `oob_rows` of them.
     pub fn fit_batch(
-        x: ArrayView2<'_, u32>, encoder: &Encoder, y: ArrayView1<'_, f32>, configs: &[Config], oob_rows: Option<usize>) -> Result<Vec<Self>, ForestError> {
-        Self::fit_all(x, encoder, y, configs, oob_rows, None)
-    }
-
-    fn fit_all(
-        x: ArrayView2<'_, u32>, encoder: &Encoder, y: ArrayView1<'_, f32>, configs: &[Config], oob_sample: Option<usize>, tracking: Option<&[usize]>
+        x: ArrayView2<'_, u32>, encoder: &Encoder, y: ArrayView1<'_, f32>, configs: &[Config], oob_rows: Option<usize>, tracking: Option<&[usize]>
     ) -> Result<Vec<Self>, ForestError> {
-        let x = encoder.training_data(x, y.len())?;
         if y.iter().any(|v| !v.is_finite()) { return Err(ForestError::new("targets must all be finite")); }
-        validate_fits(configs, oob_sample, tracking, x.n_rows())?;
-        let (cutoff_values, cutoff_offsets, missing_ranks) = (encoder.cutoff_values(), encoder.cutoff_offsets(), &encoder.missing_ranks());
-        Ok(configs.par_iter().map(|config| {
-            let built: Vec<_> =
-                tree_seeds(config).into_par_iter().map(|seed| TrainingTree::build(x, y, cutoff_offsets, missing_ranks, config, seed, config.oob)).collect();
-            let oob_indices = tracking.map(<[usize]>::to_vec).or_else(|| oob_rows(x.n_rows(), config, oob_sample));
-            let (trees, feature_importances, oob_prediction, oob_counts, oob_indices) = assemble_forest(
-                built, x.n_features(), 1, oob_indices, config.oob, |tree, row, output| {
-                    output[0] += tree.predict_by(|col| x.value(row, col), missing_ranks);
-                }, |tree| tree.into_native(cutoff_values, cutoff_offsets));
-            Self { trees, n_features: x.n_features(), feature_importances, trend: None, oob_prediction, oob_counts, oob_indices }
-        }).collect())
+        let fits = fit_trees(x, encoder, y.len(), 1, configs, oob_rows, tracking, |x, rows, config, rng| {
+            let mut finder = SplitFinder::new(x, config, MeanTally::new(y, config.split_prior_rows));
+            let (nodes, gains) = grow_tree(x, rows, |rows, value| {
+                let branch = finder.find(rows, rng);
+                *value = if branch.is_some() { finder.tally.mean() } else { rows.iter().map(|&row| y[row as usize]).sum::<f32>() / rows.len() as f32 };
+                branch
+            });
+            (Tree { nodes }, gains)
+        })?;
+        Ok(fits.into_iter()
+            .map(|FittedTrees { trees, importances, oob }| Self { trees, n_features: importances.len(), feature_importances: importances, trend: None, oob })
+            .collect())
     }
 
     pub fn combined(&self, other: &Self) -> Result<Self, ForestError> {
-        if self.n_features != other.n_features || self.trend != other.trend || self.oob_indices != other.oob_indices {
+        if self.n_features != other.n_features || self.trend != other.trend || self.oob_indices() != other.oob_indices() {
             return Err(ForestError::new("forests have incompatible feature or OOB dimensions"));
         }
         let left_trees = self.trees.len();
@@ -249,11 +209,8 @@ impl Forest {
         let mut trees = self.trees.clone();
         trees.extend(other.trees.iter().cloned());
         let feature_importances = combined_importance(&self.feature_importances, &other.feature_importances, left_trees, right_trees);
-        let left = self.oob_prediction.as_deref().zip(self.oob_counts.as_deref());
-        let right = other.oob_prediction.as_deref().zip(other.oob_counts.as_deref());
-        let (oob_prediction, oob_counts) = combined_oob(left, right, 1)?;
-        Ok(Self { trees, trend: self.trend, n_features: self.n_features, feature_importances, oob_prediction, oob_counts, oob_indices: self.oob_indices.clone()
-        })
+        let oob = self.oob.as_ref().zip(other.oob.as_ref()).map(|(left, right)| left.combined(right));
+        Ok(Self { trees, trend: self.trend, n_features: self.n_features, feature_importances, oob })
     }
 
     pub fn predict(&self, x: ArrayView2<'_, f32>) -> Result<Vec<f32>, ForestError> {
@@ -263,29 +220,18 @@ impl Forest {
             return Ok(vec![prediction; x.nrows()]);
         }
         let mut outputs = predict_outputs(&self.trees, self.n_features, 1, x);
-        if let Some((feature, intercept, slope)) = self.trend {
-            for (row, output) in outputs.iter_mut().enumerate() { *output += (intercept + slope * x[[row, feature]] as f64) as f32; }
-        }
+        if let Some(trend) = self.trend { for (output, row) in outputs.iter_mut().zip(x.rows()) { *output += trend.at(row[trend.feature] as f64); } }
         Ok(outputs)
     }
 
     pub fn predict_trees(&self, x: ArrayView2<'_, f32>) -> Result<Vec<f32>, ForestError> {
         validate_prediction_data(x, self.n_features)?;
         if self.n_features == 0 { return Ok((0..x.nrows()).flat_map(|_| self.trees.iter().map(Tree::root_value)).collect()); }
+        let x = x.as_standard_layout();
         let mut predictions = vec![0.0; x.nrows() * self.trees.len()];
-        if let Some(data) = x.as_slice() {
-            predictions.par_chunks_mut(self.trees.len()).zip(data.par_chunks_exact(self.n_features)).for_each(|(predictions, row)| {
-                predictions.iter_mut().zip(&self.trees).for_each(|(prediction, tree)| {
-                    *prediction = tree.predict_by(|col| row[col]);
-                });
-            });
-        } else {
-            predictions.par_chunks_mut(self.trees.len()).enumerate().for_each(|(row_idx, predictions)| {
-                predictions.iter_mut().zip(&self.trees).for_each(|(prediction, tree)| {
-                    *prediction = tree.predict_by(|col| x[[row_idx, col]]);
-                });
-            });
-        }
+        predictions.par_chunks_mut(self.trees.len()).zip(x.as_slice().unwrap().par_chunks_exact(self.n_features)).for_each(|(predictions, row)| {
+            for (prediction, tree) in predictions.iter_mut().zip(&self.trees) { *prediction = tree.predict_by(|col| row[col]); }
+        });
         Ok(predictions)
     }
 
@@ -330,11 +276,11 @@ impl Forest {
 
     pub fn feature_importances(&self) -> &[f32] { &self.feature_importances }
 
-    pub fn oob_prediction(&self) -> Option<&[f32]> { self.oob_prediction.as_deref() }
+    pub fn oob_prediction(&self) -> Option<&[f32]> { self.oob.as_ref().map(|oob| &*oob.values) }
 
-    pub fn oob_counts(&self) -> Option<&[u32]> { self.oob_counts.as_deref() }
+    pub fn oob_counts(&self) -> Option<&[u32]> { self.oob.as_ref().map(|oob| &*oob.counts) }
 
-    pub fn oob_indices(&self) -> Option<&[usize]> { self.oob_indices.as_deref() }
+    pub fn oob_indices(&self) -> Option<&[usize]> { self.oob.as_ref().map(|oob| &*oob.indices) }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -374,14 +320,4 @@ pub(crate) fn sample_rows(n_rows: usize, config: &Config, rng: &mut StdRng) -> V
     if config.replacement { (0..sample_size).map(|_| u32::try_from(rng.random_range(0..n_rows)).unwrap()).collect() } else {
         rand::seq::index::sample(rng, n_rows, sample_size).into_vec().into_iter().map(|row| u32::try_from(row).unwrap()).collect()
     }
-}
-
-pub(crate) fn sampled_rows_with_mask(n_rows: usize, config: &Config, rng: &mut StdRng, track_in_bag: bool) -> (Vec<u32>, Option<Vec<bool>>) {
-    let rows = sample_rows(n_rows, config, rng);
-    let in_bag = track_in_bag.then(|| {
-        let mut mask = vec![false; n_rows];
-        rows.iter().for_each(|&row| mask[row as usize] = true);
-        mask
-    });
-    (rows, in_bag)
 }

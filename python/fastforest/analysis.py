@@ -309,12 +309,11 @@ def partial_dependence(model, X, features, grid_points=20, n_samples=500, seed=4
     if len(idx) not in (1, 2): raise ValueError("partial dependence requires one or two features")
     grids = tuple(_pdp_grid(encoder, X, i, grid_points) for i in idx)
     if len(idx) == 1: return _ice(model, X, names[idx[0]], idx, grids[0])
-    average = np.empty((len(grids[0]), len(grids[1])))
-    for i,left in enumerate(grids[0]):
-        X[:,idx[0]] = left
-        for j,right in enumerate(grids[1]):
-            X[:,idx[1]] = right
-            average[i,j] = model.predict(X).mean()
+    left,right = grids
+    average = np.empty((len(left), len(right)))
+    for i,j in np.ndindex(average.shape):
+        X[:,idx] = left[i],right[j]
+        average[i,j] = model.predict(X).mean()
     return PartialDependence(tuple(names[i] for i in idx), grids, average, None)
 
 def _ranks(values):
