@@ -21,14 +21,15 @@ def _arrow_column(column):
     try: return pa.array(column)
     except (pa.ArrowInvalid, pa.ArrowTypeError): return pa.array([None if v is None else str(v) for v in column])
 
+def _single_batch(table):
+    if not len(table): raise ValueError("X must contain at least one row")
+    return table.combine_chunks().to_batches(max_chunksize=len(table))[0]
+
 def _arrow_batch(X, expected_names=None):
     "Convert a supported table to the single native Arrow boundary."
     if isinstance(X, pa.RecordBatch): batch = X
-    elif isinstance(X, pa.Table):
-        table = X.combine_chunks()
-        batch = table.to_batches(max_chunksize=max(1, len(table)))[0]
-    elif getattr(X, "columns", None) is not None:
-        batch = pa.RecordBatch.from_pandas(X, preserve_index=False)
+    elif isinstance(X, pa.Table): batch = _single_batch(X)
+    elif getattr(X, "columns", None) is not None: batch = _single_batch(pa.Table.from_pandas(X, preserve_index=False))
     else:
         values = np.asarray(X)
         if values.ndim != 2: raise ValueError("X must be a two-dimensional array")
@@ -49,7 +50,8 @@ def _values(batch):
 def _take_rows(X, indices):
     if indices is None: return X
     if hasattr(X, "iloc"): return X.iloc[indices]
-    if isinstance(X, (pa.Table, pa.RecordBatch)): return X.take(pa.array(indices))
+    if isinstance(X, (pa.Table, pa.RecordBatch, pa.Array, pa.ChunkedArray)): return X.take(pa.array(indices))
+    if isinstance(X, (list, tuple)): return [X[i] for i in indices]
     return np.asarray(X)[indices]
 
 def _is_nan(value):
@@ -120,7 +122,7 @@ class _Encoder:
         self.allow_new_missing,self.seed,self.stats,self.order = allow_new_missing,seed,stats,order
         self.agreement_sample_rows,self.detrend = agreement_sample_rows,detrend
 
-    def fit_transform(self, X, indices=None, y=None, y_class=None):
+    def fit_transform(self, X, indices=None, y=None, y_class=None, y_multilabel=None):
         if indices is not None:
             X = _take_rows(X, indices)
         batch,self.input_names = _arrow_batch(X)
@@ -133,7 +135,7 @@ class _Encoder:
         stats = self.stats if self.stats is not None else _STATS_OFF
         agreement_sample_rows = len(X) if self.agreement_sample_rows is None else min(len(X), self.agreement_sample_rows)
         native,ranked,self.trend = _NativeEncoder.fit(batch, [_saved_scalar(marker) for marker in markers], self.allow_new_missing, dates,
-            self.seed, y, y_class, order_column=order, agreement_sample_rows=agreement_sample_rows, detrend=self.detrend, **stats)
+            self.seed, y, y_class, y_multilabel, order_column=order, agreement_sample_rows=agreement_sample_rows, detrend=self.detrend, **stats)
         self._set_native(native, markers)
         return np.asarray(ranked)
 

@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use arrow_array::builder::StringBuilder;
 use arrow_array::cast::AsArray;
-use arrow_array::types::{Float32Type, Float64Type, UInt64Type};
-use arrow_array::{Array, ArrayRef, Float32Array, RecordBatch, StringArray, UInt32Array};
+use arrow_array::types::{Float32Type, Float64Type, UInt8Type, UInt64Type};
+use arrow_array::{Array, ArrayRef, Float32Array, RecordBatch, StringArray, UInt8Array, UInt32Array};
 use arrow_cast::display::{ArrayFormatter, FormatOptions};
 use arrow_ipc::reader::FileReader;
 use arrow_ipc::writer::FileWriter;
@@ -276,12 +276,17 @@ impl Writer {
         Ok(Self::Csv(writer))
     }
 
-    /// CSV takes one text column or any number of Float32 columns.
+    /// CSV takes one text column or any number of Float32 or UInt8 columns.
     fn write(&mut self, batch: &RecordBatch) -> Result<(), ForestError> {
         let writer = match self {
             Self::Csv(writer) => writer, Self::Arrow(writer) => return writer.write(batch).map_err(|error| file_error("could not write Arrow output", error))
         };
-        let result = if let Some(text) = batch.column(0).as_string_opt::<i32>() { text.iter().try_for_each(|value| writer.write_record(value)) } else {
+        let result = if let Some(text) = batch.column(0).as_string_opt::<i32>() {
+            text.iter().try_for_each(|value| writer.write_record(value))
+        } else if batch.column(0).as_primitive_opt::<UInt8Type>().is_some() {
+            let columns: Vec<_> = batch.columns().iter().map(|column| column.as_primitive::<UInt8Type>().values()).collect();
+            (0..batch.num_rows()).try_for_each(|row| writer.serialize(columns.iter().map(|column| column[row]).collect::<Vec<_>>()))
+        } else {
             let columns: Vec<_> = batch.columns().iter().map(|column| column.as_primitive::<Float32Type>().values()).collect();
             (0..batch.num_rows()).try_for_each(|row| writer.serialize(columns.iter().map(|column| column[row]).collect::<Vec<_>>()))
         };
@@ -298,9 +303,13 @@ impl Writer {
 
 fn predict_table(model: &SavedModel, input: Table<'_>, output: Table<'_>, batch_size: usize, proba: bool) -> Result<(), ForestError> {
     let floats = |values: Vec<f32>| Arc::new(Float32Array::from(values)) as ArrayRef;
+    let bytes = |values: Vec<u8>| Arc::new(UInt8Array::from(values)) as ArrayRef;
     let fields = match model {
         SavedModel::Classification { classes, .. } if proba => {
             classes.iter().map(|class| Field::new(format!("proba_{}", class_text(class)), DataType::Float32, false)).collect()
+        }
+        SavedModel::Classification { forest, classes, .. } if forest.is_multilabel() => {
+            classes.iter().map(|class| Field::new(class_text(class), DataType::UInt8, false)).collect()
         }
         SavedModel::Classification { .. } => vec![Field::new("prediction", DataType::Utf8, false)],
         SavedModel::Regression { .. } => vec![Field::new("prediction", DataType::Float32, false)],
@@ -314,6 +323,10 @@ fn predict_table(model: &SavedModel, input: Table<'_>, output: Table<'_>, batch_
             SavedModel::Classification { forest, classes, .. } if proba => {
                 let probabilities = forest.predict_proba(x.view())?;
                 (0..classes.len()).map(|class| floats(probabilities.iter().skip(class).step_by(classes.len()).copied().collect())).collect()
+            }
+            SavedModel::Classification { forest, classes, .. } if forest.is_multilabel() => {
+                let predicted = forest.predict_multilabel(x.view())?;
+                (0..classes.len()).map(|label| bytes(predicted.iter().skip(label).step_by(classes.len()).copied().collect())).collect()
             }
             SavedModel::Classification { forest, classes, .. } => {
                 vec![Arc::new(StringArray::from_iter_values(forest.predict(x.view())?.iter().map(|&class| class_text(&classes[class as usize])))) as ArrayRef]

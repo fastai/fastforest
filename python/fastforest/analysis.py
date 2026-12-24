@@ -2,7 +2,7 @@ from dataclasses import dataclass
 from itertools import combinations
 
 import numpy as np
-import pyarrow.compute as pc
+import pyarrow as pa,pyarrow.compute as pc
 
 from .preprocessing import _arrow_batch,_column_index,_date_columns,_markers,_missing_mask,_take_rows,_values
 
@@ -47,12 +47,53 @@ def _r2(y, prediction):
     total = np.square(y-y.mean()).sum()
     return 1-residual/total if total else np.nan
 
+def _binary_ap(y, score):
+    pos = int(np.count_nonzero(y))
+    if pos == 0 or pos == len(y): return np.nan
+    order = np.argsort(-score, kind="mergesort")
+    y_sorted,s_sorted = y[order],score[order]
+    ends = np.append(np.flatnonzero(np.diff(s_sorted)), len(y_sorted)-1)
+    tps = np.cumsum(y_sorted, dtype=np.float64)[ends]
+    prev = np.empty_like(tps)
+    prev[0],prev[1:] = 0.,tps[:-1]
+    return float(np.sum((tps-prev)*(tps/(ends+1)))/pos)
+
+def _binary_targets(y):
+    err = ValueError("average_precision requires binary or multi-label targets")
+    if y.dtype.kind == "b": return y.astype(np.uint8, copy=False)
+    if y.dtype.kind in "iu":
+        if y.size and (y.min() < 0 or y.max() > 1): raise err
+        return y.astype(np.uint8, copy=False)
+    if y.dtype.kind == "O":
+        if not all(isinstance(v, (bool, np.bool_, int, np.integer, float, np.floating)) for v in y.ravel()): raise err
+        y = np.asarray(y, dtype=np.float64)
+    if y.dtype.kind == "f":
+        if np.isnan(y).any() or np.any((y != 0) & (y != 1)): raise err
+        return y.astype(np.uint8, copy=False)
+    raise err
+
+def _average_precision(y, proba):
+    y,proba = _binary_targets(np.asarray(y)),np.asarray(proba, dtype=np.float64)
+    if y.ndim == 1:
+        if proba.ndim == 2 and proba.shape == (len(y), 2): return _binary_ap(y, proba[:,1])
+        if proba.ndim == 1 and len(proba) == len(y): return _binary_ap(y, proba)
+        raise ValueError("average_precision requires binary or multi-label targets")
+    if y.ndim == 2 and proba.shape == y.shape:
+        valid = [v for j in range(y.shape[1]) if not np.isnan(v := _binary_ap(y[:,j], proba[:,j]))]
+        return float(np.mean(valid)) if valid else np.nan
+    raise ValueError("average_precision requires binary or multi-label targets")
+
+def _target_array(y):
+    if isinstance(y, (pa.Table, pa.RecordBatch)): return np.column_stack([col.to_numpy(zero_copy_only=False) for col in y.columns])
+    return np.asarray(y)
+
 def _metric(metric):
     if callable(metric): return metric
     if metric == "r2": return _r2
     if metric == "neg_rmse": return lambda y,p: -np.sqrt(np.square(y-p).mean())
     if metric == "accuracy": return lambda y,p: np.mean(y == p)
-    raise ValueError("metric must be 'r2', 'neg_rmse', 'accuracy', or a callable")
+    if metric == "average_precision": return _average_precision
+    raise ValueError("metric must be 'r2', 'neg_rmse', 'accuracy', 'average_precision', or a callable")
 
 def _plt():
     try: import matplotlib.pyplot as plt
@@ -212,8 +253,9 @@ class FeatureDependence:
         plt.colorbar(image, ax=ax, label="permutation dependence")
         return ax
 
-def _permutation_drops(model, X, y, groups, score, n_repeats, seed):
-    baseline = score(y, model.predict(X))
+def _permutation_drops(model, X, y, groups, score, n_repeats, seed, *, proba=False):
+    predict = model.predict_proba if proba else model.predict
+    baseline = score(y, predict(X))
     rng = np.random.default_rng(seed)
     drops = np.empty((len(groups), n_repeats))
     shuffled = X.copy()
@@ -221,7 +263,7 @@ def _permutation_drops(model, X, y, groups, score, n_repeats, seed):
         original = X[:,group]
         for repeat in range(n_repeats):
             shuffled[:,group] = rng.permutation(original)
-            drops[i,repeat] = baseline-score(y, model.predict(shuffled))
+            drops[i,repeat] = baseline-score(y, predict(shuffled))
         shuffled[:,group] = original
     return baseline,drops
 
@@ -229,10 +271,10 @@ def permutation_importance(model, X, y, features=None, n_repeats=5, n_samples=50
     "Measure validation-set importance by permuting individual or grouped features."
     X,y = _sample(X, n_samples, seed, y)
     X,names = _data(X, feature_names, model)
-    y = np.asarray(y)
+    y = _target_array(y)
     if n_repeats < 1: raise ValueError("n_repeats must be at least 1")
     labels,groups = _groups(features, names)
-    baseline,drops = _permutation_drops(model, X, y, groups, _metric(metric), n_repeats, seed)
+    baseline,drops = _permutation_drops(model, X, y, groups, _metric(metric), n_repeats, seed, proba=metric == "average_precision")
     return Importance(tuple(labels), drops.mean(axis=1), drops.std(axis=1), float(baseline), "permutation")
 
 def drop_column_importance(model, X_train, y_train, X_valid=None, y_valid=None, features=None, metric="r2", seed=42,
@@ -244,7 +286,7 @@ def drop_column_importance(model, X_train, y_train, X_valid=None, y_valid=None, 
     if X_valid is None: X_valid,y_valid = X_train,y_train
     X_valid,y_valid = _sample(X_valid, n_valid_samples, seed+1, y_valid)
     X_valid,_ = _arrow_batch(X_valid, columns)
-    y_valid = np.asarray(y_valid)
+    y_valid = _target_array(y_valid)
     labels,groups = _groups(features, _names(columns, feature_names))
     params = model.get_params() | {"seed":seed}
     if "n_trees" in params: params["oob"] = False
@@ -260,7 +302,8 @@ def drop_column_importance(model, X_train, y_train, X_valid=None, y_valid=None, 
         if order is not None: options["order"] = columns[order] if order in keep else None
         if order in group and options.get("detrend"): options["detrend"] = False
         fitted = type(model)(**options).fit(X_train.select(keep), y_train)
-        return score(y_valid, fitted.predict(X_valid.select(keep)))
+        predict = fitted.predict_proba if metric == "average_precision" else fitted.predict
+        return score(y_valid, predict(X_valid.select(keep)))
     baseline = without(())
     values = np.asarray([baseline-without(group) for group in groups])
     return Importance(tuple(labels), values, np.zeros_like(values), float(baseline), "drop-column")

@@ -217,11 +217,10 @@ def main(
     slow_path = output/"slow.csv" if slow_csv is None else root/slow_csv
     results_dir = output/"results"
     results_dir.mkdir(parents=True, exist_ok=True)
-    tasks = pd.concat([beyond_manifest(root/metadata_csv, include_text),amlb_manifest(root/amlb_csv, data_home)], ignore_index=True, sort=False)
-    if ordered: tasks = tasks[(tasks.collection == "beyondarena") & (tasks.task_type == "temporal")]
-    if task_names:
-        selected = {name.strip() for name in task_names.split(",") if name.strip()}
-        tasks = tasks[tasks.dataset.isin(selected)]
+    tasks = beyond_manifest(root/metadata_csv, include_text)
+    if ordered: tasks = tasks[tasks.task_type == "temporal"]
+    else: tasks = pd.concat([tasks, amlb_manifest(root/amlb_csv, data_home)], ignore_index=True)
+    if task_names: tasks = tasks[tasks.dataset.isin(name.strip() for name in task_names.split(","))]
     tasks.to_csv(output/"manifest.csv", index=False)
     slow = _read_slow(slow_path)
     done = {p.stem for p in results_dir.glob("*.csv")}

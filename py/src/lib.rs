@@ -8,8 +8,8 @@ use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
 use fastforest::{
-    ClassifierForest, Config, Encoder, EncoderOptions, Encoding, Forest, ForestError, MaxFeatures, ModelMetadata, SavedModel, SavedValue, StatContext,
-    StatTarget, Trend, detect_dates, plan_fit, resolve_replacement,
+    ClassifierForest, Config, Encoder, EncoderOptions, Encoding, Forest, ForestError, MaxFeatures, ModelMetadata, MultiLabelSplit, SavedModel, SavedValue,
+    StatContext, StatTarget, Trend, detect_dates, plan_fit, resolve_replacement,
 };
 const PREDICTION_BLOCK_BYTES: usize = 64 << 20;
 
@@ -61,6 +61,8 @@ fn py_defaults(py: Python<'_>, classification: bool) -> PyResult<Py<PyDict>> {
     result.set_item("max_node_samples", config.max_node_samples)?;
     result.set_item("split_prior_rows", config.split_prior_rows)?;
     result.set_item("class_weight_power", config.class_weight_power)?;
+    result.set_item("max_labels", config.max_labels)?;
+    result.set_item("multilabel_split", config.multilabel_split.as_str())?;
     result.set_item("cutoff_divisor", config.cutoff_divisor)?;
     result.set_item("random_splitter", config.random_splitter)?;
     match config.max_features {
@@ -89,7 +91,7 @@ type PyExplanation<'py> = (Bound<'py, PyArray1<f32>>, f32, Bound<'py, PyArray2<f
 /// Name, whether numeric, whether all integers, whether training had missing values, values, median, and the kind and component of each encoding.
 type PyColumn<'py> = (String, bool, bool, bool, Bound<'py, PyAny>, Bound<'py, PyAny>, Vec<(&'static str, u8)>);
 type PySavedMetadata = (Vec<(u8, String)>, Vec<(usize, String)>, Vec<(String, (u8, String))>);
-type PyLoadedModel = (u8, PyEncoder, Option<PyForest>, Option<PyClassifierForest>, PySavedMetadata, Vec<(u8, String)>);
+type PyLoadedModel = (u8, PyEncoder, Option<PyForest>, Option<PyClassifierForest>, PySavedMetadata, Vec<(u8, String)>, bool);
 
 fn saved_values(values: Vec<(u8, String)>) -> Vec<SavedValue> { values.into_iter().map(|(kind, value)| SavedValue { kind, value }).collect() }
 
@@ -103,16 +105,21 @@ fn python_metadata(metadata: ModelMetadata) -> PySavedMetadata {
         metadata.parameters.into_iter().map(|(name, value)| (name, (value.kind, value.value))).collect())
 }
 
+fn classification_model(encoder: &Encoder, forest: &ClassifierForest, metadata: PySavedMetadata, classes: Vec<(u8, String)>, boolean: bool) -> SavedModel {
+    SavedModel::Classification { encoder: encoder.clone(), forest: forest.clone(), metadata: saved_metadata(metadata), classes: saved_values(classes),
+        boolean: forest.is_multilabel() && boolean }
+}
+
 #[pyfunction(name = "_save_regression")]
 fn py_save_regression(path: String, encoder: PyRef<'_, PyEncoder>, forest: PyRef<'_, PyForest>, metadata: PySavedMetadata) -> PyResult<()> {
     SavedModel::regression(encoder.inner.clone(), forest.inner.clone(), saved_metadata(metadata)).save(path).map_err(value_error)
 }
 
 #[pyfunction(name = "_save_classification")]
+#[pyo3(signature = (path, encoder, forest, metadata, classes, boolean=false))]
 fn py_save_classification(
-    path: String, encoder: PyRef<'_, PyEncoder>, forest: PyRef<'_, PyClassifierForest>, metadata: PySavedMetadata, classes: Vec<(u8, String)>) -> PyResult<()> {
-    SavedModel::classification(encoder.inner.clone(), forest.inner.clone(), saved_metadata(metadata), saved_values(classes)).save(path).map_err(value_error)
-}
+    path: String, encoder: PyRef<'_, PyEncoder>, forest: PyRef<'_, PyClassifierForest>, metadata: PySavedMetadata, classes: Vec<(u8, String)>, boolean: bool
+) -> PyResult<()> { classification_model(&encoder.inner, &forest.inner, metadata, classes, boolean).save(path).map_err(value_error) }
 
 #[pyfunction(name = "_predict_regression_file")]
 #[pyo3(signature = (encoder, forest, metadata, input, output, batch_size=65_536))]
@@ -128,7 +135,7 @@ fn py_predict_regression_file(
 fn py_predict_classification_file(
     encoder: PyRef<'_, PyEncoder>, forest: PyRef<'_, PyClassifierForest>, metadata: PySavedMetadata, classes: Vec<(u8, String)>, input: String, output: String,
     batch_size: usize, proba: bool) -> PyResult<()> {
-    let model = SavedModel::classification(encoder.inner.clone(), forest.inner.clone(), saved_metadata(metadata), saved_values(classes));
+    let model = classification_model(&encoder.inner, &forest.inner, metadata, classes, false);
     fastforest::predict_file(&model, input, output, batch_size, proba).map_err(value_error)
 }
 
@@ -141,18 +148,18 @@ fn py_compile_regression(encoder: PyRef<'_, PyEncoder>, forest: PyRef<'_, PyFore
 fn py_compile_classification(
     encoder: PyRef<'_, PyEncoder>, forest: PyRef<'_, PyClassifierForest>, metadata: PySavedMetadata, classes: Vec<(u8, String)>, output: String
 ) -> PyResult<()> {
-    fastforest::compile_model(&SavedModel::classification(encoder.inner.clone(), forest.inner.clone(), saved_metadata(metadata), saved_values(classes)), output)
-        .map_err(value_error)
+    fastforest::compile_model(&classification_model(&encoder.inner, &forest.inner, metadata, classes, false), output).map_err(value_error)
 }
 
 #[pyfunction(name = "_load_model")]
 fn py_load_model(path: String) -> PyResult<PyLoadedModel> {
     match SavedModel::load(path).map_err(value_error)? {
         SavedModel::Regression { encoder, forest, metadata } => {
-            Ok((0, PyEncoder { inner: encoder }, Some(PyForest { inner: forest }), None, python_metadata(metadata), Vec::new()))
+            Ok((0, PyEncoder { inner: encoder }, Some(PyForest { inner: forest }), None, python_metadata(metadata), Vec::new(), false))
         }
-        SavedModel::Classification { encoder, forest, metadata, classes } => Ok((1, PyEncoder { inner: encoder }, None,
-            Some(PyClassifierForest { inner: forest }), python_metadata(metadata), classes.into_iter().map(|value| (value.kind, value.value)).collect())),
+        SavedModel::Classification { encoder, forest, metadata, classes, boolean } => Ok((1, PyEncoder { inner: encoder }, None,
+            Some(PyClassifierForest { inner: forest }), python_metadata(metadata), classes.into_iter().map(|value| (value.kind, value.value)).collect(), boolean
+        )),
     }
 }
 
@@ -164,16 +171,22 @@ struct PyBatchConfig {
     n_trees: usize, min_node_size: usize, bootstrap_fraction: Option<f32>, bootstrap_max: Option<usize>, sample_rows: Option<usize>, replacement: bool,
     max_node_samples: usize, split_prior_rows: f32, class_weight_power: f32, cutoff_divisor: f32, seed: Option<u64>, oob: bool, random_splitter: bool,
     /// None for the square root.
-    max_features: Option<f32>,
+    max_features: Option<f32>, max_labels: Option<usize>, multilabel_split: String,
 }
 
-impl From<PyBatchConfig> for Config {
-    fn from(config: PyBatchConfig) -> Self {
-        Self { n_trees: config.n_trees, min_node_size: config.min_node_size, bootstrap_fraction: config.bootstrap_fraction, bootstrap_max: config.bootstrap_max,
-            sample_rows: config.sample_rows, replacement: config.replacement, max_node_samples: config.max_node_samples,
+impl TryFrom<PyBatchConfig> for Config {
+    type Error = ForestError;
+    fn try_from(config: PyBatchConfig) -> Result<Self, ForestError> {
+        Ok(Self { n_trees: config.n_trees, min_node_size: config.min_node_size, bootstrap_fraction: config.bootstrap_fraction,
+            bootstrap_max: config.bootstrap_max, sample_rows: config.sample_rows, replacement: config.replacement, max_node_samples: config.max_node_samples,
             split_prior_rows: config.split_prior_rows, class_weight_power: config.class_weight_power, cutoff_divisor: config.cutoff_divisor, seed: config.seed,
-            oob: config.oob, random_splitter: config.random_splitter, max_features: config.max_features.map_or(MaxFeatures::Sqrt, MaxFeatures::Fraction) }
+            oob: config.oob, random_splitter: config.random_splitter, max_features: config.max_features.map_or(MaxFeatures::Sqrt, MaxFeatures::Fraction),
+            max_labels: config.max_labels, multilabel_split: MultiLabelSplit::parse(&config.multilabel_split)? })
     }
+}
+
+fn parse_configs(configs: Vec<PyBatchConfig>) -> PyResult<Vec<Config>> {
+    configs.into_iter().map(|config| Config::try_from(config).map_err(value_error)).collect()
 }
 
 #[pyclass(name = "Encoder", frozen)]
@@ -182,18 +195,25 @@ struct PyEncoder { inner: Encoder }
 #[pymethods]
 impl PyEncoder {
     #[staticmethod]
+    #[pyo3(signature = (batch, markers, allow_new_missing, date_columns, seed, y=None, y_class=None, y_multilabel=None, *, target_statistics, min_rows_per_level, min_stat_agreement, stat_components, frequency, natural_sort, order_column, agreement_sample_rows, detrend))]
     #[allow(clippy::too_many_arguments)]
     fn fit<'py>(
         py: Python<'py>, batch: PyArrowType<RecordBatch>, markers: Vec<(u8, String)>, allow_new_missing: bool, date_columns: Vec<(usize, String)>,
-        seed: Option<u64>, y: Option<PyReadonlyArray1<'_, f32>>, y_class: Option<(PyReadonlyArray1<'_, u32>, usize)>, target_statistics: bool,
-        min_rows_per_level: usize, min_stat_agreement: f32, stat_components: usize, frequency: bool, natural_sort: bool, order_column: Option<usize>,
-        agreement_sample_rows: usize, detrend: bool) -> PyResult<(Self, Bound<'py, PyArray2<u32>>, Option<(PyTrend, Bound<'py, PyArray1<f32>>)>)> {
+        seed: Option<u64>, y: Option<PyReadonlyArray1<'_, f32>>, y_class: Option<(PyReadonlyArray1<'_, u32>, usize)>,
+        y_multilabel: Option<(PyReadonlyArray2<'_, u8>, Option<PyReadonlyArray1<'_, f32>>)>, target_statistics: bool, min_rows_per_level: usize,
+        min_stat_agreement: f32, stat_components: usize, frequency: bool, natural_sort: bool, order_column: Option<usize>, agreement_sample_rows: usize,
+        detrend: bool) -> PyResult<(Self, Bound<'py, PyArray2<u32>>, Option<(PyTrend, Bound<'py, PyArray1<f32>>)>)> {
         let markers = saved_values(markers);
         let stats = EncoderOptions { target_statistics, min_rows_per_level, min_stat_agreement, stat_components, frequency, natural_sort };
-        let y = y.map(|y| y.as_slice().map(<[f32]>::to_vec)).transpose()?;
-        let y_class = y_class.map(|(y, k)| y.as_slice().map(|y| (y.to_vec(), k))).transpose()?;
-        let target = match (&y, &y_class) {
-            (Some(y), _) => Some(StatTarget::Regression(y)), (None, Some((y, k))) => Some(StatTarget::Classes { codes: y, k: *k }), (None, None) => None
+        let y_slice = y.as_ref().map(PyReadonlyArray1::as_slice).transpose()?;
+        let y_class_slice = y_class.as_ref().map(|(y, k)| y.as_slice().map(|s| (s, *k))).transpose()?;
+        let y_ml_view = y_multilabel.as_ref().map(|(y, _)| y.as_array());
+        let y_ml_std = y_ml_view.as_ref().map(|a| a.as_standard_layout());
+        let y_ml_weights = y_multilabel.as_ref().and_then(|(_, w)| w.as_ref()).map(PyReadonlyArray1::as_slice).transpose()?;
+        let target = match (y_slice, y_class_slice, &y_ml_std) {
+            (Some(y), _, _) => Some(StatTarget::Regression(y)), (None, Some((codes, k)), _) => Some(StatTarget::Classes { codes, k }),
+            (None, None, Some(arr)) => Some(StatTarget::MultiLabel { labels: arr.as_slice().unwrap(), m: arr.ncols(), weights: y_ml_weights }),
+            (None, None, None) => None
         };
         let (inner, ranked, trend) = py.detach(|| {
             Encoder::fit_arrow(
@@ -259,7 +279,7 @@ impl PyForest {
     fn fit(
         py: Python<'_>, x: PyReadonlyArray2<'_, u32>, y: PyReadonlyArray1<'_, f32>, encoder: &PyEncoder, configs: Vec<PyBatchConfig>, oob_rows: Option<usize>,
         tracking: Option<PyReadonlyArray1<'_, usize>>, trend: Option<PyTrend>) -> PyResult<Vec<Self>> {
-        let configs: Vec<_> = configs.into_iter().map(Config::from).collect();
+        let configs = parse_configs(configs)?;
         let (x, y, tracking) = (x.as_array(), y.as_array(), tracking.as_ref().map(PyReadonlyArray1::as_slice).transpose()?);
         let forests = py.detach(|| Forest::fit_batch(x, &encoder.inner, y, &configs, oob_rows, tracking)).map_err(value_error)?;
         let trend = trend.map(|(feature, intercept, slope, mean)| Trend { feature, intercept, slope, mean });
@@ -338,9 +358,23 @@ impl PyClassifierForest {
     fn fit(
         py: Python<'_>, x: PyReadonlyArray2<'_, u32>, y: PyReadonlyArray1<'_, u32>, n_classes: usize, encoder: &PyEncoder, configs: Vec<PyBatchConfig>,
         oob_rows: Option<usize>, tracking: Option<PyReadonlyArray1<'_, usize>>) -> PyResult<Vec<Self>> {
-        let configs: Vec<_> = configs.into_iter().map(Config::from).collect();
+        let configs = parse_configs(configs)?;
         let (x, y, tracking) = (x.as_array(), y.as_array(), tracking.as_ref().map(PyReadonlyArray1::as_slice).transpose()?);
         let forests = py.detach(|| ClassifierForest::fit_batch(x, &encoder.inner, y, n_classes, &configs, oob_rows, tracking)).map_err(value_error)?;
+        Ok(forests.into_iter().map(|inner| Self { inner }).collect())
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (x, y, encoder, configs, *, label_weights=None, oob_rows=None, tracking=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn fit_multilabel(
+        py: Python<'_>, x: PyReadonlyArray2<'_, u32>, y: PyReadonlyArray2<'_, u8>, encoder: &PyEncoder, configs: Vec<PyBatchConfig>,
+        label_weights: Option<PyReadonlyArray1<'_, f32>>, oob_rows: Option<usize>, tracking: Option<PyReadonlyArray1<'_, usize>>) -> PyResult<Vec<Self>> {
+        let configs = parse_configs(configs)?;
+        let (x, y) = (x.as_array(), y.as_array());
+        let weights = label_weights.as_ref().map(PyReadonlyArray1::as_slice).transpose()?;
+        let tracking = tracking.as_ref().map(PyReadonlyArray1::as_slice).transpose()?;
+        let forests = py.detach(|| ClassifierForest::fit_multilabel_batch(x, &encoder.inner, y, weights, &configs, oob_rows, tracking)).map_err(value_error)?;
         Ok(forests.into_iter().map(|inner| Self { inner }).collect())
     }
 
@@ -361,6 +395,9 @@ impl PyClassifierForest {
         let predictions = py.detach(|| predict_encoded(encoder_inner, &batch.0, &markers, 1, |block| forest_inner.predict(block))).map_err(value_error)?;
         Ok(predictions.into_pyarray(py))
     }
+
+    #[getter]
+    fn is_multilabel(&self) -> bool { self.inner.is_multilabel() }
 
     fn predict_proba<'py>(&self, py: Python<'py>, x: PyReadonlyArray2<'_, f32>) -> PyResult<Bound<'py, PyArray2<f32>>> {
         let x = x.as_array();

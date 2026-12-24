@@ -16,16 +16,16 @@ pub(crate) trait Tally {
     /// Whether `rows` leave nothing to separate.
     fn pure(&self, rows: &[u32]) -> bool;
     /// Take `rows` as the whole that later sides are part of, and return its score uncut.
-    fn begin(&mut self, rows: &[u32]) -> f32;
+    fn begin(&mut self, rows: &[u32], rng: &mut StdRng) -> f32;
     fn clear_bins(&mut self, bins: usize);
-    fn bin_row(&mut self, bin: usize, row: usize);
+    fn bin_row(&mut self, bin: usize, row: usize, pos: usize);
     fn bin_count(&self, bin: usize) -> usize;
     fn empty(&self) -> Self::Side;
     fn clear(&self, side: &mut Self::Side);
-    fn add_row(&self, side: &mut Self::Side, row: usize);
+    fn add_row(&self, side: &mut Self::Side, row: usize, pos: usize);
     /// Add `rows` to an empty side.
     #[inline(always)]
-    fn fill(&self, side: &mut Self::Side, rows: &[RankedRow]) { for row in rows { self.add_row(side, row.row); } }
+    fn fill(&self, side: &mut Self::Side, rows: &[RankedRow]) { for row in rows { self.add_row(side, row.row as usize, row.pos as usize); } }
     fn add_bin(&self, side: &mut Self::Side, bin: usize);
     fn count(&self, side: &Self::Side) -> usize;
     /// The score with `left`, neither empty nor everything, on one side of the cut.
@@ -53,7 +53,7 @@ impl Best {
 struct DenseFeature<'a> { cut_col: usize, source: &'a Projection, offset: usize }
 
 #[derive(Clone, Copy)]
-pub(crate) struct RankedRow { rank: u32, pub row: usize }
+pub(crate) struct RankedRow { rank: u32, pub row: u32, pub pos: u32 }
 
 /// The rows of a node that share a rank, either added up already or listed.
 #[derive(Clone, Copy)]
@@ -83,7 +83,7 @@ impl<'a, T: Tally> SplitFinder<'a, T> {
         if self.config.random_splitter { self.draw_cutoffs(rows, n_rows, &features, rng); }
         let start = if n_rows == rows.len() { 0 } else { rng.random_range(0..=rows.len() - n_rows) };
         let rows = &rows[start..start + n_rows];
-        let impurity = self.tally.begin(rows);
+        let impurity = self.tally.begin(rows, rng);
         let mut best = Best { n_rows, impurity, score: impurity, branch: None };
         if self.config.random_splitter { self.try_cutoffs(rows, &mut best) }
         else { self.try_every_cut(rows, features, &mut best) }
@@ -105,12 +105,13 @@ impl<'a, T: Tally> SplitFinder<'a, T> {
     fn try_cutoffs(&mut self, rows: &[u32], best: &mut Best) {
         let Self { x, tally, sides: Sides { left, .. }, cutoffs, .. } = self;
         tally.clear_bins(2 * cutoffs.len());
-        for &row in rows {
+        for (pos, &row) in rows.iter().enumerate() {
             let values = x.row(row as usize);
             for (index, &(cut_col, cut_val)) in cutoffs.iter().enumerate() {
                 let source = &x.features[cut_col];
                 let value = source.rank(values[source.column]);
-                if value == source.missing { tally.bin_row(2 * index + 1, row as usize); } else if value < cut_val { tally.bin_row(2 * index, row as usize); }
+                if value == source.missing { tally.bin_row(2 * index + 1, row as usize, pos); }
+                else if value < cut_val { tally.bin_row(2 * index, row as usize, pos); }
             }
         }
         for (index, &cutoff) in cutoffs.iter().enumerate() {
@@ -138,9 +139,9 @@ impl<'a, T: Tally> SplitFinder<'a, T> {
             }
         }
         self.tally.clear_bins(bins);
-        for &row in rows {
+        for (pos, &row) in rows.iter().enumerate() {
             let values = self.x.row(row as usize);
-            for feature in &self.dense { self.tally.bin_row(feature.offset + feature.source.rank(values[feature.source.column]) as usize, row as usize); }
+            for feature in &self.dense { self.tally.bin_row(feature.offset + feature.source.rank(values[feature.source.column]) as usize, row as usize, pos); }
         }
         let mut sides = std::mem::take(&mut self.sides);
         let mut dense = 0;
@@ -154,7 +155,7 @@ impl<'a, T: Tally> SplitFinder<'a, T> {
                 self.sweep(&mut sides, cut_col, || (0..observed).filter_map(filled), missing, true, best);
             } else {
                 self.sorted.clear();
-                self.sorted.extend(rows.iter().map(|&row| RankedRow { rank: self.x.value(row as usize, cut_col), row: row as usize }));
+                self.sorted.extend(rows.iter().enumerate().map(|(pos, &row)| RankedRow { rank: self.x.value(row as usize, cut_col), row, pos: pos as u32 }));
                 self.sorted.sort_unstable_by_key(|row| row.rank);
                 let (observed, missing) = self.sorted.split_at(self.sorted.partition_point(|row| row.rank != missing_rank));
                 let levels = || observed.chunk_by(|a, b| a.rank == b.rank).map(|rows| (rows[0].rank, Level::Sorted(rows)));
@@ -178,7 +179,8 @@ impl<'a, T: Tally> SplitFinder<'a, T> {
             match level { Level::Counted(bin) => tally.add_bin(side, bin), Level::Sorted(rows) => tally.fill(side, rows) }
         };
         let advance = |left: &mut T::Side, level| match level {
-            Level::Counted(bin) => tally.add_bin(left, bin), Level::Sorted(rows) => { for row in rows { tally.add_row(left, row.row) } }
+            Level::Counted(bin) => tally.add_bin(left, bin),
+            Level::Sorted(rows) => { for row in rows { tally.add_row(left, row.row as usize, row.pos as usize) } }
         };
         tally.clear(left);
         for (rank, level) in levels() {

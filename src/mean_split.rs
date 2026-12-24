@@ -1,4 +1,5 @@
 use ndarray::ArrayView1;
+use rand::rngs::StdRng;
 
 use crate::split::Tally;
 
@@ -45,9 +46,9 @@ impl Tally for MeanTally<'_> {
         rows[1..].iter().all(|&row| (self.y[row as usize] - first).abs() <= 1.0e-8 + 1.0e-5 * first.abs())
     }
 
-    fn begin(&mut self, rows: &[u32]) -> f32 {
+    fn begin(&mut self, rows: &[u32], _rng: &mut StdRng) -> f32 {
         let mut total = Sums::default();
-        for &row in rows { self.add_row(&mut total, row as usize); }
+        for (pos, &row) in rows.iter().enumerate() { self.add_row(&mut total, row as usize, pos); }
         self.total = total;
         self.mean = total.target / total.count as f32;
         self.loss(total.target, total.square, total.count)
@@ -58,7 +59,7 @@ impl Tally for MeanTally<'_> {
         self.bins.resize(bins, Sums::default());
     }
 
-    fn bin_row(&mut self, bin: usize, row: usize) {
+    fn bin_row(&mut self, bin: usize, row: usize, _pos: usize) {
         let target = self.y[row];
         self.bins[bin].add(target, target * target, 1);
     }
@@ -69,7 +70,7 @@ impl Tally for MeanTally<'_> {
 
     fn clear(&self, side: &mut Sums) { *side = Sums::default(); }
 
-    fn add_row(&self, side: &mut Sums, row: usize) {
+    fn add_row(&self, side: &mut Sums, row: usize, _pos: usize) {
         let target = self.y[row];
         side.add(target, target * target, 1);
     }

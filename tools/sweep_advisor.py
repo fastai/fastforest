@@ -8,14 +8,6 @@ from sklearn.model_selection import LeaveOneGroupOut
 from fastforest import FastForest
 from fastforest.tools import advisor_features
 
-def _relative_targets(rows):
-    default = rows.loc[rows.label == "defaults", ["dataset", "full_validation_loss"]].set_index("dataset").full_validation_loss
-    baseline = rows.dataset.map(default)
-    result = rows.full_validation_loss/baseline
-    regression = rows.task == "regression"
-    result.loc[regression] = np.sqrt(result.loc[regression])
-    return result
-
 def _evaluate(data, X, encoding, labels, fit):
     predictions = np.empty(len(data), dtype=np.float32)
     for train,valid in LeaveOneGroupOut().split(X, groups=data.source_group):
@@ -58,9 +50,8 @@ def main(
     root = Path(__file__).parents[1]
     rows = pd.read_csv(root/results, low_memory=False)
     exclusions = pd.read_csv(root/exclude_csv).meta_group.dropna().unique()
-    rows = rows[~rows.source_group.isin(exclusions)].copy()
+    rows = rows[~rows.source_group.isin(exclusions)]
     if rows.empty: raise ValueError("No sweep results remain after exclusions")
-    rows["relative_quality"] = _relative_targets(rows)
     sweep_labels = {
         "regression":["defaults", "split_prior_rows=3", "bootstrap_max=240000", "min_node_size=64",
             "split_prior_rows=8", "max_features=0.6", "max_node_samples=160", "replacement=false"],
@@ -69,6 +60,9 @@ def main(
     inputs = {"continuous":[]}
     if not quick: inputs["categorical"] = []
     for task,data in rows.groupby("task", sort=False):
+        defaults = data[data.label == "defaults"].set_index("dataset").full_validation_loss
+        relative = data.full_validation_loss/data.dataset.map(defaults)
+        data = data.assign(relative_quality=np.sqrt(relative) if task == "regression" else relative)
         labels = None if quick else sweep_labels[task]
         for encoding,groups in inputs.items():
             X = advisor_features(data, encoding=="categorical", task, labels)

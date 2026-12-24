@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{ClassifierForest, Encoder, Forest, ForestError};
 
-const MAGIC: &[u8; 8] = b"FFM\0\x09\0\0\0";
+const MAGIC: &[u8; 8] = b"FFM\0\x0a\0\0\0";
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct SavedValue { pub kind: u8, pub value: String }
@@ -28,7 +28,7 @@ pub struct ModelMetadata { pub markers: Vec<SavedValue>, pub date_columns: Vec<(
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum SavedModel {
     Regression { encoder: Encoder, forest: Forest, metadata: ModelMetadata },
-    Classification { encoder: Encoder, forest: ClassifierForest, metadata: ModelMetadata, classes: Vec<SavedValue> },
+    Classification { encoder: Encoder, forest: ClassifierForest, metadata: ModelMetadata, classes: Vec<SavedValue>, boolean: bool },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -38,7 +38,7 @@ impl SavedModel {
     pub fn regression(encoder: Encoder, forest: Forest, metadata: ModelMetadata) -> Self { Self::Regression { encoder, forest, metadata } }
 
     pub fn classification(encoder: Encoder, forest: ClassifierForest, metadata: ModelMetadata, classes: Vec<SavedValue>) -> Self {
-        Self::Classification { encoder, forest, metadata, classes }
+        Self::Classification { encoder, forest, metadata, classes, boolean: false }
     }
 
     pub fn validate(&self) -> Result<(), ForestError> {
@@ -48,10 +48,12 @@ impl SavedModel {
                 forest.validate_loaded(encoder.n_features())?;
                 (encoder, metadata)
             }
-            Self::Classification { encoder, forest, metadata, classes } => {
+            Self::Classification { encoder, forest, metadata, classes, boolean } => {
                 encoder.validate_loaded()?;
                 forest.validate_loaded(encoder.n_features())?;
-                if classes.len() != forest.n_classes() { return Err(ForestError::new("saved classifier class dimensions are inconsistent")); }
+                if (*boolean && !forest.is_multilabel()) || classes.len() != forest.n_classes() {
+                    return Err(ForestError::new("saved classifier class dimensions are inconsistent"));
+                }
                 classes.iter().try_for_each(SavedValue::validate)?;
                 (encoder, metadata)
             }

@@ -2,8 +2,8 @@ use std::sync::Arc;
 
 use arrow_array::{ArrayRef, Float32Array, RecordBatch};
 use arrow_schema::{DataType, Field, Schema};
-use fastforest::{ClassifierForest, Config, Encoder, EncoderOptions, FitPlan, Forest, MaxFeatures, SavedValue, StatContext, plan_fit};
-use ndarray::Array1;
+use fastforest::{ClassifierForest, Config, Encoder, EncoderOptions, FitPlan, Forest, MaxFeatures, MultiLabelSplit, SavedValue, StatContext, plan_fit};
+use ndarray::{Array1, Array2};
 
 fn numeric_batch(rows: usize, cols: usize) -> RecordBatch {
     let fields = (0..cols).map(|col| Field::new(format!("x{col}"), DataType::Float32, false)).collect::<Vec<_>>();
@@ -91,4 +91,63 @@ fn regression_and_classification_behaviour_story() {
     assert_eq!(plan_fit(1_000_000, None, None, Some(40_000), false, false, 1).unwrap().n_trees, 50);
     assert_eq!(plan_fit(1_000_000, None, None, Some(240_000), false, false, 1).unwrap().n_trees, 32);
     assert_eq!(plan_fit(10_000, None, None, Some(40_000), false, false, 1).unwrap().n_trees, 64);
+
+    let (encoder, x, native, _) = encoded(&batch);
+    let mut ml_y = Array2::<u8>::zeros((x.nrows(), 4));
+    for row in 0..x.nrows() {
+        ml_y[[row, 0]] = u8::from(native[[row, 0]] > 0.5);
+        ml_y[[row, 1]] = u8::from(native[[row, 1]] > 0.5);
+        ml_y[[row, 2]] = u8::from(native[[row, 0]] + native[[row, 1]] > 1.0);
+        ml_y[[row, 3]] = 1; // constant label
+    }
+    let ml_cfg = Config { n_trees: 16, min_node_size: 6, max_node_samples: 80, class_weight_power: 0.0, max_labels: Some(2), seed: Some(42), oob: true,
+        ..Config::classification() };
+    let weights = [2.0f32, 1.0, 0.0, 1.0];
+    let ml = ClassifierForest::fit_multilabel(x.view(), &encoder, ml_y.view(), Some(&weights), &ml_cfg, None).unwrap();
+    assert!(ml.is_multilabel() && ml.n_classes() == 4);
+    assert!(ml.predict(native.view()).is_err());
+    let ml_proba = ml.predict_proba(native.view()).unwrap();
+    let ml_pred = ml.predict_multilabel(native.view()).unwrap();
+    assert!(ml_proba.iter().all(|&p| (0.0..=1.0).contains(&p)));
+    assert!(ml_proba.chunks_exact(4).all(|row| (row[3] - 1.0).abs() < 1e-6));
+    let acc = ml_pred.iter().zip(ml_y.as_slice().unwrap()).filter(|(a, b)| a == b).count() as f32 / ml_pred.len() as f32;
+    assert!(acc > 0.90);
+    let ml2 = ClassifierForest::fit_multilabel(x.view(), &encoder, ml_y.view(), Some(&weights), &Config { seed: Some(43), ..ml_cfg }, None).unwrap();
+    let merged = ml.combined(&ml2).unwrap();
+    assert!(merged.is_multilabel() && merged.n_trees() == 32);
+    for split in [
+        MultiLabelSplit::EntropyImportance, MultiLabelSplit::EntropyUnweighted, MultiLabelSplit::RademacherNodeStd, MultiLabelSplit::GaussianTreeGini,
+        MultiLabelSplit::GaussianNodeStd,
+    ] {
+        let variant =
+            ClassifierForest::fit_multilabel(x.view(), &encoder, ml_y.view(), Some(&weights), &Config { multilabel_split: split, ..ml_cfg.clone() }, None)
+                .unwrap();
+        let pred = variant.predict_multilabel(native.view()).unwrap();
+        let acc = pred.iter().zip(ml_y.as_slice().unwrap()).filter(|(a, b)| a == b).count() as f32 / pred.len() as f32;
+        assert!(acc > 0.85, "split {} accuracy {acc}", split.as_str());
+    }
+    assert!(MultiLabelSplit::parse("bogus").is_err());
+
+    // Packed u128 path (8 active labels, last weight 2) matches unpacked gathered path (9 active labels, last duplicated) bit-for-bit.
+    let (mut y8, mut y9) = (Array2::<u8>::zeros((x.nrows(), 8)), Array2::<u8>::zeros((x.nrows(), 9)));
+    for row in 0..x.nrows() {
+        let (a, b, c, d, e) = (native[[row, 0]], native[[row, 1]], native[[row, 2]], native[[row, 3]], native[[row, 4]]);
+        let vals = [a > 0.5, b > 0.5, c > 0.5, d > 0.5, e > 0.5, a + b > 1.0, c + d > 1.0, a + e > 1.0];
+        for (j, &v) in vals.iter().enumerate() {
+            y8[[row, j]] = u8::from(v);
+            y9[[row, j]] = u8::from(v);
+        }
+        y9[[row, 8]] = y8[[row, 7]];
+    }
+    let exact_cfg = Config { n_trees: 16, min_node_size: 6, max_node_samples: 80, max_labels: None, seed: Some(42), ..Config::classification() };
+    let w8 = [1.0f32, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 2.0];
+    let packed = ClassifierForest::fit_multilabel(x.view(), &encoder, y8.view(), Some(&w8), &exact_cfg, None).unwrap();
+    let unpacked = ClassifierForest::fit_multilabel(x.view(), &encoder, y9.view(), None, &exact_cfg, None).unwrap();
+    assert_eq!(packed.tree_structures(), unpacked.tree_structures());
+    let (p8, p9) = (packed.predict_proba(native.view()).unwrap(), unpacked.predict_proba(native.view()).unwrap());
+    let p9_head: Vec<f32> = p9.as_chunks::<9>().0.iter().flat_map(|row| row[..8].iter().copied()).collect();
+    assert!(same_floats(&p8, &p9_head));
+    let zero_power =
+        ClassifierForest::fit_multilabel(x.view(), &encoder, y8.view(), Some(&w8), &Config { class_weight_power: 0.0, ..exact_cfg }, None).unwrap();
+    assert!(same_floats(&p8, &zero_power.predict_proba(native.view()).unwrap()));
 }

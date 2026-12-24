@@ -5,7 +5,7 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::{fmt, slice::from_ref};
 
-use crate::ensemble::{FittedTrees, Oob, TrainingTree, combined_importance, fit_trees};
+use crate::ensemble::{FittedTrees, Oob, OutputLayout, TrainingTree, combined_importance, fit_trees};
 use crate::mean_split::MeanTally;
 use crate::prediction::{PredictionTree, predict_outputs};
 use crate::preprocessing::{Encoder, Trend};
@@ -30,18 +30,48 @@ impl MaxFeatures {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MultiLabelSplit {
+    EntropyUniform, EntropyImportance, #[default] EntropyUnweighted, EntropyDouble, RademacherNodeGini, RademacherNodeStd, RademacherTreeGini,
+    RademacherTreeStd, GaussianNodeGini, GaussianNodeStd, GaussianTreeGini, GaussianTreeStd
+}
+
+impl MultiLabelSplit {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::EntropyUniform => "entropy_uniform", Self::EntropyImportance => "entropy_importance", Self::EntropyUnweighted => "entropy_unweighted",
+            Self::EntropyDouble => "entropy_double", Self::RademacherNodeGini => "rademacher_node_gini", Self::RademacherNodeStd => "rademacher_node_std",
+            Self::RademacherTreeGini => "rademacher_tree_gini", Self::RademacherTreeStd => "rademacher_tree_std",
+            Self::GaussianNodeGini => "gaussian_node_gini", Self::GaussianNodeStd => "gaussian_node_std", Self::GaussianTreeGini => "gaussian_tree_gini",
+            Self::GaussianTreeStd => "gaussian_tree_std"
+        }
+    }
+
+    pub fn parse(name: &str) -> Result<Self, ForestError> {
+        match name {
+            "entropy_uniform" => Ok(Self::EntropyUniform), "entropy_importance" => Ok(Self::EntropyImportance),
+            "entropy_unweighted" => Ok(Self::EntropyUnweighted), "entropy_double" => Ok(Self::EntropyDouble),
+            "rademacher_node_gini" => Ok(Self::RademacherNodeGini), "rademacher_node_std" => Ok(Self::RademacherNodeStd),
+            "rademacher_tree_gini" => Ok(Self::RademacherTreeGini), "rademacher_tree_std" => Ok(Self::RademacherTreeStd),
+            "gaussian_node_gini" => Ok(Self::GaussianNodeGini), "gaussian_node_std" => Ok(Self::GaussianNodeStd),
+            "gaussian_tree_gini" => Ok(Self::GaussianTreeGini), "gaussian_tree_std" => Ok(Self::GaussianTreeStd),
+            _ => Err(ForestError::new(format!("unknown multilabel_split {name:?}")))
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Config {
     pub n_trees: usize, pub min_node_size: usize, pub bootstrap_fraction: Option<f32>, pub bootstrap_max: Option<usize>, pub sample_rows: Option<usize>,
     pub replacement: bool, pub max_node_samples: usize, pub split_prior_rows: f32, pub class_weight_power: f32, pub cutoff_divisor: f32, pub seed: Option<u64>,
-    pub oob: bool, pub random_splitter: bool, pub max_features: MaxFeatures
+    pub oob: bool, pub random_splitter: bool, pub max_features: MaxFeatures, pub max_labels: Option<usize>, pub multilabel_split: MultiLabelSplit
 }
 
 impl Default for Config {
     fn default() -> Self {
         Self { n_trees: 50, min_node_size: 8, bootstrap_fraction: None, bootstrap_max: Some(160_000), sample_rows: None, replacement: false,
             max_node_samples: 320, split_prior_rows: 3.0, class_weight_power: 0.75, cutoff_divisor: 10.0, seed: None, oob: false, random_splitter: false,
-            max_features: MaxFeatures::Fraction(0.9) }
+            max_features: MaxFeatures::Fraction(0.9), max_labels: Some(8), multilabel_split: MultiLabelSplit::default() }
     }
 }
 
@@ -70,6 +100,7 @@ impl Config {
         if !self.cutoff_divisor.is_finite() || self.cutoff_divisor <= 0.0 {
             return Err(ForestError::new("cutoff_divisor must be finite and greater than zero"));
         }
+        if self.max_labels == Some(0) { return Err(ForestError::new("max_labels must be greater than zero")); }
         self.max_features.validate()?;
         Ok(())
     }
@@ -186,7 +217,7 @@ impl Forest {
         x: ArrayView2<'_, u32>, encoder: &Encoder, y: ArrayView1<'_, f32>, configs: &[Config], oob_rows: Option<usize>, tracking: Option<&[usize]>
     ) -> Result<Vec<Self>, ForestError> {
         if y.iter().any(|v| !v.is_finite()) { return Err(ForestError::new("targets must all be finite")); }
-        let fits = fit_trees(x, encoder, y.len(), 1, configs, oob_rows, tracking, |x, rows, config, rng| {
+        let fits = fit_trees(x, encoder, y.len(), OutputLayout { leaf_outputs: 1, sample_scale: 1 }, configs, oob_rows, tracking, |x, rows, config, rng| {
             let mut finder = SplitFinder::new(x, config, MeanTally::new(y, config.split_prior_rows));
             let (nodes, gains) = grow_tree(x, rows, |rows, value| {
                 let branch = finder.find(rows, rng);

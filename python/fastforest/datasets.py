@@ -11,7 +11,9 @@ from sklearn.model_selection import train_test_split
 
 Dataset = str_enum("Dataset", "california", "concrete", "sgemm", "diamonds", "allstate", "diabetes", "covertype",
     "adult", "bank", "click", "shuttle", "airlines", "higgs", "kddcup99", "sf_police",
-    "bluebook", "bluebook_raw", "walmart", "walmart_raw", "ashrae", "rossmann")
+    "bluebook", "bluebook_raw", "walmart", "walmart_raw", "ashrae", "rossmann",
+    "emotions", "foodtruck", "birds", "water_quality", "scene", "yeast", "yelp", "corel16k001", "mediamill",
+    "nus_wide", "stackoverflow_2024", "diabetes_meds")
 
 def _openml(data_id, as_frame=True):
     return partial(fetch_openml, data_id=data_id, return_X_y=True, as_frame=as_frame)
@@ -24,6 +26,31 @@ _amlb = {
     Dataset.kddcup99:("kddcup99", "KDD Cup 1999"),
 }
 
+_multilabel = {Dataset.emotions:("emotions", "Emotions"), Dataset.foodtruck:("foodtruck", "Foodtruck"),
+    Dataset.birds:("birds", "Birds"), Dataset.water_quality:("water-quality", "Water Quality"),
+    Dataset.scene:("scene", "Scene"), Dataset.yeast:("yeast", "Yeast"), Dataset.yelp:("yelp", "Yelp"),
+    Dataset.corel16k001:("corel16k001", "Corel16k001"), Dataset.mediamill:("mediamill", "Mediamill"),
+    Dataset.nus_wide:("nus-wide-cvladplus", "NUS-WIDE cVLAD+"),
+    Dataset.stackoverflow_2024:("stackoverflow-2024", "Stack Overflow 2024"),
+    Dataset.diabetes_meds:("diabetes-meds", "Diabetes 130 Medications")}
+_multilabel_url = "https://huggingface.co/datasets/imodels/multitask-tabular-datasets/resolve/main"
+_nus_wide_url = "https://media.githubusercontent.com/media/mrapp-ke/Boomer-Datasets/main/nus-wide-cvladplus.arff"
+_so24_url = "https://huggingface.co/datasets/yeper/stack-overflow-developer-survey/resolve/main/survey_2024.parquet"
+_SO24_FEATURES = ("MainBranch", "Age", "RemoteWork", "EdLevel", "YearsCode", "YearsCodePro", "DevType", "OrgSize",
+    "PurchaseInfluence", "BuildvsBuy", "Country", "Currency", "SOVisitFreq", "SOAccount", "SOPartFreq", "SOComm",
+    "AISelect", "AISent", "AIAcc", "AIComplex", "AIThreat", "TBranch", "ICorPM", "WorkExp",
+    *(f"Knowledge_{i}" for i in range(1, 10)), *(f"Frequency_{i}" for i in range(1, 4)),
+    "TimeSearching", "TimeAnswering", "ProfessionalCloud", "ProfessionalQuestion", "Industry", "JobSat",
+    "ConvertedCompYearly", *(f"JobSatPoints_{i}" for i in (1, 4, 5, 6, 7, 8, 9, 10, 11)))
+_DIABETES_MEDS_FEATURES = ("race", "gender", "age", "weight", "admission_type_id", "discharge_disposition_id",
+    "admission_source_id", "time_in_hospital", "payer_code", "medical_specialty", "num_lab_procedures", "num_procedures",
+    "number_outpatient", "number_emergency", "number_inpatient", "diag_1", "diag_2", "diag_3", "number_diagnoses",
+    "max_glu_serum", "A1Cresult")
+_DIABETES_MEDS_INT = ("time_in_hospital", "num_lab_procedures", "num_procedures", "number_outpatient",
+    "number_emergency", "number_inpatient", "number_diagnoses")
+_DIABETES_MEDS_TARGETS = ("insulin", "metformin", "glipizide", "glyburide", "pioglitazone", "rosiglitazone",
+    "glimepiride", "repaglinide", "glyburide-metformin", "nateglinide", "acarbose")
+
 _classification = frozenset((Dataset.covertype, Dataset.adult, Dataset.bank, Dataset.sf_police, *_amlb))
 _raw_dates = {Dataset.bluebook_raw:Dataset.bluebook, Dataset.walmart_raw:Dataset.walmart}
 _orders = {Dataset.bluebook:"saledate", Dataset.walmart:"Date",
@@ -31,7 +58,9 @@ _orders = {Dataset.bluebook:"saledate", Dataset.walmart:"Date",
 
 def dataset_task(dataset):
     "Return the dataset's modelling task without loading it."
-    return "classification" if Dataset(dataset) in _classification else "regression"
+    dataset = Dataset(dataset)
+    if dataset in _multilabel: return "multilabel"
+    return "classification" if dataset in _classification else "regression"
 
 def order_column(dataset):
     "Return the chronological feature used by a canonical time split, or None."
@@ -100,6 +129,65 @@ def load_amlb(dataset, data_home):
     with open(folder/"metadata.json") as handle: target = json.load(handle)["data_set_description"]["default_target_attribute"]
     return frame.drop(columns=target),frame[target]
 
+def _download_stream(url, path, timeout=180):
+    part = Path(path).with_suffix(Path(path).suffix + ".part")
+    req = urllib.request.Request(url, headers={"User-Agent":"fastforest/1.0"})
+    with urllib.request.urlopen(req, timeout=timeout) as src, open(part, "wb") as dst:
+        while chunk := src.read(1024*1024): dst.write(chunk)
+    return part
+
+def _build_nus_wide(path):
+    from scipy.io import arff
+    part = _download_stream(_nus_wide_url, path)
+    data,meta = arff.loadarff(part)
+    part.unlink()
+    names = meta.names()
+    cols = {name:data[name].astype(np.float32) for name in names[:128]}
+    cols.update({f"{name}__target":(data[name] == b"1").astype(np.uint8) for name in names[128:]})
+    pd.DataFrame(cols).to_parquet(path, index=False)
+
+def _build_stackoverflow_2024(path):
+    part = _download_stream(_so24_url, path)
+    raw = pd.read_parquet(part)
+    part.unlink()
+    raw = raw[raw["LanguageHaveWorkedWith"].notna()].reset_index(drop=True)
+    out = raw[list(_SO24_FEATURES)].copy()
+    for col in out.columns:
+        if pd.api.types.is_numeric_dtype(out[col]): out[col] = out[col].astype(np.float32)
+    dummies = raw["LanguageHaveWorkedWith"].str.get_dummies(sep=";").astype(np.uint8)
+    dummies = dummies[dummies.sum().sort_values(ascending=False).index]
+    dummies.columns = [f"{col}__target" for col in dummies.columns]
+    pd.concat([out, dummies], axis=1).to_parquet(path, index=False)
+
+def _build_diabetes_meds(path, data_home):
+    with zipfile.ZipFile(_cached_file(_diabetes_url, Path(data_home)/"diabetes-130.zip")) as archive:
+        with archive.open(_zip_member(archive, "diabetic_data.csv")) as src: raw = pd.read_csv(src, dtype=str, keep_default_na=False)
+    out = raw[list(_DIABETES_MEDS_FEATURES)].replace("?", None)
+    for col in _DIABETES_MEDS_INT: out[col] = out[col].astype(np.int32)
+    for col in _DIABETES_MEDS_TARGETS: out[f"{col}__target"] = (raw[col] != "No").astype(np.uint8)
+    out.to_parquet(path, index=False)
+
+def load_multilabel(dataset, data_home):
+    "Load one cached multi-label dataset as `(X, Y)` DataFrames, downloading Parquet on first use."
+    ds = Dataset(dataset)
+    slug = _multilabel[ds][0]
+    path = Path(data_home)/"multilabel"/f"{slug}.pq"
+    if not path.exists():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if ds == Dataset.nus_wide: _build_nus_wide(path)
+        elif ds == Dataset.stackoverflow_2024: _build_stackoverflow_2024(path)
+        elif ds == Dataset.diabetes_meds: _build_diabetes_meds(path, data_home)
+        else:
+            part = _download_stream(f"{_multilabel_url}/{slug}.csv", path, timeout=60)
+            pd.read_csv(part, low_memory=False).to_parquet(path, index=False)
+            part.unlink()
+    df = pd.read_parquet(path)
+    targets = [col for col in df.columns if col.endswith("__target")]
+    features = [col for col in df.columns if not col.endswith("__target")]
+    Y = df[targets].astype(np.uint8)
+    Y.columns = [col[:-len("__target")] for col in targets]
+    return df[features],Y
+
 def load_ashrae(data_home):
     "Load the supplied meter, building, and weather tables without feature engineering."
     folder = Path(data_home)/"ashrae"
@@ -156,6 +244,7 @@ def _load_sf_police(data_home):
 
 _loaders = {
     **{dataset:(name, partial(load_amlb, dataset)) for dataset,(_,name) in _amlb.items()},
+    **{dataset:(name, partial(load_multilabel, dataset)) for dataset,(_,name) in _multilabel.items()},
     Dataset.concrete:("Concrete Compressive Strength", _openml(44959, as_frame=False)),
     Dataset.diamonds:("Diamonds", _openml(42225)),
     Dataset.allstate:("Allstate Claims Severity", _openml(42571)),

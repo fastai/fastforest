@@ -2,7 +2,7 @@
 
 import numpy as np
 
-from .core import FastForest,FastForestClassifier,_TrainingPool,_estimated_outputs,_sample_indices
+from .core import FastForest,FastForestClassifier,_TrainingPool,_estimated_sample_scale,_sample_indices
 from .preprocessing import _take_rows
 from .tools import _level_text,_oob_loss,validate
 
@@ -13,14 +13,15 @@ _NODE_LEVELS = (640,1_280)
 _GROW_NODE_LEVELS = (640,1_280,1_920)
 _FEATURE_LEVELS = (.8,1.)
 _SIZING_MIN_IMPROVEMENT = .01
+_MIN_TRACKING_ROWS = 500
 
 def _seed(value):
     return int(np.random.default_rng().integers(0, 2**63)) if value is None else int(value)
 
-def _loss(task, forest, target):
+def _loss(task, forest, target, weights):
     valid = np.asarray(forest.oob_counts) > 0
     if not valid.any(): raise RuntimeError("the forest produced no OOB predictions")
-    return _oob_loss(task, forest, target, valid)
+    return _oob_loss(task, forest, target, valid, weights)
 
 def _improvement(baseline, loss): return (baseline-loss)/baseline if baseline else 0.
 
@@ -63,19 +64,20 @@ class _Auto:
         encoder = _TrainingPool(self, X, y, indices, self.seed_, rows).encoder
         return any(kind == "stat" for column in encoder.columns for kind,_ in column.encoded)
 
-    def _size_samples(self, X, y, outputs):
+    def _size_samples(self, X, y, sample_scale):
         for name,value in self._requested.items(): setattr(self, name, value)
         inactive = dict(active=False, **self._requested, changes={}, results=())
         if self.bootstrap_max is None:
             self.sizing_ = inactive | dict(threshold=None)
             return
-        threshold = int(1.8*self.bootstrap_max)*outputs
+        threshold = int(1.8*self.bootstrap_max)*sample_scale
+        tracking_rows = min(40_000*sample_scale, len(X)//5)
         row_sizing = len(X)>threshold
-        stats_candidate = self.order is None and self.target_statistics and self._keeps_statistics(X, y)
+        stats_candidate = tracking_rows >= _MIN_TRACKING_ROWS and self.order is None and self.target_statistics and self._keeps_statistics(X, y)
         if not row_sizing and not stats_candidate:
             self.sizing_ = inactive | dict(threshold=threshold)
             return
-        cap = len(X)//outputs
+        cap = len(X)//sample_scale
         bootstrap_rungs = tuple(value for value in _BOOTSTRAP_LEVELS if self.bootstrap_max<value<=cap) if row_sizing else ()
         if bootstrap_rungs and stats_candidate: bootstrap_rungs = bootstrap_rungs[:-1]
         node_levels = _GROW_NODE_LEVELS if self.autogrow else _NODE_LEVELS
@@ -89,7 +91,6 @@ class _Auto:
         if stats_candidate: configs.append(("target_statistics=false", {"target_statistics":False}, params|{"target_statistics":False}))
         for name,values in (("bootstrap_max",bootstrap), ("max_node_samples",nodes), ("max_features",features)):
             configs += [(f"{name}={_level_text(value)}", {name:value}, params|regime|{name:value}) for value in values[1:]]
-        tracking_rows = min(40_000*outputs, len(X)//5)
         tracking = np.sort(_sample_indices(len(X), tracking_rows, self.seed_, 5))
         rest = np.setdiff1d(np.arange(len(X)), tracking)
         report = validate(self, _take_rows(X, rest), _take_rows(y, rest), _take_rows(X, tracking), _take_rows(y, tracking),
@@ -114,24 +115,24 @@ class _Auto:
     def fit(self, X, y):
         "Size samples and fit an approximate forest."
         self.seed_ = _seed(self.seed)
-        self._size_samples(X, y, _estimated_outputs(y, self.seed_) if isinstance(self, FastForestClassifier) else 1)
+        self._size_samples(X, y, _estimated_sample_scale(y, self.seed_) if isinstance(self, FastForestClassifier) else 1)
         if self.autogrow: return self._fit(X, y, self.tree_batch_size, self.seed_, self._grow)
         self.tree_history_ = ()
         return self._fit(X, y, None, self.seed_)
 
-    def _grow(self, fit, target, outputs):
+    def _grow(self, fit, target, sample_scale, label_weights):
         task = "classification" if isinstance(self, FastForestClassifier) else "regression"
         rng = np.random.default_rng(self.seed_)
-        tracking_rows = min(len(target),40_000*outputs)
+        tracking_rows = min(len(target),40_000*sample_scale)
         tracking = np.asarray(_sample_indices(len(target), tracking_rows, self.seed_, 4))
         def fit_batch(): return fit(int(rng.integers(0,2**63)), tracking)
         forest = fit_batch()
-        loss = _loss(task, forest, target)
+        loss = _loss(task, forest, target, label_weights)
         self.tree_history_ = [dict(trees=self.tree_batch_size, loss=loss, improvement=None, accepted=True)]
         while loss > 0 and forest.n_trees+self.tree_batch_size<=self.max_trees:
             batch = fit_batch()
             combined = forest.combined(batch)
-            new_loss = _loss(task, combined, target)
+            new_loss = _loss(task, combined, target, label_weights)
             improvement = _improvement(loss, new_loss)
             accepted = improvement>=self.min_improvement
             self.tree_history_.append(dict(trees=combined.n_trees, loss=new_loss, improvement=improvement, accepted=accepted))
