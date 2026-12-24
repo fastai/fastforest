@@ -9,7 +9,7 @@ use pyo3::types::PyDict;
 
 use fastforest::{
     ClassifierForest, Config, Encoder, EncoderOptions, Encoding, Forest, ForestError, MaxFeatures, ModelMetadata, SavedModel, SavedValue, StatContext,
-    StatTarget, detect_dates, plan_fit, resolve_replacement,
+    StatTarget, Trend, detect_dates, plan_fit, resolve_replacement,
 };
 const PREDICTION_BLOCK_BYTES: usize = 64 << 20;
 
@@ -23,7 +23,7 @@ fn predict_encoded<T>(
 ) -> Result<Vec<T>, ForestError> {
     let rows = batch.num_rows();
     if rows == 0 { return Err(ForestError::new("X must contain at least one row")); }
-    let block_rows = prediction_block_rows(rows, encoder.encoded_to_raw().len(), outputs);
+    let block_rows = prediction_block_rows(rows, encoder.n_features(), outputs);
     let mut result = Vec::with_capacity(rows * outputs);
     for start in (0..rows).step_by(block_rows) {
         let n_rows = block_rows.min(rows - start);
@@ -83,8 +83,11 @@ fn py_defaults(py: Python<'_>, classification: bool) -> PyResult<Py<PyDict>> {
 #[pyfunction(name = "_resolve_replacement")]
 fn py_resolve_replacement(n_rows: usize, replacement: Option<bool>, classification: bool) -> bool { resolve_replacement(n_rows, replacement, classification) }
 
+/// Encoded feature, intercept, slope and mean target.
+type PyTrend = (usize, f64, f64, f32);
 type PyExplanation<'py> = (Bound<'py, PyArray1<f32>>, f32, Bound<'py, PyArray2<f32>>);
-type PyColumnMetadata = (bool, bool, bool, Option<f32>, Option<String>, Vec<f32>, Vec<String>, Vec<(u8, i64)>);
+/// Name, whether numeric, whether all integers, whether training had missing values, values, median, and the kind and component of each encoding.
+type PyColumn<'py> = (String, bool, bool, bool, Bound<'py, PyAny>, Bound<'py, PyAny>, Vec<(&'static str, u8)>);
 type PySavedMetadata = (Vec<(u8, String)>, Vec<(usize, String)>, Vec<(String, (u8, String))>);
 type PyLoadedModel = (u8, PyEncoder, Option<PyForest>, Option<PyClassifierForest>, PySavedMetadata, Vec<(u8, String)>);
 
@@ -155,24 +158,21 @@ fn py_load_model(path: String) -> PyResult<PyLoadedModel> {
 
 fn value_error(error: ForestError) -> PyErr { PyValueError::new_err(error.to_string()) }
 
-fn max_features(kind: u8, value: f32) -> PyResult<MaxFeatures> {
-    match kind { 1 => Ok(MaxFeatures::Sqrt), 2 => Ok(MaxFeatures::Fraction(value)), _ => Err(PyValueError::new_err("unknown max_features kind")) }
-}
-
 #[derive(FromPyObject)]
 #[pyo3(from_item_all)]
 struct PyBatchConfig {
     n_trees: usize, min_node_size: usize, bootstrap_fraction: Option<f32>, bootstrap_max: Option<usize>, sample_rows: Option<usize>, replacement: bool,
     max_node_samples: usize, split_prior_rows: f32, class_weight_power: f32, cutoff_divisor: f32, seed: Option<u64>, oob: bool, random_splitter: bool,
-    max_features_kind: u8, max_features_value: f32
+    /// None for the square root.
+    max_features: Option<f32>,
 }
 
-impl PyBatchConfig {
-    fn into_config(self) -> PyResult<Config> {
-        Ok(Config { n_trees: self.n_trees, min_node_size: self.min_node_size, bootstrap_fraction: self.bootstrap_fraction, bootstrap_max: self.bootstrap_max,
-            sample_rows: self.sample_rows, replacement: self.replacement, max_node_samples: self.max_node_samples, split_prior_rows: self.split_prior_rows,
-            class_weight_power: self.class_weight_power, cutoff_divisor: self.cutoff_divisor, seed: self.seed, oob: self.oob,
-            random_splitter: self.random_splitter, max_features: max_features(self.max_features_kind, self.max_features_value)? })
+impl From<PyBatchConfig> for Config {
+    fn from(config: PyBatchConfig) -> Self {
+        Self { n_trees: config.n_trees, min_node_size: config.min_node_size, bootstrap_fraction: config.bootstrap_fraction, bootstrap_max: config.bootstrap_max,
+            sample_rows: config.sample_rows, replacement: config.replacement, max_node_samples: config.max_node_samples,
+            split_prior_rows: config.split_prior_rows, class_weight_power: config.class_weight_power, cutoff_divisor: config.cutoff_divisor, seed: config.seed,
+            oob: config.oob, random_splitter: config.random_splitter, max_features: config.max_features.map_or(MaxFeatures::Sqrt, MaxFeatures::Fraction) }
     }
 }
 
@@ -187,7 +187,7 @@ impl PyEncoder {
         py: Python<'py>, batch: PyArrowType<RecordBatch>, markers: Vec<(u8, String)>, allow_new_missing: bool, date_columns: Vec<(usize, String)>,
         seed: Option<u64>, y: Option<PyReadonlyArray1<'_, f32>>, y_class: Option<(PyReadonlyArray1<'_, u32>, usize)>, target_statistics: bool,
         min_rows_per_level: usize, min_stat_agreement: f32, stat_components: usize, frequency: bool, natural_sort: bool, order_column: Option<usize>,
-        agreement_sample_rows: usize, detrend: bool) -> PyResult<(Self, Bound<'py, PyArray2<u32>>, Option<(usize, f64, f64, Bound<'py, PyArray1<f32>>)>)> {
+        agreement_sample_rows: usize, detrend: bool) -> PyResult<(Self, Bound<'py, PyArray2<u32>>, Option<(PyTrend, Bound<'py, PyArray1<f32>>)>)> {
         let markers = saved_values(markers);
         let stats = EncoderOptions { target_statistics, min_rows_per_level, min_stat_agreement, stat_components, frequency, natural_sort };
         let y = y.map(|y| y.as_slice().map(<[f32]>::to_vec)).transpose()?;
@@ -199,7 +199,7 @@ impl PyEncoder {
             Encoder::fit_arrow(
                 &batch.0, &markers, allow_new_missing, date_columns, seed, &stats, StatContext { target, order_column, agreement_sample_rows, detrend })
         }).map_err(value_error)?;
-        let trend = trend.map(|trend| (trend.feature, trend.intercept, trend.slope, trend.values.into_pyarray(py)));
+        let trend = trend.map(|(trend, values)| ((trend.feature, trend.intercept, trend.slope, trend.mean), values.into_pyarray(py)));
         Ok((Self { inner }, ranked.into_pyarray(py), trend))
     }
 
@@ -216,13 +216,17 @@ impl PyEncoder {
         Ok(transformed.into_pyarray(py))
     }
 
-    fn metadata(&self, column: usize) -> PyResult<PyColumnMetadata> {
-        let column = self.inner.columns().get(column).ok_or_else(|| PyValueError::new_err("column index is out of range"))?;
-        let encodings = column.encodings().iter().map(|encoding| match encoding {
-            Encoding::Ordered => (0, -1), Encoding::Statistic(component) => (1, *component as i64), Encoding::Counter => (2, -1)
-        }).collect();
-        Ok((column.is_numeric(), column.all_int(), column.had_missing(), column.median_numeric(), column.median_text().map(str::to_owned),
-            column.numeric_values().to_vec(), column.text_values().to_vec(), encodings))
+    #[getter]
+    fn columns<'py>(&self, py: Python<'py>) -> PyResult<Vec<PyColumn<'py>>> {
+        self.inner.columns().iter().map(|column| {
+            let (values, median) = if column.is_numeric() {
+                (column.numeric_values().to_pyarray(py).into_any(), column.median_numeric().into_pyobject(py)?)
+            } else { (column.text_values().into_pyobject(py)?, column.median_text().into_pyobject(py)?) };
+            let encodings = column.encodings().iter().map(|encoding| match encoding {
+                Encoding::Ordered => ("ordered", 0), Encoding::Statistic(component) => ("stat", *component), Encoding::Counter => ("count", 0)
+            }).collect();
+            Ok((column.name().to_owned(), column.is_numeric(), column.all_int(), column.had_missing(), values, median, encodings))
+        }).collect()
     }
 
     fn date_values<'py>(&self, py: Python<'py>, batch: PyArrowType<RecordBatch>, markers: Vec<(u8, String)>) -> PyResult<Bound<'py, PyArray2<f32>>> {
@@ -235,19 +239,13 @@ impl PyEncoder {
     fn input_names(&self) -> Vec<String> { self.inner.input_names().to_vec() }
 
     #[getter]
-    fn logical_names(&self) -> Vec<String> { self.inner.logical_names() }
-
-    #[getter]
-    fn date_layout(&self) -> Vec<(usize, String, Vec<String>)> { self.inner.date_layout() }
+    fn date_columns(&self) -> Vec<(usize, String)> { self.inner.date_columns() }
 
     #[getter]
     fn bundle_layout(&self) -> Vec<(String, Vec<usize>, Vec<String>)> { self.inner.bundle_layout() }
 
     #[getter]
-    fn encoded_to_raw<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<usize>> { self.inner.encoded_to_raw().to_vec().into_pyarray(py) }
-
-    #[getter]
-    fn direct_columns<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<u32>> { self.inner.direct_columns().to_pyarray(py) }
+    fn direct_columns<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<u32>> { self.inner.direct_columns().into_pyarray(py) }
 }
 
 #[pyclass(name = "Forest", frozen)]
@@ -256,32 +254,19 @@ struct PyForest { inner: Forest }
 #[pymethods]
 impl PyForest {
     #[staticmethod]
+    #[pyo3(signature = (x, y, encoder, configs, *, oob_rows=None, tracking=None, trend=None))]
+    #[allow(clippy::too_many_arguments)]
     fn fit(
-        py: Python<'_>, x: PyReadonlyArray2<'_, u32>, y: PyReadonlyArray1<'_, f32>, encoder: PyRef<'_, PyEncoder>, config: PyBatchConfig,
-        tracking_indices: Option<PyReadonlyArray1<'_, usize>>, trend: Option<(usize, f64, f64)>) -> PyResult<Self> {
-        let config = config.into_config()?;
-        let x = x.as_array();
-        let y = y.as_array();
-        let encoder: &Encoder = &encoder.inner;
-        let tracking_indices = tracking_indices.as_ref().map(PyReadonlyArray1::as_slice).transpose()?;
-        let mut inner = py.detach(|| Forest::fit(x, encoder, y, &config, tracking_indices)).map_err(value_error)?;
-        inner.trend = trend;
-        Ok(Self { inner })
+        py: Python<'_>, x: PyReadonlyArray2<'_, u32>, y: PyReadonlyArray1<'_, f32>, encoder: &PyEncoder, configs: Vec<PyBatchConfig>, oob_rows: Option<usize>,
+        tracking: Option<PyReadonlyArray1<'_, usize>>, trend: Option<PyTrend>) -> PyResult<Vec<Self>> {
+        let configs: Vec<_> = configs.into_iter().map(Config::from).collect();
+        let (x, y, tracking) = (x.as_array(), y.as_array(), tracking.as_ref().map(PyReadonlyArray1::as_slice).transpose()?);
+        let forests = py.detach(|| Forest::fit_batch(x, &encoder.inner, y, &configs, oob_rows, tracking)).map_err(value_error)?;
+        let trend = trend.map(|(feature, intercept, slope, mean)| Trend { feature, intercept, slope, mean });
+        Ok(forests.into_iter().map(|mut inner| { inner.trend = trend; Self { inner } }).collect())
     }
 
     fn combined(&self, other: PyRef<'_, PyForest>) -> PyResult<Self> { Ok(Self { inner: self.inner.combined(&other.inner).map_err(value_error)? }) }
-
-    #[staticmethod]
-    fn fit_batch(
-        py: Python<'_>, x: PyReadonlyArray2<'_, u32>, y: PyReadonlyArray1<'_, f32>, encoder: PyRef<'_, PyEncoder>, configs: Vec<PyBatchConfig>,
-        oob_rows: Option<usize>) -> PyResult<Vec<Py<PyForest>>> {
-        let configs = configs.into_iter().map(PyBatchConfig::into_config).collect::<PyResult<Vec<_>>>()?;
-        let x = x.as_array();
-        let y = y.as_array();
-        let encoder: &Encoder = &encoder.inner;
-        let forests = py.detach(|| Forest::fit_batch(x, encoder, y, &configs, oob_rows)).map_err(value_error)?;
-        forests.into_iter().map(|inner| Py::new(py, PyForest { inner })).collect()
-    }
 
     fn predict<'py>(&self, py: Python<'py>, x: PyReadonlyArray2<'_, f32>) -> PyResult<Bound<'py, PyArray1<f32>>> {
         let x = x.as_array();
@@ -348,31 +333,18 @@ struct PyClassifierForest { inner: ClassifierForest }
 #[pymethods]
 impl PyClassifierForest {
     #[staticmethod]
+    #[pyo3(signature = (x, y, n_classes, encoder, configs, *, oob_rows=None, tracking=None))]
+    #[allow(clippy::too_many_arguments)]
     fn fit(
-        py: Python<'_>, x: PyReadonlyArray2<'_, u32>, y: PyReadonlyArray1<'_, u32>, n_classes: usize, encoder: PyRef<'_, PyEncoder>, config: PyBatchConfig,
-        tracking_indices: Option<PyReadonlyArray1<'_, usize>>) -> PyResult<Self> {
-        let config = config.into_config()?;
-        let x = x.as_array();
-        let y = y.as_array();
-        let encoder: &Encoder = &encoder.inner;
-        let tracking_indices = tracking_indices.as_ref().map(PyReadonlyArray1::as_slice).transpose()?;
-        let inner = py.detach(|| ClassifierForest::fit(x, encoder, y, n_classes, &config, tracking_indices)).map_err(value_error)?;
-        Ok(Self { inner })
+        py: Python<'_>, x: PyReadonlyArray2<'_, u32>, y: PyReadonlyArray1<'_, u32>, n_classes: usize, encoder: &PyEncoder, configs: Vec<PyBatchConfig>,
+        oob_rows: Option<usize>, tracking: Option<PyReadonlyArray1<'_, usize>>) -> PyResult<Vec<Self>> {
+        let configs: Vec<_> = configs.into_iter().map(Config::from).collect();
+        let (x, y, tracking) = (x.as_array(), y.as_array(), tracking.as_ref().map(PyReadonlyArray1::as_slice).transpose()?);
+        let forests = py.detach(|| ClassifierForest::fit_batch(x, &encoder.inner, y, n_classes, &configs, oob_rows, tracking)).map_err(value_error)?;
+        Ok(forests.into_iter().map(|inner| Self { inner }).collect())
     }
 
     fn combined(&self, other: PyRef<'_, PyClassifierForest>) -> PyResult<Self> { Ok(Self { inner: self.inner.combined(&other.inner).map_err(value_error)? }) }
-
-    #[staticmethod]
-    fn fit_batch(
-        py: Python<'_>, x: PyReadonlyArray2<'_, u32>, y: PyReadonlyArray1<'_, u32>, n_classes: usize, encoder: PyRef<'_, PyEncoder>,
-        configs: Vec<PyBatchConfig>, oob_rows: Option<usize>) -> PyResult<Vec<Py<PyClassifierForest>>> {
-        let configs = configs.into_iter().map(PyBatchConfig::into_config).collect::<PyResult<Vec<_>>>()?;
-        let x = x.as_array();
-        let y = y.as_array();
-        let encoder: &Encoder = &encoder.inner;
-        let forests = py.detach(|| ClassifierForest::fit_batch(x, encoder, y, n_classes, &configs, oob_rows)).map_err(value_error)?;
-        forests.into_iter().map(|inner| Py::new(py, PyClassifierForest { inner })).collect()
-    }
 
     fn predict<'py>(&self, py: Python<'py>, x: PyReadonlyArray2<'_, f32>) -> PyResult<Bound<'py, PyArray1<u32>>> {
         let x = x.as_array();

@@ -1,51 +1,24 @@
-use ndarray::ArrayView2;
+/// Where an encoded feature's ranks come from: a column of the training matrix, read directly or through a lookup table.
+///
+/// `table` is empty for a direct read. `missing` is the rank of a missing value, or `u32::MAX` if training had none. `cutoffs` holds the native value of each rank.
+#[derive(Clone, Debug)]
+pub(crate) struct Projection { pub column: usize, pub table: Vec<u32>, pub missing: u32, pub cutoffs: Vec<f32> }
 
-#[derive(Clone, Debug, Default)]
-pub(crate) struct Projections { pub phys: Vec<u32>, pub base: Vec<u32>, pub tables: Vec<u32>, pub offsets: Vec<usize> }
+impl Projection { pub(crate) fn rank(&self, raw: u32) -> u32 { if self.table.is_empty() { raw } else { self.table[raw as usize] } } }
 
-impl Projections {
-    pub(crate) fn n_features(&self) -> usize { self.phys.len() }
-
-    pub(crate) fn push_direct(&mut self, column: u32) {
-        self.phys.push(column);
-        self.base.push(0);
-        self.offsets.push(self.tables.len());
-    }
-
-    pub(crate) fn push_projected(&mut self, base: u32, table: &[u32]) {
-        self.phys.push(u32::MAX);
-        self.base.push(base);
-        self.tables.extend_from_slice(table);
-        self.offsets.push(self.tables.len());
-    }
-
-    /// The number of training matrix columns these features read.
-    pub(crate) fn n_columns(&self) -> usize {
-        self.phys.iter().zip(&self.base).map(|(&phys, &base)| if phys == u32::MAX { base } else { phys }).max().map_or(0, |last| last as usize + 1)
-    }
-}
-
+/// The ranks that an encoder produced from its training rows.
 #[derive(Clone, Copy)]
-pub(crate) struct TrainingData<'a> { pub matrix: ArrayView2<'a, u32>, pub projections: &'a Projections }
+pub(crate) struct TrainingData<'a> { pub data: &'a [u32], pub n_rows: usize, pub n_columns: usize, pub features: &'a [Projection] }
 
-impl<'a> TrainingData<'a> {
-    pub(crate) fn n_features(&self) -> usize { self.projections.n_features() }
+impl TrainingData<'_> {
+    pub(crate) fn row(&self, row: usize) -> &[u32] { &self.data[row * self.n_columns..(row + 1) * self.n_columns] }
 
-    pub(crate) fn n_rows(&self) -> usize { self.matrix.nrows() }
-
-    #[inline]
-    pub(crate) fn source(&self, feature: usize) -> (usize, &'a [u32]) {
-        let phys = self.projections.phys[feature];
-        if phys == u32::MAX {
-            let table = &self.projections.tables[self.projections.offsets[feature]..self.projections.offsets[feature + 1]];
-            (self.projections.base[feature] as usize, table)
-        } else { (phys as usize, &[]) }
-    }
-
-    #[inline]
     pub(crate) fn value(&self, row: usize, feature: usize) -> u32 {
-        let (column, table) = self.source(feature);
-        let raw = self.matrix[[row, column]];
-        if table.is_empty() { raw } else { table[raw as usize] }
+        let source = &self.features[feature];
+        source.rank(self.data[row * self.n_columns + source.column])
     }
+
+    pub(crate) fn cardinality(&self, feature: usize) -> usize { self.features[feature].cutoffs.len() }
+
+    pub(crate) fn cutoff(&self, feature: usize, rank: u32) -> f32 { self.features[feature].cutoffs[rank as usize] }
 }

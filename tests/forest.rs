@@ -52,13 +52,13 @@ fn regression_and_classification_behaviour_story() {
 
     let configs = [Config { n_trees: 8, ..config.clone() }, Config { n_trees: 8, min_node_size: 16, ..config.clone() }];
     let standalone = configs.iter().map(|config| fit(config)).collect::<Vec<_>>();
-    let batched = Forest::fit_batch(x.view(), &encoder, y.view(), &configs, None).unwrap();
+    let batched = Forest::fit_batch(x.view(), &encoder, y.view(), &configs, None, None).unwrap();
     for (standalone, batched) in standalone.iter().zip(&batched) {
         assert!(same_floats(&standalone.predict(native.view()).unwrap(), &batched.predict(native.view()).unwrap()));
         assert_eq!(standalone.oob_counts(), batched.oob_counts());
         assert!(same_floats(standalone.oob_prediction().unwrap(), batched.oob_prediction().unwrap()));
     }
-    let reversed = Forest::fit_batch(x.view(), &encoder, y.view(), &[configs[1].clone(), configs[0].clone()], None).unwrap();
+    let reversed = Forest::fit_batch(x.view(), &encoder, y.view(), &[configs[1].clone(), configs[0].clone()], None, None).unwrap();
     assert!(same_floats(&batched[0].predict(native.view()).unwrap(), &reversed[1].predict(native.view()).unwrap()));
 
     let classes = Array1::from_iter((0..x.nrows()).map(|row| ((x[[row, 0]] + 2 * x[[row, 1]]) % 3) as u32));

@@ -1,434 +1,201 @@
-use ndarray::ArrayView1;
-
-use crate::projection::TrainingData;
-use rand::RngExt;
-use rand::rngs::StdRng;
 use std::collections::HashSet;
 
-use crate::Config;
+use rand::RngExt;
+use rand::rngs::StdRng;
 
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Split { pub cut_col: Option<usize>, pub cut_val: u32, pub equality: bool, pub missing_right: bool, pub value: f32, pub gain: f32 }
+use crate::Config;
+use crate::projection::{Projection, TrainingData};
+use crate::tree::Branch;
+
+/// What a task adds up to score a cut: a `Side` for the rows sent left, and bins of rows that move together.
+pub(crate) trait Tally {
+    type Side: Default;
+
+    /// The numbers held in each bin.
+    fn bin_width(&self) -> usize;
+    /// Whether `rows` leave nothing to separate.
+    fn pure(&self, rows: &[u32]) -> bool;
+    /// Take `rows` as the whole that later sides are part of, and return its score uncut.
+    fn begin(&mut self, rows: &[u32]) -> f32;
+    fn clear_bins(&mut self, bins: usize);
+    fn bin_row(&mut self, bin: usize, row: usize);
+    fn bin_count(&self, bin: usize) -> usize;
+    fn empty(&self) -> Self::Side;
+    fn clear(&self, side: &mut Self::Side);
+    fn add_row(&self, side: &mut Self::Side, row: usize);
+    /// Add `rows` to an empty side.
+    #[inline(always)]
+    fn fill(&self, side: &mut Self::Side, rows: &[RankedRow]) { for row in rows { self.add_row(side, row.row); } }
+    fn add_bin(&self, side: &mut Self::Side, bin: usize);
+    fn count(&self, side: &Self::Side) -> usize;
+    /// The score with `left`, neither empty nor everything, on one side of the cut.
+    fn score(&self, left: &Self::Side) -> f32;
+}
+
+/// The best cut so far of `n_rows` rows.
+struct Best { n_rows: usize, impurity: f32, score: f32, branch: Option<Branch> }
+
+impl Best {
+    /// `missing_right` is None when none of the rows is missing. A missing value then goes to the larger child.
+    #[inline(always)]
+    fn offer<T: Tally>(&mut self, tally: &T, left: &T::Side, (cut_col, cut_val): (usize, u32), equality: bool, missing_right: Option<bool>) {
+        let count = tally.count(left);
+        if count == 0 || count == self.n_rows { return; }
+        let score = tally.score(left);
+        if score > self.score {
+            self.score = score;
+            let missing_right = missing_right.unwrap_or(self.n_rows - count >= count);
+            self.branch = Some(Branch { cut_col, cut_val, equality, missing_right, gain: score - self.impurity });
+        }
+    }
+}
+
+struct DenseFeature<'a> { cut_col: usize, source: &'a Projection, offset: usize }
 
 #[derive(Clone, Copy)]
-pub(crate) struct NodeRows<'a> { pub rows: &'a [u32], pub start: usize, pub n_rows: usize }
+pub(crate) struct RankedRow { rank: u32, pub row: usize }
 
-#[derive(Clone, Copy, Debug, Default)]
-struct Candidate {
-    left_target: f32, left_sqr_target: f32, left_count: usize, cut_col: usize, cut_val: u32, equality: bool, missing_target: f32, missing_sqr_target: f32,
-    missing_count: usize, missing_right: bool
-}
-
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct DenseFeature { pub(crate) cardinality: usize, pub(crate) offset: usize, pub(crate) column: usize, pub(crate) table: usize }
-
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct RankedRow { pub(crate) value: u32, pub(crate) row: usize }
+/// The rows of a node that share a rank, either added up already or listed.
+#[derive(Clone, Copy)]
+enum Level<'a> { Counted(usize), Sorted(&'a [RankedRow]) }
 
 #[derive(Default)]
-pub(crate) struct SplitScratch {
-    candidates: Vec<Candidate>, keys: HashSet<u64>, ranked_rows: Vec<RankedRow>, bin_counts: Vec<usize>, bin_targets: Vec<f32>, bin_squares: Vec<f32>,
-    dense_features: Vec<DenseFeature>, dense_lookup: Vec<usize>
+struct Sides<S> { left: S, equal: S }
+
+/// Chooses the branch at each node of a tree. The buffers are reused between nodes.
+pub(crate) struct SplitFinder<'a, T: Tally> {
+    x: TrainingData<'a>, config: &'a Config, pub tally: T, sides: Sides<T::Side>, cutoffs: Vec<(usize, u32)>, keys: HashSet<(usize, u32)>,
+    dense: Vec<DenseFeature<'a>>, sorted: Vec<RankedRow>
 }
 
-struct EvaluationWindow { start: usize, n_rows: usize, sum_target: f32, sum_sqr_target: f32 }
-
-pub(crate) fn find_split(
-    x: TrainingData<'_>, y: ArrayView1<'_, f32>, node: NodeRows<'_>, config: &Config, cutoff_offsets: &[usize], missing_ranks: &[u32], rng: &mut StdRng,
-    scratch: &mut SplitScratch) -> Split {
-    let max_samples = evaluation_rows(node.n_rows, config);
-    if x.n_features() == 0 || node.n_rows < config.min_node_size || all_same(y, node, max_samples) { return leaf(y, node); }
-    if config.random_splitter { random_split(x, y, node, config, missing_ranks, rng, scratch) }
-    else { histogram_split(x, y, node, config, cutoff_offsets, missing_ranks, rng, scratch) }
-}
-
-fn finish_split(y: ArrayView1<'_, f32>, node: NodeRows<'_>, window: &EvaluationWindow, best: Option<Candidate>, criterion: f32, impurity: f32) -> Split {
-    let gain = (criterion - impurity).max(0.0);
-    Split { cut_col: best.map(|candidate| candidate.cut_col), cut_val: best.map_or(0, |candidate| candidate.cut_val),
-        equality: best.is_some_and(|candidate| candidate.equality), missing_right: best.is_some_and(|candidate| candidate.missing_right),
-        value: if best.is_none() && window.n_rows < node.n_rows { node_mean(y, node) } else { window.sum_target / window.n_rows as f32 },
-        gain: if best.is_some() { gain } else { 0.0 } }
-}
-
-fn leaf(y: ArrayView1<'_, f32>, node: NodeRows<'_>) -> Split {
-    Split { cut_col: None, cut_val: 0, equality: false, missing_right: false, value: node_mean(y, node), gain: 0.0 }
-}
-
-fn evaluation_window(y: ArrayView1<'_, f32>, node: NodeRows<'_>, max_samples: usize, rng: &mut StdRng) -> EvaluationWindow {
-    let n_rows = node.n_rows.min(max_samples);
-    let start = evaluation_start(node, n_rows, rng);
-    let (mut sum_target, mut sum_sqr_target) = (0.0, 0.0);
-    for &row in &node.rows[start..start + n_rows] {
-        let target = y[row as usize];
-        sum_target += target;
-        sum_sqr_target += target * target;
+impl<'a, T: Tally> SplitFinder<'a, T> {
+    pub(crate) fn new(x: TrainingData<'a>, config: &'a Config, tally: T) -> Self {
+        let sides = Sides { left: tally.empty(), equal: tally.empty() };
+        Self { x, config, tally, sides, cutoffs: Vec::new(), keys: HashSet::new(), dense: Vec::new(), sorted: Vec::new() }
     }
-    EvaluationWindow { start, n_rows, sum_target, sum_sqr_target }
-}
 
-pub(crate) fn evaluation_rows(node_rows: usize, config: &Config) -> usize { node_rows.min(config.max_node_samples) }
-
-pub(crate) fn evaluation_start(node: NodeRows<'_>, n_rows: usize, rng: &mut StdRng) -> usize {
-    if node.n_rows == n_rows { node.start } else { node.start + rng.random_range(0..=node.n_rows - n_rows) }
-}
-
-pub(crate) fn propose_cutoffs(
-    x: TrainingData<'_>, node: NodeRows<'_>, used_n: usize, features: &[usize], divisor: f32, rng: &mut StdRng, keys: &mut HashSet<u64>,
-    mut add: impl FnMut(usize, u32)) {
-    keys.clear();
-    if features.is_empty() { return; }
-    let attempts = ((used_n as f32 * (features.len() as f32).sqrt() / divisor) as usize).max(4).min(node.n_rows.saturating_mul(features.len()));
-    for _ in 0..attempts {
-        let cut_col = features[rng.random_range(0..features.len())];
-        let position = rng.random_range(node.start..node.start + node.n_rows);
-        let cut_val = x.value(node.rows[position] as usize, cut_col);
-        let key = (cut_col as u64) << 32 | cut_val as u64;
-        if keys.insert(key) { add(cut_col, cut_val) }
+    /// The best branch for a node's `rows`, judged on at most `max_node_samples` of them, or None for a leaf.
+    pub(crate) fn find(&mut self, rows: &[u32], rng: &mut StdRng) -> Option<Branch> {
+        let n_features = self.x.features.len();
+        let n_rows = rows.len().min(self.config.max_node_samples);
+        if n_features == 0 || rows.len() < self.config.min_node_size || self.tally.pure(&rows[..n_rows]) { return None; }
+        let features = rand::seq::index::sample(rng, n_features, self.config.max_features.resolve(n_features)).into_vec();
+        if self.config.random_splitter { self.draw_cutoffs(rows, n_rows, &features, rng); }
+        let start = if n_rows == rows.len() { 0 } else { rng.random_range(0..=rows.len() - n_rows) };
+        let rows = &rows[start..start + n_rows];
+        let impurity = self.tally.begin(rows);
+        let mut best = Best { n_rows, impurity, score: impurity, branch: None };
+        if self.config.random_splitter { self.try_cutoffs(rows, &mut best) }
+        else { self.try_every_cut(rows, features, &mut best) }
+        best.branch
     }
-}
 
-pub(crate) fn dense_layout(
-    x: TrainingData<'_>, features: &[usize], cutoff_offsets: &[usize], dense: &mut Vec<DenseFeature>, lookup: &mut Vec<usize>,
-    mut supported: impl FnMut(usize) -> bool) -> usize {
-    dense.clear();
-    lookup.clear();
-    lookup.reserve(features.len());
-    let mut total_bins = 0;
-    for &cut_col in features {
-        let cardinality = cutoff_offsets[cut_col + 1] - cutoff_offsets[cut_col];
-        if supported(cardinality) {
-            let (column, table) = x.source(cut_col);
-            let table = if table.is_empty() { usize::MAX } else { x.projections.offsets[cut_col] };
-            lookup.push(dense.len());
-            dense.push(DenseFeature { cardinality, offset: total_bins, column, table });
-            total_bins += cardinality;
-        } else { lookup.push(usize::MAX); }
+    fn draw_cutoffs(&mut self, rows: &[u32], n_rows: usize, features: &[usize], rng: &mut StdRng) {
+        self.cutoffs.clear();
+        self.keys.clear();
+        let attempts = (n_rows as f32 * (features.len() as f32).sqrt() / self.config.cutoff_divisor) as usize;
+        for _ in 0..attempts.max(4).min(rows.len().saturating_mul(features.len())) {
+            let cut_col = features[rng.random_range(0..features.len())];
+            let cutoff = (cut_col, self.x.value(rows[rng.random_range(0..rows.len())] as usize, cut_col));
+            if self.keys.insert(cutoff) { self.cutoffs.push(cutoff); }
+        }
     }
-    total_bins
-}
 
-pub(crate) fn fill_dense_bins(
-    x: TrainingData<'_>, node: NodeRows<'_>, start: usize, n_rows: usize, features: &[DenseFeature], mut add: impl FnMut(usize, usize)) {
-    let tables = &x.projections.tables;
-    if let Some(data) = x.matrix.as_slice() {
-        let cols = x.matrix.ncols();
-        for &row in &node.rows[start..start + n_rows] {
-            let row = row as usize;
-            let row_offset = row * cols;
-            for feature in features {
-                let raw = data[row_offset + feature.column];
-                let value = if feature.table == usize::MAX { raw } else { tables[feature.table + raw as usize] };
-                add(feature.offset + value as usize, row);
+    /// Each cutoff has a bin for the rows below it, then one for the missing rows.
+    fn try_cutoffs(&mut self, rows: &[u32], best: &mut Best) {
+        let Self { x, tally, sides: Sides { left, .. }, cutoffs, .. } = self;
+        tally.clear_bins(2 * cutoffs.len());
+        for &row in rows {
+            let values = x.row(row as usize);
+            for (index, &(cut_col, cut_val)) in cutoffs.iter().enumerate() {
+                let source = &x.features[cut_col];
+                let value = source.rank(values[source.column]);
+                if value == source.missing { tally.bin_row(2 * index + 1, row as usize); } else if value < cut_val { tally.bin_row(2 * index, row as usize); }
             }
         }
-    } else {
-        for &row in &node.rows[start..start + n_rows] {
-            let row = row as usize;
-            for feature in features {
-                let raw = x.matrix[[row, feature.column]];
-                let value = if feature.table == usize::MAX { raw } else { tables[feature.table + raw as usize] };
-                add(feature.offset + value as usize, row);
+        for (index, &cutoff) in cutoffs.iter().enumerate() {
+            let missing = tally.bin_count(2 * index + 1) > 0;
+            tally.clear(left);
+            tally.add_bin(left, 2 * index);
+            best.offer(tally, left, cutoff, false, missing.then_some(true));
+            if missing {
+                tally.add_bin(left, 2 * index + 1);
+                best.offer(tally, left, cutoff, false, Some(false));
             }
         }
     }
-}
 
-pub(crate) fn ranked_rows(x: TrainingData<'_>, node: NodeRows<'_>, start: usize, n_rows: usize, cut_col: usize, rows: &mut Vec<RankedRow>) {
-    let (column, table) = x.source(cut_col);
-    rows.clear();
-    rows.extend(node.rows[start..start + n_rows].iter().map(|&row| {
-        let row = row as usize;
-        let raw = x.matrix[[row, column]];
-        RankedRow { value: if table.is_empty() { raw } else { table[raw as usize] }, row }
-    }));
-    rows.sort_unstable_by_key(|row| row.value);
-}
-
-pub(crate) fn valid_children(left: usize, total: usize) -> bool { left > 0 && left < total }
-
-pub(crate) fn supported_equality(value: u32, cardinality: usize, equal: usize, total: usize) -> bool {
-    value > 0 && value as usize + 1 < cardinality && valid_children(equal, total)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn random_split(
-    x: TrainingData<'_>, y: ArrayView1<'_, f32>, node: NodeRows<'_>, config: &Config, missing_ranks: &[u32], rng: &mut StdRng, scratch: &mut SplitScratch
-) -> Split {
-    let used_n = evaluation_rows(node.n_rows, config);
-    let features = sample_features(x.n_features(), config, rng);
-    propose_candidates(x, node, used_n, &features, config.cutoff_divisor, rng, scratch);
-    let window = evaluation_window(y, node, used_n, rng);
-    for &row in &node.rows[window.start..window.start + window.n_rows] {
-        let row = row as usize;
-        let target = y[row];
-        for candidate in &mut scratch.candidates {
-            let value = x.value(row, candidate.cut_col);
-            if value == missing_ranks[candidate.cut_col] {
-                candidate.missing_target += target;
-                candidate.missing_sqr_target += target * target;
-                candidate.missing_count += 1;
-            } else if value < candidate.cut_val {
-                candidate.left_target += target;
-                candidate.left_sqr_target += target * target;
-                candidate.left_count += 1;
+    /// Count the ranks of a feature when that takes less work than sorting its rows.
+    fn try_every_cut(&mut self, rows: &[u32], features: Vec<usize>, best: &mut Best) {
+        let sort_work = rows.len() * (rows.len().ilog2() as usize + 1);
+        let mut bins = 0;
+        self.dense.clear();
+        for &cut_col in &features {
+            let cardinality = self.x.cardinality(cut_col);
+            if cardinality <= rows.len() && cardinality * self.tally.bin_width() <= sort_work {
+                self.dense.push(DenseFeature { cut_col, source: &self.x.features[cut_col], offset: bins });
+                bins += cardinality;
             }
         }
-    }
-    let (best, criterion, impurity) = select_best(scratch.candidates.iter().copied(), &window, config);
-    finish_split(y, node, &window, best, criterion, impurity)
-}
-
-fn propose_candidates(x: TrainingData<'_>, node: NodeRows<'_>, used_n: usize, features: &[usize], divisor: f32, rng: &mut StdRng, scratch: &mut SplitScratch) {
-    scratch.candidates.clear();
-    let (keys, candidates) = (&mut scratch.keys, &mut scratch.candidates);
-    propose_cutoffs(x, node, used_n, features, divisor, rng, keys, |cut_col, cut_val| candidates.push(Candidate { cut_col, cut_val, ..Candidate::default() }));
-}
-
-fn histogram_split(
-    x: TrainingData<'_>, y: ArrayView1<'_, f32>, node: NodeRows<'_>, config: &Config, cutoff_offsets: &[usize], missing_ranks: &[u32], rng: &mut StdRng,
-    scratch: &mut SplitScratch) -> Split {
-    let features = sample_features(x.n_features(), config, rng);
-    let window = evaluation_window(y, node, evaluation_rows(node.n_rows, config), rng);
-    let impurity = weighted_loss(0.0, 0.0, 0, window.sum_target, window.sum_sqr_target, window.n_rows, config.split_prior_rows);
-    let mut criterion = impurity;
-    let mut best = None;
-    let total_bins =
-        dense_layout(x, &features, cutoff_offsets, &mut scratch.dense_features, &mut scratch.dense_lookup, |cardinality| cardinality <= window.n_rows);
-    scratch.bin_counts.clear();
-    scratch.bin_targets.clear();
-    scratch.bin_squares.clear();
-    scratch.bin_counts.resize(total_bins, 0);
-    scratch.bin_targets.resize(total_bins, 0.0);
-    scratch.bin_squares.resize(total_bins, 0.0);
-    let (counts, targets, squares) = (&mut scratch.bin_counts, &mut scratch.bin_targets, &mut scratch.bin_squares);
-    fill_dense_bins(x, node, window.start, window.n_rows, &scratch.dense_features, |bin, row| {
-        let target = y[row];
-        counts[bin] += 1;
-        targets[bin] += target;
-        squares[bin] += target * target;
-    });
-    for (position, cut_col) in features.into_iter().enumerate() {
-        let dense = scratch.dense_lookup[position];
-        if dense != usize::MAX {
-            let DenseFeature { cardinality, offset, .. } = scratch.dense_features[dense];
-            let has_missing = missing_ranks[cut_col] != u32::MAX;
-            let observed_cardinality = if has_missing { missing_ranks[cut_col] as usize } else { cardinality };
-            let (missing_target, missing_sqr_target, missing_count) = if has_missing {
-                let bin = offset + observed_cardinality;
-                (scratch.bin_targets[bin], scratch.bin_squares[bin], scratch.bin_counts[bin])
-            } else { (0.0, 0.0, 0) };
-            let (mut left_target, mut left_sqr_target, mut left_count) = (0.0, 0.0, 0);
-            let end = observed_cardinality + usize::from(has_missing);
-            for cut_val in 1..end {
-                if cut_val + 1 < observed_cardinality {
-                    let left_count = scratch.bin_counts[offset + cut_val];
-                    if valid_children(left_count, window.n_rows) {
-                        let left_target = scratch.bin_targets[offset + cut_val];
-                        let left_sqr_target = scratch.bin_squares[offset + cut_val];
-                        score_candidate(
-                            Candidate { left_target, left_sqr_target, left_count, cut_col, cut_val: cut_val as u32, equality: true, ..Candidate::default() },
-                            missing_count > 0 || window.n_rows - left_count >= left_count, &window, config, &mut criterion, &mut best);
-                    }
-                }
-                left_count += scratch.bin_counts[offset + cut_val - 1];
-                left_target += scratch.bin_targets[offset + cut_val - 1];
-                left_sqr_target += scratch.bin_squares[offset + cut_val - 1];
-                if scratch.bin_counts[offset + cut_val] == 0 { continue; }
-                score_candidate(
-                    Candidate { left_target, left_sqr_target, left_count, cut_col, cut_val: cut_val as u32, equality: false, ..Candidate::default() },
-                    missing_count > 0 || window.n_rows - left_count >= left_count, &window, config, &mut criterion, &mut best);
-            }
-            if missing_count > 0 {
-                let (mut left_target, mut left_sqr_target, mut left_count) = (missing_target, missing_sqr_target, missing_count);
-                for cut_val in 1..observed_cardinality {
-                    left_count += scratch.bin_counts[offset + cut_val - 1];
-                    left_target += scratch.bin_targets[offset + cut_val - 1];
-                    left_sqr_target += scratch.bin_squares[offset + cut_val - 1];
-                    if scratch.bin_counts[offset + cut_val] == 0 { continue; }
-                    score_candidate(
-                        Candidate { left_target, left_sqr_target, left_count, cut_col, cut_val: cut_val as u32, equality: false, ..Candidate::default() },
-                        false, &window, config, &mut criterion, &mut best);
-                }
-            }
-            continue;
+        self.tally.clear_bins(bins);
+        for &row in rows {
+            let values = self.x.row(row as usize);
+            for feature in &self.dense { self.tally.bin_row(feature.offset + feature.source.rank(values[feature.source.column]) as usize, row as usize); }
         }
-        ranked_rows(x, node, window.start, window.n_rows, cut_col, &mut scratch.ranked_rows);
-        let missing_rank = missing_ranks[cut_col];
-        let observed_end =
-            if missing_rank == u32::MAX { scratch.ranked_rows.len() } else { scratch.ranked_rows.partition_point(|row| row.value != missing_rank) };
-        let (mut missing_target, mut missing_sqr_target, mut missing_count) = (0.0, 0.0, 0);
-        for row in &scratch.ranked_rows[observed_end..] {
-            let target = y[row.row];
-            missing_target += target;
-            missing_sqr_target += target * target;
-            missing_count += 1;
-        }
-        let (mut left_target, mut left_sqr_target, mut left_count) = (0.0, 0.0, 0);
-        let mut position = 0;
-        while position < observed_end {
-            let value = scratch.ranked_rows[position].value;
-            let (mut equal_target, mut equal_sqr_target, mut equal_count) = (0.0, 0.0, 0);
-            while position < observed_end && scratch.ranked_rows[position].value == value {
-                let target = y[scratch.ranked_rows[position].row];
-                equal_target += target;
-                equal_sqr_target += target * target;
-                equal_count += 1;
-                left_target += target;
-                left_sqr_target += target * target;
-                left_count += 1;
-                position += 1;
-            }
-            let observed_cardinality = if missing_rank == u32::MAX { cutoff_offsets[cut_col + 1] - cutoff_offsets[cut_col] } else { missing_rank as usize };
-            if supported_equality(value, observed_cardinality, equal_count, window.n_rows) {
-                score_candidate(
-                    Candidate { left_target: equal_target, left_sqr_target: equal_sqr_target, left_count: equal_count, cut_col, cut_val: value, equality: true,
-                        ..Candidate::default() }, missing_count > 0 || window.n_rows - equal_count >= equal_count, &window, config, &mut criterion, &mut best);
-            }
-            if position == observed_end { continue; }
-            score_candidate(
-                Candidate { left_target, left_sqr_target, left_count, cut_col, cut_val: scratch.ranked_rows[position].value, equality: false,
-                    ..Candidate::default() }, missing_count > 0 || window.n_rows - left_count >= left_count, &window, config, &mut criterion, &mut best);
-        }
-        if missing_count > 0 {
-            let (mut left_target, mut left_sqr_target, mut left_count) = (missing_target, missing_sqr_target, missing_count);
-            let mut position = 0;
-            while position < observed_end {
-                let value = scratch.ranked_rows[position].value;
-                while position < observed_end && scratch.ranked_rows[position].value == value {
-                    let target = y[scratch.ranked_rows[position].row];
-                    left_target += target;
-                    left_sqr_target += target * target;
-                    left_count += 1;
-                    position += 1;
-                }
-                if position == observed_end { continue; }
-                score_candidate(
-                    Candidate { left_target, left_sqr_target, left_count, cut_col, cut_val: scratch.ranked_rows[position].value, equality: false,
-                        ..Candidate::default() }, false, &window, config, &mut criterion, &mut best);
+        let mut sides = std::mem::take(&mut self.sides);
+        let mut dense = 0;
+        for cut_col in features {
+            let missing_rank = self.x.features[cut_col].missing;
+            if let Some(&DenseFeature { offset, .. }) = self.dense.get(dense).filter(|feature| feature.cut_col == cut_col) {
+                dense += 1;
+                let observed = self.x.cardinality(cut_col).min(missing_rank as usize);
+                let filled = |rank: usize| (self.tally.bin_count(offset + rank) > 0).then_some((rank as u32, Level::Counted(offset + rank)));
+                let missing = (missing_rank != u32::MAX).then(|| filled(observed)).flatten().map(|(_, level)| level);
+                self.sweep(&mut sides, cut_col, || (0..observed).filter_map(filled), missing, true, best);
+            } else {
+                self.sorted.clear();
+                self.sorted.extend(rows.iter().map(|&row| RankedRow { rank: self.x.value(row as usize, cut_col), row: row as usize }));
+                self.sorted.sort_unstable_by_key(|row| row.rank);
+                let (observed, missing) = self.sorted.split_at(self.sorted.partition_point(|row| row.rank != missing_rank));
+                let levels = || observed.chunk_by(|a, b| a.rank == b.rank).map(|rows| (rows[0].rank, Level::Sorted(rows)));
+                self.sweep(&mut sides, cut_col, levels, (!missing.is_empty()).then_some(Level::Sorted(missing)), false, best);
             }
         }
+        self.sides = sides;
     }
-    finish_split(y, node, &window, best, criterion, impurity)
-}
 
-pub(crate) fn sample_features(n_features: usize, config: &Config, rng: &mut StdRng) -> Vec<usize> {
-    let selected = config.max_features.resolve(n_features).min(n_features);
-    rand::seq::index::sample(rng, n_features, selected).into_vec()
-}
-
-#[inline(always)]
-fn score_candidate(
-    mut candidate: Candidate, missing_right: bool, window: &EvaluationWindow, config: &Config, criterion: &mut f32, best: &mut Option<Candidate>) {
-    if !valid_children(candidate.left_count, window.n_rows) { return; }
-    let loss = weighted_loss(
-        candidate.left_target, candidate.left_sqr_target, candidate.left_count, window.sum_target, window.sum_sqr_target, window.n_rows, config.split_prior_rows
-    );
-    if loss > *criterion {
-        *criterion = loss;
-        candidate.missing_right = missing_right;
-        *best = Some(candidate);
-    }
-}
-
-fn consider_candidate(
-    mut candidate: Candidate, missing_target: f32, missing_sqr_target: f32, missing_count: usize, window: &EvaluationWindow, config: &Config,
-    criterion: &mut f32, best: &mut Option<Candidate>) {
-    candidate.missing_right = missing_count > 0 || window.n_rows - candidate.left_count >= candidate.left_count;
-    let mut choices = [(candidate.left_target, candidate.left_sqr_target, candidate.left_count, candidate.missing_right); 2];
-    let n_choices = if missing_count > 0 && !candidate.equality {
-        choices[1] = (candidate.left_target + missing_target, candidate.left_sqr_target + missing_sqr_target, candidate.left_count + missing_count, false);
-        2
-    } else { 1 };
-    for (left_target, left_sqr_target, left_count, missing_right) in choices.into_iter().take(n_choices) {
-        if !valid_children(left_count, window.n_rows) { continue; }
-        let loss = weighted_loss(left_target, left_sqr_target, left_count, window.sum_target, window.sum_sqr_target, window.n_rows, config.split_prior_rows);
-        if loss > *criterion {
-            *criterion = loss;
-            candidate.missing_right = missing_right;
-            *best = Some(candidate);
-        }
-    }
-}
-
-fn select_best(candidates: impl Iterator<Item = Candidate>, window: &EvaluationWindow, config: &Config) -> (Option<Candidate>, f32, f32) {
-    let impurity = weighted_loss(0.0, 0.0, 0, window.sum_target, window.sum_sqr_target, window.n_rows, config.split_prior_rows);
-    let mut criterion = impurity;
-    let mut best = None;
-    for candidate in candidates {
-        consider_candidate(
-            candidate, candidate.missing_target, candidate.missing_sqr_target, candidate.missing_count, window, config, &mut criterion, &mut best);
-    }
-    (best, criterion, impurity)
-}
-
-fn node_mean(y: ArrayView1<'_, f32>, node: NodeRows<'_>) -> f32 {
-    node.rows[node.start..node.start + node.n_rows].iter().map(|&row| y[row as usize]).sum::<f32>() / node.n_rows as f32
-}
-
-fn all_same(y: ArrayView1<'_, f32>, node: NodeRows<'_>, max_samples: usize) -> bool {
-    let end = node.start + node.n_rows.min(max_samples);
-    let first = y[node.rows[node.start] as usize];
-    node.rows[node.start + 1..end].iter().all(|&row| (y[row as usize] - first).abs() <= 1.0e-8 + 1.0e-5 * first.abs())
-}
-
-pub(crate) fn partition(
-    x: TrainingData<'_>, rows: &mut [u32], start: usize, n_rows: usize, cut_col: usize, cut_val: u32, equality: bool, missing_rank: u32, missing_right: bool
-) -> usize {
-    fn split_rows(
-        rows: &mut [u32], start: usize, n_rows: usize, cut_val: u32, equality: bool, missing_rank: u32, missing_right: bool, value_at: impl Fn(u32) -> u32
-    ) -> usize {
-        let mut left = start;
-        let mut right = start + n_rows;
-        while left < right {
-            let value = value_at(rows[left]);
-            if if value == missing_rank { !missing_right } else if equality { value == cut_val } else { value < cut_val } { left += 1; } else {
-                right -= 1;
-                rows.swap(left, right);
+    /// Try each cut between a feature's `levels`, and each level alone, first with any `missing` rows on the right and then on the left.
+    ///
+    /// `counted` and sorted features differ in two ways: which of two equally good cuts wins, and whether to split the missing rows from all the others.
+    fn sweep<'l, I: Iterator<Item = (u32, Level<'l>)>>(
+        &self, Sides { left, equal }: &mut Sides<T::Side>, cut_col: usize, levels: impl Fn() -> I, missing: Option<Level<'l>>, counted: bool, best: &mut Best) {
+        let tally = &self.tally;
+        let missing_rank = self.x.features[cut_col].missing;
+        let observed = self.x.cardinality(cut_col).min(missing_rank as usize);
+        let missing_right = missing.map(|_| true);
+        let set = |side: &mut T::Side, level| {
+            tally.clear(side);
+            match level { Level::Counted(bin) => tally.add_bin(side, bin), Level::Sorted(rows) => tally.fill(side, rows) }
+        };
+        let advance = |left: &mut T::Side, level| match level {
+            Level::Counted(bin) => tally.add_bin(left, bin), Level::Sorted(rows) => { for row in rows { tally.add_row(left, row.row) } }
+        };
+        tally.clear(left);
+        for (rank, level) in levels() {
+            if !counted { best.offer(tally, left, (cut_col, rank), false, missing_right); }
+            if rank > 0 && (rank as usize) + 1 < observed {
+                set(equal, level);
+                best.offer(tally, equal, (cut_col, rank), true, missing_right);
             }
+            if counted { best.offer(tally, left, (cut_col, rank), false, missing_right); }
+            advance(left, level);
         }
-        left - start
-    }
-    let (column, table) = x.source(cut_col);
-    if let Some(data) = x.matrix.as_slice() {
-        let cols = x.matrix.ncols();
-        if table.is_empty() {
-            split_rows(rows, start, n_rows, cut_val, equality, missing_rank, missing_right, |row| data[row as usize * cols + column])
-        } else {
-            split_rows(rows, start, n_rows, cut_val, equality, missing_rank, missing_right, |row| table[data[row as usize * cols + column] as usize])
+        let Some(missing) = missing else { return };
+        if counted { best.offer(tally, left, (cut_col, missing_rank), false, missing_right); }
+        set(left, missing);
+        for (index, (rank, level)) in levels().enumerate() {
+            if rank > 0 && (counted || index > 0) { best.offer(tally, left, (cut_col, rank), false, Some(false)); }
+            advance(left, level);
         }
-    } else if table.is_empty() {
-        split_rows(rows, start, n_rows, cut_val, equality, missing_rank, missing_right, |row| x.matrix[[row as usize, column]])
-    } else {
-        split_rows(rows, start, n_rows, cut_val, equality, missing_rank, missing_right, |row| table[x.matrix[[row as usize, column]] as usize])
     }
-}
-
-fn weighted_loss(left_target: f32, left_sqr_target: f32, left_count: usize, sum_target: f32, sum_sqr_target: f32, total_count: usize, prior_rows: f32) -> f32 {
-    let parent_mean = sum_target / total_count as f32;
-    let mut result = 0.0;
-    if left_count > 0 {
-        result += regularized_loss(left_target, left_sqr_target, left_count, parent_mean, prior_rows) * left_count as f32 / total_count as f32;
-    }
-    let right_count = total_count - left_count;
-    if right_count > 0 {
-        result += regularized_loss(sum_target - left_target, sum_sqr_target - left_sqr_target, right_count, parent_mean, prior_rows) * right_count as f32
-            / total_count as f32;
-    }
-    result
-}
-
-fn regularized_loss(sum_target: f32, sum_sqr_target: f32, n: usize, parent_mean: f32, prior_rows: f32) -> f32 {
-    if prior_rows == 0.0 { return loss(sum_target, sum_sqr_target, n); }
-    let n = n as f32;
-    let mean = sum_target / n;
-    let variance = if n == 1.0 { 0.0 } else { ((sum_sqr_target - sum_target * mean) / (n - 1.0)).max(0.0) };
-    let shrink = prior_rows / (n + prior_rows);
-    let residual = mean - parent_mean;
-    -(variance + shrink * shrink * residual * residual).sqrt()
-}
-
-fn loss(sum_target: f32, sum_sqr_target: f32, n: usize) -> f32 {
-    if n <= 1 { return 0.0; }
-    let variance = ((sum_sqr_target - sum_target * sum_target / n as f32) / (n - 1) as f32).max(0.0);
-    -variance.sqrt()
 }

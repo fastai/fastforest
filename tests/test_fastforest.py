@@ -166,6 +166,8 @@ def test_fit_predict_oob_story(tmp_path):
     assert detrended.predict(future_frame).min() > plain_ceiling + 10 # the linear trend extrapolates where trees cannot
     detrended.save(tmp_path/"detrended.ffm")
     assert np.array_equal(load(tmp_path/"detrended.ffm").predict(future_frame), detrended.predict(future_frame))
+    gaps = ordered_frame.assign(time=ordered_frame.time.where(ordered_frame.index % 10 > 0))
+    assert np.isfinite(FastForest(n_trees=4, seed=42, order="time", detrend=True).fit(gaps, ordered_y).predict(gaps)).all() # rows with no order value
     count_column = list(stat_encoder.encoded_names).index("x2_count")
     level_counts = mixed_frame["x2"].map(mixed_frame["x2"].value_counts()).fillna(0).to_numpy()
     assert (stat_encoder.transform(mixed_frame)[:,count_column] == level_counts).all() # counts are exact, not bucketed
@@ -191,6 +193,8 @@ def test_fit_predict_oob_story(tmp_path):
     missing_signal[:100],missing_target[:100] = np.nan,10
     missing_regression = FastForest(n_trees=8, seed=42, missing_values={0:np.nan}).fit(missing_signal, missing_target)
     assert missing_regression.predict([[np.nan], [500]])[0] > 8 and missing_regression.predict([[np.nan], [500]])[1] < 2
+    not_a_time = pd.DataFrame({"when":[-2**63,1,2,3]*20}) # NumPy's integer for a missing time
+    assert FastForest(n_trees=2, seed=42, missing_values={"when":-2**63}).fit(not_a_time, np.arange(80.)).column_info_[0].had_missing
     novel = mixed[:4].copy()
     novel[:,0] = ["10.5", "301", "NA", "-2"]
     novel[:,1] = ["unseen", "common", "middle", "rare"]

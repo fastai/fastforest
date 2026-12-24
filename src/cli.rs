@@ -16,11 +16,11 @@ enum TaskArg { Regression, Classification }
 struct FitCommand {
     input: PathBuf, #[arg(long)] target: String, #[arg(long)] task: TaskArg, #[arg(short, long)] output: PathBuf, #[arg(long)] n_trees: Option<usize>,
     #[arg(long)] min_node_size: Option<usize>, #[arg(long)] bootstrap_fraction: Option<f32>, #[arg(long)] bootstrap_max: Option<String>,
-    #[arg(long, num_args = 0..=1, default_missing_value = "true")] replacement: Option<bool>, #[arg(long)] max_node_samples: Option<usize>, #[arg(long)]
-    split_prior_rows: Option<f32>, #[arg(long)] class_weight_power: Option<f32>, #[arg(long)] cutoff_divisor: Option<f32>, #[arg(long)] seed: Option<u64>,
-    #[arg(long)] oob: bool, #[arg(long)] random_splitter: bool, #[arg(long)] max_features: Option<String>, #[arg(long)] allow_new_missing: bool,
-    #[arg(long = "missing-value")] missing_values: Vec<String>, #[arg(long = "date-column")] date_columns: Vec<String>, #[arg(long)] order: Option<String>,
-    #[arg(long)] detrend: bool
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")] replacement: Option<bool>, #[arg(long)] max_node_samples: Option<usize>,
+    #[arg(long)] split_prior_rows: Option<f32>, #[arg(long)] class_weight_power: Option<f32>, #[arg(long)] cutoff_divisor: Option<f32>,
+    #[arg(long)] seed: Option<u64>, #[arg(long)] oob: bool, #[arg(long)] random_splitter: bool, #[arg(long)] max_features: Option<String>,
+    #[arg(long)] allow_new_missing: bool, #[arg(long = "missing-value")] missing_values: Vec<String>, #[arg(long = "date-column")] date_columns: Vec<String>,
+    #[arg(long)] order: Option<String>, #[arg(long)] detrend: bool
 }
 
 #[derive(Debug, Parser)]
@@ -87,23 +87,24 @@ fn fit_options(command: FitCommand) -> Result<(PathBuf, PathBuf, FileFitOptions)
     let mut options = FileFitOptions::for_task(task);
     options.target = command.target;
     options.n_trees = command.n_trees;
-    if let Some(value) = command.min_node_size { options.min_node_size = value }
-    options.bootstrap_fraction = command.bootstrap_fraction;
-    if let Some(value) = command.bootstrap_max.as_deref() { options.bootstrap_max = parse_bootstrap_max(value)? }
     options.replacement = command.replacement;
-    if let Some(value) = command.max_node_samples { options.max_node_samples = value }
-    if let Some(value) = command.split_prior_rows { options.split_prior_rows = value }
-    if let Some(value) = command.class_weight_power { options.class_weight_power = value }
-    if let Some(value) = command.cutoff_divisor { options.cutoff_divisor = value }
-    options.seed = command.seed;
-    options.oob = command.oob;
-    options.random_splitter = command.random_splitter;
-    if let Some(value) = command.max_features.as_deref() { options.max_features = parse_max_features(value)? }
     options.allow_new_missing = command.allow_new_missing;
     options.missing_values = missing_values;
     options.date_columns = date_columns;
     options.order = command.order;
     options.detrend = command.detrend;
+    let config = &mut options.config;
+    if let Some(value) = command.min_node_size { config.min_node_size = value }
+    config.bootstrap_fraction = command.bootstrap_fraction;
+    if let Some(value) = command.bootstrap_max.as_deref() { config.bootstrap_max = parse_bootstrap_max(value)? }
+    if let Some(value) = command.max_node_samples { config.max_node_samples = value }
+    if let Some(value) = command.split_prior_rows { config.split_prior_rows = value }
+    if let Some(value) = command.class_weight_power { config.class_weight_power = value }
+    if let Some(value) = command.cutoff_divisor { config.cutoff_divisor = value }
+    config.seed = command.seed;
+    config.oob = command.oob;
+    config.random_splitter = command.random_splitter;
+    if let Some(value) = command.max_features.as_deref() { config.max_features = parse_max_features(value)? }
     Ok((command.input, command.output, options))
 }
 

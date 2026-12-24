@@ -3,11 +3,10 @@ use std::io::{Read, Write};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
-use tempfile::NamedTempFile;
 
 use crate::{ClassifierForest, Encoder, Forest, ForestError};
 
-const MAGIC: &[u8; 8] = b"FFM\0\x08\0\0\0";
+const MAGIC: &[u8; 8] = b"FFM\0\x09\0\0\0";
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct SavedValue { pub kind: u8, pub value: String }
@@ -46,12 +45,12 @@ impl SavedModel {
         let (encoder, metadata) = match self {
             Self::Regression { encoder, forest, metadata } => {
                 encoder.validate_loaded()?;
-                forest.validate_loaded(encoder.encoded_to_raw().len())?;
+                forest.validate_loaded(encoder.n_features())?;
                 (encoder, metadata)
             }
             Self::Classification { encoder, forest, metadata, classes } => {
                 encoder.validate_loaded()?;
-                forest.validate_loaded(encoder.encoded_to_raw().len())?;
+                forest.validate_loaded(encoder.n_features())?;
                 if classes.len() != forest.n_classes() { return Err(ForestError::new("saved classifier class dimensions are inconsistent")); }
                 classes.iter().try_for_each(SavedValue::validate)?;
                 (encoder, metadata)
@@ -93,7 +92,12 @@ impl SavedModel {
         let path = path.as_ref();
         let parent = path.parent().unwrap_or_else(|| Path::new("."));
         let bytes = self.to_bytes()?;
-        let mut temporary = NamedTempFile::new_in(parent).map_err(|error| ForestError::new(format!("could not create model file: {error}")))?;
+        // `NamedTempFile` would make the saved model private.
+        let mut temporary = tempfile::Builder::new().make_in(parent, |path| File::create_new(path))
+            .map_err(|error| ForestError::new(format!("could not create model file: {error}")))?;
+        if let Ok(existing) = std::fs::metadata(path) {
+            temporary.as_file().set_permissions(existing.permissions()).map_err(|error| ForestError::new(format!("could not create model file: {error}")))?;
+        }
         temporary.write_all(&bytes).and_then(|_| temporary.as_file_mut().sync_all())
             .map_err(|error| ForestError::new(format!("could not write model: {error}")))?;
         temporary.persist(path).map_err(|error| ForestError::new(format!("could not save {:?}: {}", path, error.error)))?;

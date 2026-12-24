@@ -41,30 +41,27 @@ _sgemm_url = "https://archive.ics.uci.edu/static/public/440/sgemm%2Bgpu%2Bkernel
 _diabetes_url = "https://archive.ics.uci.edu/static/public/296/diabetes%2B130-us%2Bhospitals%2Bfor%2Byears%2B1999-2008.zip"
 _beyond_metadata = "https://raw.githubusercontent.com/autogluon/tabarena/main/packages/tabarena/src/tabarena/benchmark/task/metadata/sources/data/BeyondArena_tasks_metadata.csv"
 
-def beyond_manifest(path, include_text=False):
-    "Load one canonical split per BeyondArena dataset."
+def _cached_file(url, path):
+    "Download `url` to `path` on the first request and return the cached path."
     path = Path(path)
     if not path.exists():
         path.parent.mkdir(parents=True, exist_ok=True)
-        urllib.request.urlretrieve(_beyond_metadata, path)
-    tasks = pd.read_csv(path)
-    tasks = tasks[(tasks.repeat == 0)&(tasks.fold == 0)].copy()
-    if not include_text: tasks = tasks[~tasks.has_text]
+        urllib.request.urlretrieve(url, path)
+    return path
+
+def beyond_manifest(path, include_text=False):
+    "Load the canonical BeyondArena split (repeat 0, fold 0) for each dataset, excluding semantic text by default."
+    tasks = pd.read_csv(_cached_file(_beyond_metadata, path))
+    keep = (tasks.repeat == 0)&(tasks.fold == 0)
+    if not include_text: keep &= ~tasks.has_text
+    tasks = tasks[keep].reset_index(drop=True)
     tasks["dataset"] = tasks.tabarena_task_name
     tasks["source_group"] = tasks.dataset_name
     tasks["task"] = np.where(tasks.is_classification, "classification", "regression")
     tasks["rows"],tasks["features"] = tasks.num_instances,tasks.num_features
     tasks["uuid"] = tasks.data_foundry_uri.str.rsplit("/", n=1).str[-1]
     tasks["collection"] = "beyondarena"
-    return tasks.reset_index(drop=True)
-
-def _cached_zip(url, data_home, name):
-    "Download and cache a zip archive."
-    path = Path(data_home)/name
-    if not path.exists():
-        path.parent.mkdir(parents=True, exist_ok=True)
-        urllib.request.urlretrieve(url, path)
-    return path
+    return tasks
 
 def _zip_member(archive, suffix):
     "Find a zip member by its case-insensitive filename suffix."
@@ -77,18 +74,14 @@ def load_sgemm(data_home):
     cache_dir = Path(data_home)/"sgemm_gpu"
     csv_path = cache_dir/"sgemm_product.csv"
     if not csv_path.exists():
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        zip_path = cache_dir/"sgemm.zip"
-        urllib.request.urlretrieve(_sgemm_url, zip_path)
-        with zipfile.ZipFile(zip_path) as archive,archive.open("sgemm_product.csv") as src,open(csv_path, "wb") as dst:
-            dst.write(src.read())
-        zip_path.unlink()
+        with urllib.request.urlopen(_sgemm_url) as source, zipfile.ZipFile(io.BytesIO(source.read())) as archive:
+            archive.extract(csv_path.name, cache_dir)
     data = np.loadtxt(csv_path, delimiter=",", skiprows=1, dtype=np.float32)
     return data[:,:14],np.log1p(data[:,14:].mean(axis=1))
 
 def load_diabetes(data_home):
     "Load the UCI Diabetes 130-US Hospitals data as mixed raw columns."
-    with zipfile.ZipFile(_cached_zip(_diabetes_url, data_home, "diabetes-130.zip")) as archive:
+    with zipfile.ZipFile(_cached_file(_diabetes_url, Path(data_home)/"diabetes-130.zip")) as archive:
         with archive.open(_zip_member(archive, "diabetic_data.csv")) as src: data = pd.read_csv(src, dtype=str, keep_default_na=False)
     y = data.pop("time_in_hospital").astype(np.float32).to_numpy()
     X = data.drop(columns=["encounter_id", "patient_nbr", "readmitted"])

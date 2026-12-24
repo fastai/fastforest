@@ -1,74 +1,85 @@
+use ndarray::ArrayView2;
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
+use rayon::prelude::*;
 
-use crate::{Config, ForestError};
+use crate::forest::{oob_rows, sample_rows, validate_fits};
+use crate::projection::TrainingData;
+use crate::{Config, Encoder, ForestError};
 
-pub(crate) fn tree_seeds(config: &Config) -> Vec<u64> {
-    let mut rng = StdRng::seed_from_u64(config.seed.unwrap_or_else(rand::random));
-    (0..config.n_trees).map(|_| rng.random()).collect()
+/// A tree that reads training ranks, until its cutoffs become native values.
+pub(crate) trait TrainingTree: Send + Sync + Sized {
+    type Native: Send;
+    fn add_prediction(&self, x: TrainingData<'_>, row: usize, output: &mut [f32]);
+    fn into_native(self, x: TrainingData<'_>) -> Self::Native;
 }
 
-pub(crate) fn add_importance(total: &mut [f32], importance: &[f32]) { total.iter_mut().zip(importance).for_each(|(total, value)| *total += value); }
+/// Mean predictions for the rows at `indices` by the trees that didn't train on them, and how many trees that was.
+#[derive(Clone, Debug)]
+pub(crate) struct Oob { pub values: Vec<f32>, pub counts: Vec<u32>, pub indices: Vec<usize> }
 
-pub(crate) fn normalize_importance(importance: &mut [f32]) {
-    let sum = importance.iter().sum::<f32>();
-    if sum > 0.0 { importance.iter_mut().for_each(|value| *value /= sum) }
+impl Oob {
+    /// Pool two forests' predictions for the same rows.
+    pub(crate) fn combined(&self, other: &Self) -> Self {
+        let counts: Vec<_> = self.counts.iter().zip(&other.counts).map(|(a, b)| a + b).collect();
+        let outputs = self.values.len() / counts.len();
+        let share = |oob: &Self, index: usize| {
+            let count = oob.counts[index / outputs];
+            if count == 0 { 0.0 } else { oob.values[index] * count as f32 }
+        };
+        let values = (0..self.values.len()).map(|index| {
+            let count = counts[index / outputs];
+            if count == 0 { f32::NAN } else { (share(self, index) + share(other, index)) / count as f32 }
+        }).collect();
+        Self { values, counts, indices: self.indices.clone() }
+    }
+}
+
+pub(crate) struct FittedTrees<T> { pub trees: Vec<T>, pub importances: Vec<f32>, pub oob: Option<Oob> }
+
+/// Fit one ensemble per configuration to `x`, the ranks that `encoder` produced from its training rows. `grow` returns a tree and the gain of each feature.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn fit_trees<T: TrainingTree>(
+    x: ArrayView2<'_, u32>, encoder: &Encoder, n_targets: usize, outputs: usize, configs: &[Config], oob_sample: Option<usize>, tracking: Option<&[usize]>,
+    grow: impl Fn(TrainingData<'_>, &mut [u32], &Config, &mut StdRng) -> (T, Vec<f32>) + Sync) -> Result<Vec<FittedTrees<T::Native>>, ForestError> {
+    let x = x.as_standard_layout();
+    let x = encoder.training_data(x.view(), n_targets)?;
+    validate_fits(configs, oob_sample, tracking, x.n_rows)?;
+    Ok(configs.par_iter().map(|config| {
+        let max_rows = config.bootstrap_max.map(|max| max.saturating_mul(outputs.saturating_sub(1).max(1)));
+        let config = &Config { bootstrap_max: max_rows, ..config.clone() };
+        let mut rng = StdRng::seed_from_u64(config.seed.unwrap_or_else(rand::random));
+        let seeds: Vec<u64> = (0..config.n_trees).map(|_| rng.random()).collect();
+        let grown: Vec<_> = seeds.into_par_iter().map(|seed| {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let mut rows = sample_rows(x.n_rows, config, &mut rng);
+            let mut in_bag = vec![false; if config.oob { x.n_rows } else { 0 }];
+            if config.oob { for &row in &rows { in_bag[row as usize] = true; } }
+            (grow(x, &mut rows, config, &mut rng), in_bag)
+        }).collect();
+        let oob = tracking.map(<[usize]>::to_vec).or_else(|| oob_rows(x.n_rows, config, oob_sample)).map(|indices| {
+            let (mut values, mut counts) = (vec![0.0; indices.len() * outputs], vec![0; indices.len()]);
+            for ((tree, _), in_bag) in &grown {
+                for ((&row, output), count) in indices.iter().zip(values.chunks_exact_mut(outputs)).zip(&mut counts) {
+                    if in_bag[row] { continue; }
+                    tree.add_prediction(x, row, output);
+                    *count += 1;
+                }
+            }
+            for (output, &count) in values.chunks_exact_mut(outputs).zip(&counts) {
+                for value in output { *value = if count == 0 { f32::NAN } else { *value / count as f32 }; }
+            }
+            Oob { values, counts, indices }
+        });
+        let mut importances = vec![0.0; x.features.len()];
+        for ((_, gains), _) in &grown { for (total, gain) in importances.iter_mut().zip(gains) { *total += gain; } }
+        let total = importances.iter().sum::<f32>();
+        if total > 0.0 { for value in &mut importances { *value /= total; } }
+        FittedTrees { trees: grown.into_iter().map(|((tree, _), _)| tree.into_native(x)).collect(), importances, oob }
+    }).collect())
 }
 
 pub(crate) fn combined_importance(left: &[f32], right: &[f32], left_trees: usize, right_trees: usize) -> Vec<f32> {
     let total = (left_trees + right_trees) as f32;
     left.iter().zip(right).map(|(left, right)| (left * left_trees as f32 + right * right_trees as f32) / total).collect()
-}
-
-pub(crate) fn normalize_oob(values: &mut [f32], counts: &[u32], outputs: usize) {
-    for (row, &count) in values.chunks_exact_mut(outputs).zip(counts) {
-        if count == 0 { row.fill(f32::NAN) } else { row.iter_mut().for_each(|value| *value /= count as f32) }
-    }
-}
-
-pub(crate) type BuiltTree<T> = (T, Option<Vec<bool>>, Vec<f32>);
-pub(crate) type AssembledForest<T> = (Vec<T>, Vec<f32>, Option<Vec<f32>>, Option<Vec<u32>>, Option<Vec<usize>>);
-
-pub(crate) fn assemble_forest<T, N>(
-    built: Vec<BuiltTree<T>>, n_features: usize, outputs: usize, oob_indices: Option<Vec<usize>>, track_oob: bool,
-    mut add_oob: impl FnMut(&T, usize, &mut [f32]), mut into_native: impl FnMut(T) -> N) -> AssembledForest<N> {
-    let mut trees = Vec::with_capacity(built.len());
-    let mut values = oob_indices.as_ref().map(|indices| vec![0.0; indices.len() * outputs]);
-    let mut counts = oob_indices.as_ref().map(|indices| vec![0; indices.len()]);
-    let mut importance = vec![0.0; n_features];
-    for (tree, in_bag, tree_importance) in built {
-        add_importance(&mut importance, &tree_importance);
-        if track_oob {
-            let in_bag = in_bag.as_ref().unwrap();
-            for (output_idx, &row_idx) in oob_indices.as_ref().unwrap().iter().enumerate() {
-                if in_bag[row_idx] { continue; }
-                add_oob(&tree, row_idx, &mut values.as_mut().unwrap()[output_idx * outputs..(output_idx + 1) * outputs]);
-                counts.as_mut().unwrap()[output_idx] += 1;
-            }
-        }
-        trees.push(into_native(tree));
-    }
-    normalize_importance(&mut importance);
-    if let (Some(values), Some(counts)) = (&mut values, &counts) { normalize_oob(values, counts, outputs) }
-    (trees, importance, values, counts, oob_indices)
-}
-
-pub(crate) fn combined_oob(
-    left: Option<(&[f32], &[u32])>, right: Option<(&[f32], &[u32])>, outputs: usize) -> Result<(Option<Vec<f32>>, Option<Vec<u32>>), ForestError> {
-    match (left, right) {
-        (Some((left, left_counts)), Some((right, right_counts))) => {
-            let counts: Vec<_> = left_counts.iter().zip(right_counts).map(|(a, b)| a + b).collect();
-            let values = left.chunks_exact(outputs).zip(left_counts).zip(right.chunks_exact(outputs).zip(right_counts)).zip(&counts)
-                .flat_map(|(((left, &lc), (right, &rc)), &count)| {
-                    (0..outputs).map(move |output| {
-                        if count == 0 { f32::NAN } else {
-                            (if lc == 0 { 0.0 } else { left[output] * lc as f32 } + if rc == 0 { 0.0 } else { right[output] * rc as f32 }) / count as f32
-                        }
-                    })
-                }).collect();
-            Ok((Some(values), Some(counts)))
-        }
-        (None, None) => Ok((None, None)),
-        _ => Err(ForestError::new("forests have incompatible OOB results")),
-    }
 }

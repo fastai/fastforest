@@ -157,14 +157,14 @@ def forest_suite(model, levels=None):
 def advisor_features(data, categorical=False, task=None, sweep_labels=None, params=None):
     "Build advisor inputs from one row per screened forest configuration."
     import pandas as pd
-    data = data.copy()
+    data = data.copy(deep=False)
     tasks = set(data.task)
     if task is None:
         if len(tasks) != 1: raise ValueError("task is required when advisor rows contain multiple tasks")
         task, = tasks
     if task not in ("regression", "classification") or tasks != {task}: raise ValueError(f"invalid advisor task {task!r}")
     if "n_rows" not in data: data["n_rows"] = data.rows
-    for name in ("n_missing_cols", "n_observed_missing_cols", "n_date_cols", "n_grouped_cols"):
+    for name in ("n_observed_missing_cols", "n_date_cols"):
         if name not in data: data[name] = 0
     measures = ["screen_oob_loss", "screen_train_loss", "screen_nodes_mean", "screen_depth_mean"]
     defaults = data.loc[data.label == "defaults", ["dataset", *measures]].set_index("dataset")
@@ -290,8 +290,8 @@ def screen(model, X, y, configs=None, trees=8, seed=None):
     native_configs = [sweep.config(i, pool) for i in range(len(configs))]
     oob_rows = min(len(target), 40_000*pool.outputs)
     started = perf_counter()
-    if task == "classification": forests = _ClassifierForest.fit_batch(encoded, target, len(pool.classes), encoder._native, native_configs, oob_rows)
-    else: forests = _Forest.fit_batch(encoded, target, encoder._native, native_configs, oob_rows)
+    if task == "classification": forests = _ClassifierForest.fit(encoded, target, len(pool.classes), encoder._native, native_configs, oob_rows=oob_rows)
+    else: forests = _Forest.fit(encoded, target, encoder._native, native_configs, oob_rows=oob_rows)
     batch_seconds = perf_counter()-started
 
     def result(config, forest):
@@ -340,7 +340,7 @@ def validate(model, X_train, y_train, X_valid, y_valid, configs=None, seed=None,
         for index in indices_in_group:
             native_config = sweep.config(index, pool)
             started = perf_counter()
-            forest = pool.fit(native_config)
+            forest = pool.fit([native_config])[0]
             native_fit_seconds = perf_counter()-started
             batch_seconds += native_fit_seconds
             started = perf_counter()
