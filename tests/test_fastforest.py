@@ -7,7 +7,7 @@ from fastforest import FastForest,FastForestClassifier,feature_dependence,featur
 from fastforest.auto import AutoForest,AutoForestClassifier
 from fastforest._core import _sample_indices
 from fastforest.preprocessing import _Encoder
-from fastforest.tools import advisor_features,forest_suite,screen,sweep_rows,validate
+from fastforest.tools import forest_suite,screen,validate
 
 def test_signed_zero_and_new_missing_preprocessing(tmp_path):
     X = np.array([[0.], [-0.], [1.], [-1.]], dtype=np.float32)
@@ -28,7 +28,10 @@ def test_signed_zero_and_new_missing_preprocessing(tmp_path):
     assert restored.allow_new_missing and np.array_equal(restored.predict(missing), permissive.predict(missing))
     assert np.array_equal(restored.explain(missing).prediction, restored.predict(missing))
     assert restored.partial_dependence(missing.assign(number=np.nan), "label").grids[0].tolist() == ["001"]
-    assert feature_relations(missing.assign(number=np.nan, other=np.nan)).correlation[0,2] == 0
+    empty_rel = feature_relations(missing.assign(number=np.nan, other=np.nan))
+    assert np.isnan(empty_rel.correlation[0,2]) and empty_rel.counts[0,2] == 0
+    chunked = pd.DataFrame({"s":pd.Series(pd.arrays.ArrowExtensionArray(pa.chunked_array([["a","b"], ["c","d"]]))), "n":[1.,2.,3.,4.]})
+    assert np.isfinite(FastForest(n_trees=2, seed=42).fit(chunked, X[:,0]).predict(chunked)).all()
 
 def test_fit_predict_oob_story(tmp_path):
     rng = np.random.default_rng(42)
@@ -44,11 +47,12 @@ def test_fit_predict_oob_story(tmp_path):
     assert np.mean((predictions-y)**2) < baseline_mse*0.3
     assert model.n_features_in_ == X.shape[1]
     assert model.get_params()["cutoff_divisor"] == 10
-    assert model.get_params()["max_features"] == .9
+    assert model.get_params()["max_features"] == "capped_sqrt"
     assert model.get_params()["split_prior_rows"] == 3
-    assert FastForest().max_node_samples == 320
-    assert FastForestClassifier().class_weight_power == .75
-    assert FastForest().min_node_size == 8 and FastForest().max_features == .9
+    assert FastForest().max_node_samples == 320 and FastForest().max_cuts == 31
+    assert FastForestClassifier().class_weight_power == .75 and FastForestClassifier().max_labels == 8
+    assert FastForestClassifier().multilabel_split == "entropy_unweighted" and FastForestClassifier().max_cuts == 31
+    assert FastForest().min_node_size == 8 and FastForest().max_features == "capped_sqrt"
     assert FastForest().target_statistics and FastForest().min_rows_per_level == 20 and np.isclose(FastForest().min_stat_agreement, .75)
     assert model.oob_prediction_.shape == y.shape
     assert model.oob_counts_.shape == y.shape
@@ -77,6 +81,7 @@ def test_fit_predict_oob_story(tmp_path):
     assert np.isclose(split_importance.values.sum(), 1)
     importance = model.feature_importance(X, y, n_repeats=2, n_samples=None)
     assert importance.sorted().names[0] == "x0"
+    assert model.feature_importance(X, method="prediction", n_repeats=2, n_samples=100).sorted().names[0] == "x0"
     assert model.drop_column_importance(X, y, features=["x0"]).values[0] > 0
 
     pdp = model.partial_dependence(X, "x0", grid_points=8, n_samples=100)
@@ -87,10 +92,25 @@ def test_fit_predict_oob_story(tmp_path):
     assert categorical.grids[0].tolist() == ["x0", "x1"] and categorical.individual.shape == (50, 2)
     surface = model.partial_dependence(X, ["x0", "x1"], grid_points=5, n_samples=50)
     assert surface.average.shape == (5, 5) and surface.individual is None
+    with pytest.raises(ValueError, match="only supported for classification"): model.partial_dependence(X, "x0", target="x0")
 
     related = np.column_stack([X[:200, :3], X[:200, 0]])
     relations = feature_relations(related, ["signal", "other", "weak", "signal_copy"])
-    assert ("signal", "signal_copy") in relations.groups(threshold=0.01)
+    assert ("signal", "signal_copy") in relations.groups(threshold=0.01) and (relations.counts == 200).all()
+    # Shared missingness must not manufacture spurious positive Spearman correlation; pairwise counts are exposed.
+    shared_a = np.concatenate([np.full(80, np.nan), np.arange(20, dtype=np.float64)])
+    shared_b = np.concatenate([np.full(80, np.nan), np.arange(19, -1, -1, dtype=np.float64)])
+    partial = np.concatenate([np.arange(90, dtype=np.float64), np.full(10, np.nan)])
+    shared_df = pd.DataFrame(dict(a=shared_a, b=shared_b, complete=np.arange(100, dtype=np.float64),
+        partial=partial, cat=pd.Categorical([None if i < 10 else f"c{i%3}" for i in range(100)]),
+        flag=np.arange(100)%2 == 0, all_null=pd.Series([None]*100, dtype=object)))
+    shared_rel = feature_relations(shared_df)
+    assert shared_rel.correlation[0,1] < -.99 and shared_rel.counts[0,1] == 20 and shared_rel.counts[0,2] == 20
+    assert shared_rel.correlation[0,3] > .99 and shared_rel.counts[0,3] == 10 and shared_rel.counts[2,4] == 90
+    assert shared_rel.counts[2,5] == 100 and shared_rel.counts[0,6] == 0
+    assert np.isnan(shared_rel.correlation[0,6]) and shared_rel.correlation[6,6] == 1. and len(shared_rel.groups()) >= 1
+    sv_tbl = pa.table(dict(sv=pa.array([None if i < 10 else f"s{i%4}" for i in range(100)], type=pa.string_view()), n=np.arange(100, dtype=np.float64)))
+    assert feature_relations(sv_tbl).counts[0,1] == 90
     related = pd.DataFrame(related, columns=['signal', 'other', 'weak', 'signal_copy'])
     related.loc[::10, 'signal'] = np.nan
     dependence = feature_dependence(related.assign(empty=np.nan), n_samples=None, n_trees=5)
@@ -204,6 +224,7 @@ def test_fit_predict_oob_story(tmp_path):
     restored = load(tmp_path/"mixed.ffm")
     assert np.array_equal(restored.predict(novel), mixed_model.predict(novel))
     assert restored.feature_names_in_ == mixed_model.feature_names_in_ and restored.oob_prediction_ is None
+    assert restored.max_features == "capped_sqrt"
     mixed_frame.iloc[:25].to_csv(tmp_path/"mixed.csv", index=False)
     restored.predict_file(tmp_path/"mixed.csv", tmp_path/"mixed-predictions.csv", batch_size=7)
     assert np.allclose(pd.read_csv(tmp_path/"mixed-predictions.csv").prediction, mixed_model.predict(mixed_frame.iloc[:25]))
@@ -272,8 +293,8 @@ def test_bounded_pool_defaults_story(tmp_path):
     X = rng.random((8_000, 6), dtype=np.float32)
     y = 5*X[:,0] - 3*X[:,1] + X[:,5]
     model = FastForest(n_trees=8, min_node_size=16, seed=42).fit(X, y)
-    assert model.max_features == .9
-    assert np.isfinite(model.predict(X[:10])).all()
+    assert model.max_features == "capped_sqrt"
+    assert np.array_equal(model.predict(X[:10]), FastForest(n_trees=8, min_node_size=16, max_features=.9, seed=42).fit(X, y).predict(X[:10]))
 
     fixed = FastForest(n_trees=8, min_node_size=16, max_features="sqrt", seed=42).fit(X, y)
     assert fixed.get_params()["max_features"] == "sqrt"
@@ -306,7 +327,10 @@ def test_bounded_pool_defaults_story(tmp_path):
 
     large_X = rng.random((10_000, 2), dtype=np.float32)
     bounded = FastForest(n_trees=2, bootstrap_max=100, seed=42, oob=True).fit(large_X, large_X[:,0])
-    assert bounded.column_info_[0].cardinality == 126 # ceil(.63 * 2 trees * 100 rows)
+    assert bounded.column_info_[0].cardinality == 126 and not len(bounded._encoder.columns[0].values) # ceil(.63*2*100); raw floats dropped without stats
+    bounded.save(tmp_path/"bounded.ffm")
+    restored_bounded = load(tmp_path/"bounded.ffm")
+    assert restored_bounded.column_info_[0].cardinality == 126 and np.array_equal(restored_bounded.predict(large_X[:20]), bounded.predict(large_X[:20]))
     assert len(bounded.oob_indices_) == len(bounded.oob_counts_) == 100
     assert len(np.unique(bounded.oob_indices_)) == 100 and bounded.oob_indices_.max() < len(large_X)
     untracked = FastForest(n_trees=2, bootstrap_max=100, seed=42).fit(large_X, large_X[:,0])
@@ -314,14 +338,19 @@ def test_bounded_pool_defaults_story(tmp_path):
     trend = FastForest(n_trees=4, seed=42, bootstrap_max=100, order=0, detrend=True, oob=True).fit(large_X, large_X[:,0])
     observed = trend.oob_counts_ > 0
     assert np.allclose(trend.oob_prediction_[observed], large_X[trend.oob_indices_[observed],0], atol=1e-5)
-    assert screen(trend, large_X, large_X[:,0], forest_suite(trend, {})).results[0].oob_loss < 1e-10
+    screened = screen(trend, large_X, large_X[:,0], forest_suite(trend, {})).results[0]
+    assert screened.oob_loss < 1e-10 and screened.train_loss < 1e-10
 
     sized = AutoForest(bootstrap_max=100, seed=42).fit(X[:600], y[:600])
     assert 32 <= sized.n_trees_ <= 64 and sized.tree_history_ == () and sized.oob_prediction_ is None and sized.min_improvement == .01
+    assert list(sized.sizing_["feature_losses"]) == [1.]
     sized_stat = AutoForest(bootstrap_max=100, seed=42, target_statistics=True, min_rows_per_level=1).fit(categorical, y[:600])
     assert np.isfinite(sized_stat.predict(categorical[:10])).all()
-    leveled = 3.*(np.arange(600)%10)+X[:600,1]
-    screened = AutoForest(bootstrap_max=2000, seed=42, min_rows_per_level=1).fit(categorical, leveled)
+    leveled_small = 3.*(np.arange(600)%10)+X[:600,1]
+    assert AutoForest(bootstrap_max=2000, seed=42, min_rows_per_level=1).fit(categorical, leveled_small).sizing_["active"] is False
+    big_cat = np.column_stack([np.arange(2_500)%10, X[:2_500,1]])
+    leveled = 3.*(np.arange(2_500)%10)+X[:2_500,1]
+    screened = AutoForest(bootstrap_max=2000, seed=42, min_rows_per_level=1).fit(big_cat, leveled)
     assert screened.sizing_["active"] is True and screened.sizing_["threshold"] == 3600
     assert len(screened.sizing_["stats_losses"]) == 2 and screened.sizing_["bootstrap_losses"] == {}
     assert screened.target_statistics is True
@@ -334,22 +363,9 @@ def test_bounded_pool_defaults_story(tmp_path):
     perfect = AutoForest(seed=42, order="time", bootstrap_max=100, autogrow=True).fit(table, np.ones(600))
     assert perfect.n_trees_ == perfect.tree_batch_size
     labels = np.where(y[:600]>np.median(y[:600]), "high", "low")
-    auto_classifier = AutoForestClassifier(autogrow=True, tree_batch_size=8, max_trees=16, min_improvement=.99, seed=42).fit(X[:600], labels)
+    auto_classifier = AutoForestClassifier(autogrow=True, tree_batch_size=8, max_trees=16, min_improvement=.99, bootstrap_max=100, seed=42).fit(X[:600], labels)
     assert auto_classifier.n_trees_ == 8 and auto_classifier.predict_proba(X[:4]).shape == (4,2)
-
-def test_advisor_features():
-    model = FastForest(seed=42)
-    suite = forest_suite(model)[:8]
-    X = np.random.default_rng(42).random((200, 3))
-    rows,expected = [],[]
-    for name,y in (("sum", X[:,0]+X[:,1]), ("difference", 10*(X[:,1]-X[:,2]))):
-        report = screen(model, X[:150], y[:150], suite)
-        valid = validate(model, X[:150], y[:150], X[150:], y[150:], suite, trees=4)
-        rows.extend(sweep_rows(suite, report, valid, dict(dataset=name, rows=len(X))))
-        expected.append(report.results[-1].oob_loss/report.results[0].oob_loss)
-    features = advisor_features(pd.DataFrame(rows), sweep_labels=[label for label,_,_ in reversed(suite)])
-    assert np.allclose(features.hparam_rel_oob1, np.repeat(expected, len(suite)))
-    assert (features.hparam_rel_oob8 == 1).all()
+    assert list(auto_classifier.sizing_["feature_losses"]) == [.8, 1.]
 
 def test_multiclass_prediction_oob_and_analysis_story(tmp_path):
     rng = np.random.default_rng(42)
@@ -382,7 +398,17 @@ def test_multiclass_prediction_oob_and_analysis_story(tmp_path):
     assert np.allclose(pd.read_csv(tmp_path/"class-probabilities.csv"), probabilities[:25], atol=1e-6)
     assert np.isclose(model.feature_importances_.sum(), 1)
     assert model.feature_importance(X, y, n_repeats=1, n_samples=300).values[:4].max() > 0
+    for bad_X,bad_y in ((X, y), (X[class_id < 2], class_id[class_id < 2])):
+        with pytest.raises(ValueError, match="binary or multi-label"):
+            model.feature_importance(bad_X, bad_y, n_repeats=1, n_samples=100, metric="average_precision")
+    bin_str = np.where(class_id[:60] == 0, "a", "b")
+    with pytest.raises(ValueError, match="binary or multi-label"):
+        FastForestClassifier(n_trees=4, seed=42).fit(X[:60], bin_str).feature_importance(X[:60], bin_str, n_repeats=1, metric="average_precision")
     assert model.drop_column_importance(X, y, features=["x0"]).values[0] > 0
+    mc_pdp = model.partial_dependence(X, "x0", target="canopy", grid_points=6, n_samples=80)
+    assert mc_pdp.average.shape == (6,) and mc_pdp.average[-1] > mc_pdp.average[0] and np.all((mc_pdp.average >= 0) & (mc_pdp.average <= 1))
+    assert model.feature_importance(X, y, n_repeats=1, n_samples=200, metric="average_precision", target="canopy").values[:2].max() > 0
+    with pytest.raises(ValueError, match="target is required"): model.partial_dependence(X, "x0", grid_points=4, n_samples=40)
     again = FastForestClassifier(n_trees=32, min_node_size=6, max_node_samples=120, seed=42, oob=True, max_features=.75).fit(X, y)
     assert np.array_equal(probabilities, again.predict_proba(X))
 
@@ -410,6 +436,7 @@ def test_multiclass_prediction_oob_and_analysis_story(tmp_path):
     assert bundled.feature_importances_.shape == (3,) and np.mean(bundled.predict(grouped_X) == grouped_y) > .99
     assert bundled._encoder.display(grouped_X[:3])[:,-1].tolist() == ["x2", "x3", "x4"]
     assert bundled.drop_column_importance(grouped_X, grouped_y).values.shape == (3,)
+    assert bundled.partial_dependence(grouped_X, "x", target="red", n_samples=60).grids[0].tolist() == ["(none)", "x2", "x3", "x4"]
     bundled_regression = FastForest(n_trees=8, seed=42).fit(grouped_X, category.astype(np.float32))
     assert bundled_regression.partial_dependence(grouped_X, "x").grids[0].tolist() == ["(none)", "x2", "x3", "x4"]
     bundled.save(tmp_path/"bundled.ffm")
@@ -429,7 +456,123 @@ def test_multiclass_prediction_oob_and_analysis_story(tmp_path):
     large_X = rng.random((8_000, 4), dtype=np.float32)
     large_y = np.where(large_X[:,0]+large_X[:,1] > 1, "high", "low")
     defaulted = FastForestClassifier(n_trees=8, min_node_size=12, seed=42).fit(large_X, large_y)
-    assert defaulted.max_features == .6 and defaulted.replacement_ and np.isfinite(defaulted.predict_proba(large_X[:10])).all()
+    assert defaulted.max_features == "capped_sqrt" and defaulted.replacement_
+    assert np.array_equal(defaulted.predict_proba(large_X[:10]),
+        FastForestClassifier(n_trees=8, min_node_size=12, max_features=.6, seed=42).fit(large_X, large_y).predict_proba(large_X[:10]))
+    assert np.allclose(defaulted.partial_dependence(large_X, "x0", grid_points=5, n_samples=60).average,
+        defaulted.partial_dependence(large_X, "x0", target=defaulted.classes_[1], grid_points=5, n_samples=60).average)
+
+def test_multilabel_classification_and_bundle_safety_story(tmp_path):
+    rng = np.random.default_rng(42)
+    n = 600
+    X = pd.DataFrame(dict(a=rng.random(n).astype(np.float32), b=rng.random(n).astype(np.float32),
+        c=rng.random(n).astype(np.float32), cat=[f"g{i%10}" for i in range(n)]))
+    cat_id = np.arange(n)%10
+    Y = pd.DataFrame(dict(primary=((X.a > .5) | (cat_id >= 7)).astype(np.uint8), aux_a=(X.b > .4).astype(np.uint8),
+        aux_b=((X.a + X.b > 1.0) & (X.c > .2)).astype(np.uint8), rare=(X.c > .92).astype(np.uint8), const_zero=np.zeros(n, dtype=np.uint8)))
+    model = FastForestClassifier(n_trees=24, min_node_size=6, max_node_samples=120, seed=42, oob=True,
+        min_rows_per_level=1, min_stat_agreement=.5).fit(X, Y)
+    assert model.multilabel_ and model.classes_.tolist() == list(Y.columns) and model.n_classes_ == 5
+    assert "cat_stat" in model._encoder.encoded_names # multi-label ClassProfiles statistic passes gate
+    proba = model.predict_proba(X)
+    pred = model.predict(X)
+    assert proba.dtype == np.float32 and proba.shape == (n, 5) and np.all((proba >= 0) & (proba <= 1))
+    assert pred.dtype == np.uint8 and pred.shape == (n, 5) and np.array_equal(pred, (proba >= .5).astype(np.uint8))
+    assert np.all(proba[:,4] == 0) and np.mean(pred == Y.to_numpy()) > .90
+    assert model.oob_decision_function_.shape == (n, 5) and model.oob_score_ > .80
+    assert np.array_equal(proba, FastForestClassifier(n_trees=24, min_node_size=6, max_node_samples=120, seed=42, oob=True,
+        min_rows_per_level=1, min_stat_agreement=.5).fit(X, Y).predict_proba(X))
+    # Arrow table and integer multi-label targets work directly, and alternative split strategies produce valid probabilities.
+    arrow_ml = FastForestClassifier(n_trees=8, seed=42).fit(X, pa.Table.from_pandas(Y.astype(np.int64), preserve_index=False))
+    assert arrow_ml.classes_.tolist() == list(Y.columns) and arrow_ml.predict_proba(X[:4]).shape == (4, 5)
+    for strategy in ("entropy_uniform", "entropy_unweighted", "gaussian_node_std"):
+        alt = FastForestClassifier(n_trees=8, seed=42, max_labels=3, multilabel_split=strategy).fit(X, Y)
+        alt_p = alt.predict_proba(X[:8])
+        assert alt_p.shape == (8, 5) and np.all((alt_p >= 0) & (alt_p <= 1))
+
+    # Boolean targets are accepted and predict uint8 0/1 across save/load, matching predict_file CSV + Arrow outputs.
+    bool_model = FastForestClassifier(n_trees=12, seed=42, max_labels=3).fit(X, Y.astype(bool))
+    assert bool_model.predict(X[:10]).dtype == np.uint8
+    bool_model.save(tmp_path/"ml.ffm")
+    restored = load(tmp_path/"ml.ffm")
+    assert restored.multilabel_ and restored.classes_.tolist() == list(Y.columns)
+    assert restored.predict(X[:10]).dtype == np.uint8 and np.array_equal(restored.predict_proba(X[:20]), bool_model.predict_proba(X[:20]))
+    X.iloc[:20].to_csv(tmp_path/"ml.csv", index=False)
+    restored.predict_file(tmp_path/"ml.csv", tmp_path/"ml_proba.csv", batch_size=7, proba=True)
+    restored.predict_file(tmp_path/"ml.csv", tmp_path/"ml_pred.csv", batch_size=7, proba=False)
+    restored.predict_file(tmp_path/"ml.csv", tmp_path/"ml_pred.arrow", batch_size=7, proba=False)
+    assert np.allclose(pd.read_csv(tmp_path/"ml_proba.csv"), bool_model.predict_proba(X.iloc[:20]), atol=1e-6)
+    assert np.array_equal(pd.read_csv(tmp_path/"ml_pred.csv").to_numpy(), bool_model.predict(X.iloc[:20]))
+    assert pa.ipc.open_file(tmp_path/"ml_pred.arrow").read_all().num_rows == 20
+
+    # label_weights steers split choice (and zero-weight labels still get calibrated leaf probabilities without steering splits).
+    weighted = FastForestClassifier(n_trees=16, seed=42, label_weights=dict(primary=10., aux_b=0., rare=0., const_zero=0.)).fit(X, Y)
+    only_b = FastForestClassifier(n_trees=16, seed=42, label_weights=dict(primary=0., aux_a=10., aux_b=0., rare=0., const_zero=0.)).fit(X, Y)
+    assert weighted.predict_proba(X[:5]).shape == (5, 5)
+    assert only_b.feature_importances_[1] > .8 and weighted.feature_importances_[0] > only_b.feature_importances_[0]
+    assert model.feature_importance(X, Y, n_repeats=1, n_samples=200).values.shape == (4,)
+    assert model.feature_importance(X, Y, n_repeats=1, n_samples=200, target="aux_a").sorted().names[0] == "b"
+    drop_primary = model.drop_column_importance(X, Y, features=["a", "b"], target="primary")
+    assert drop_primary.values[0] > drop_primary.values[1]
+    reordered_Y = Y[["aux_a", "primary", "aux_b", "rare", "const_zero"]]
+    for bad_Y in (reordered_Y, pa.Table.from_pandas(reordered_Y, preserve_index=False)):
+        with pytest.raises(ValueError, match="target columns must match training labels"): model.feature_importance(X, bad_Y, n_repeats=1, n_samples=50)
+        with pytest.raises(ValueError, match="target columns must match training labels"): model.drop_column_importance(X, bad_Y, features=["a"])
+    # Named outputs in multi-label partial dependence (1D + 2D) and label-free prediction importance.
+    ml_pdp = model.partial_dependence(X, "a", target="primary", grid_points=6, n_samples=100)
+    assert ml_pdp.average.shape == (6,) and ml_pdp.average[-1] > ml_pdp.average[0] and np.all((ml_pdp.average >= 0) & (ml_pdp.average <= 1))
+    ml_surf = model.partial_dependence(X, ["a", "b"], target="aux_b", grid_points=4, n_samples=80)
+    assert ml_surf.average.shape == (4, 4) and ml_surf.individual is None and ml_surf.average[-1,-1] > ml_surf.average[0,0]
+    with pytest.raises(ValueError, match="target is required"): model.partial_dependence(X, "a", grid_points=4, n_samples=40)
+    with pytest.raises(ValueError, match="unknown target"): model.partial_dependence(X, "a", target="nope", grid_points=4, n_samples=40)
+    pred_imp = model.feature_importance(X, method="prediction", n_repeats=2, n_samples=200)
+    assert pred_imp.values.shape == (4, 5) and pred_imp.targets == tuple(Y.columns) and np.isnan(pred_imp.baseline)
+    assert pred_imp["primary"].sorted().names[0] == "a" and pred_imp["aux_a"].sorted().names[0] == "b"
+    assert pred_imp.sorted(target="rare").names[0] == "c" and np.allclose(pred_imp["const_zero"].values, 0)
+    assert model.feature_importance(X, method="prediction", n_repeats=2, n_samples=200, target="aux_a").values.shape == (4,)
+    grp_pred = model.feature_importance(X, method="prediction", features=dict(ab=["a", "b"], c="c"), n_repeats=2, n_samples=200)
+    assert grp_pred.names == ("ab", "c") and grp_pred["aux_b"].values[0] > grp_pred["aux_b"].values[1]
+    with pytest.raises(ValueError, match="select a target"): pred_imp.sorted()
+    with pytest.raises(ValueError, match="does not take y"): model.feature_importance(X, Y, method="prediction")
+    weighted.save(tmp_path/"weighted.ffm") # dict label_weights does not break portable .ffm metadata
+    assert np.array_equal(load(tmp_path/"weighted.ffm").predict_proba(X[:10]), weighted.predict_proba(X[:10]))
+
+    # max_cuts round-trips through .ffm; AutoForestClassifier, autogrow, screen, and validate work on multi-label targets.
+    cut_ml = FastForestClassifier(n_trees=8, max_node_samples=120, max_cuts=15, seed=42).fit(X, Y)
+    cut_ml.save(tmp_path/"cut.ffm")
+    loaded_cut = load(tmp_path/"cut.ffm")
+    assert loaded_cut.max_cuts == 15 and np.array_equal(loaded_cut.predict_proba(X[:20]), cut_ml.predict_proba(X[:20]))
+    auto_ml = AutoForestClassifier(autogrow=True, tree_batch_size=8, max_trees=16, min_improvement=.99, seed=42,
+        label_weights={"primary":5.}).fit(X, Y)
+    assert auto_ml.multilabel_ and auto_ml.n_trees_ == 8 and auto_ml.predict_proba(X[:4]).shape == (4, 5)
+    suite = [("defaults", {}, weighted.get_params())]
+    ml_screen = screen(weighted, X, Y, suite, trees=4)
+    assert ml_screen.task == "multilabel" and np.isfinite(ml_screen.results[0].oob_loss)
+    with pytest.raises(ValueError, match="single-target classification"):
+        screen(weighted, X, Y, [("cwp", {}, weighted.get_params() | {"class_weight_power": .25})], trees=2)
+    assert np.isfinite(validate(weighted, X[:450], Y[:450], X[450:], Y[450:], suite, trees=4).results[0].validation_loss)
+
+    # Sampled evidence bundling prevents rare flags from hijacking a 100%-active one-hot group.
+    big_n = 15_000
+    g = np.arange(big_n)%2
+    rare_clash = np.zeros(big_n, dtype=np.float32)
+    rare_clash[[0, 1, 2]] = 1 # clashes with both g==0 and g==1 in full pool, rare enough to often miss 10k conflicts
+    bundle_df = pd.DataFrame(dict(grp_0=(g == 0).astype(np.float32), grp_1=(g == 1).astype(np.float32), rare=rare_clash,
+        sig=np.linspace(0, 1, big_n, dtype=np.float32)))
+    bundle_clf = FastForestClassifier(n_trees=4, seed=42).fit(bundle_df, g)
+    bundles = {info.name:set(info.members) for info in bundle_clf.column_info_ if info.members}
+    assert bundles == {"grp":{"grp_0", "grp_1"}}
+    # Balanced 10-level one-hot group at 1,000 rows bundles cleanly via two-pass sampled evidence.
+    cat10 = np.arange(1_000)%10
+    oh10 = pd.DataFrame({f"oh_{i}":(cat10 == i).astype(np.float32) for i in range(10)} | {"sig":np.linspace(0, 1, 1_000, dtype=np.float32)})
+    oh_clf = FastForestClassifier(n_trees=4, seed=42).fit(oh10, (cat10 >= 5).astype(np.uint8))
+    assert {info.name:set(info.members) for info in oh_clf.column_info_ if info.members} == {"oh":{f"oh_{i}" for i in range(10)}}
+
+@pytest.mark.parametrize("allow_unseen", [False, True])
+def test_missing_validation_class(allow_unseen):
+    X = np.arange(4)[:, None]
+    with pytest.raises(ValueError, match="class labels cannot be missing"):
+        validate(FastForestClassifier(), X, [0,1,0,1], X, [0,1,None,1], allow_unseen_classes=allow_unseen)
 
 def test_validation_errors():
     for command in ("fastforest-fit", "fastforest-predict", "fastforest-convert", "fastforest-compile", "viewcsv"):
@@ -446,9 +589,23 @@ def test_validation_errors():
     check(lambda: FastForestClassifier().fit(X, ["one"]*4), "at least two classes")
     check(lambda: FastForestClassifier().fit(X, ["one", "two", None, "two"]), "cannot be missing")
     check(lambda: FastForestClassifier().fit(X, [1, 2, np.nan, 2]), "cannot be missing")
+    check(lambda: FastForestClassifier().fit(X, np.zeros((4, 2))), "at least one non-constant label")
+    check(lambda: FastForestClassifier().fit(X, np.array([[0, 2], [1, 0], [0, 1], [1, 0]])), "binary")
+    check(lambda: FastForestClassifier().fit(X, np.array([[0., np.nan], [1., 0.], [0., 1.], [1., 0.]])), "cannot be missing")
+    check(lambda: FastForestClassifier().fit(X, np.zeros((4, 0))), "at least one label")
+    check(lambda: FastForestClassifier(max_labels=0).fit(X, np.array([[0, 1], [1, 0], [0, 1], [1, 0]])), "max_labels must be greater than zero")
+    check(lambda: FastForest(max_cuts=0).fit(X, y), "max_cuts must be greater than zero")
+    check(lambda: FastForestClassifier(multilabel_split="bogus").fit(X, np.array([[0, 1], [1, 0], [0, 1], [1, 0]])), "multilabel_split")
+    check(lambda: FastForestClassifier(class_weight_power=.25).fit(X, np.array([[0, 1], [1, 0], [0, 1], [1, 0]])), "single-target classification")
+    check(lambda: FastForestClassifier().fit(X, np.array([[0, -1], [1, 0], [0, 1], [1, 0]])), "binary")
+    check(lambda: FastForestClassifier(label_weights=[1., -1.]).fit(X, np.array([[0, 1], [1, 0], [0, 1], [1, 0]])), "non-negative")
+    check(lambda: FastForestClassifier(label_weights=[0., 0.]).fit(X, np.array([[0, 1], [1, 0], [0, 1], [1, 0]])), "positive weight")
+    check(lambda: FastForestClassifier(label_weights={"nope":1.}).fit(X, pd.DataFrame({"a":[0,1,0,1], "b":[1,0,1,0]})), "unknown label_weights")
+    check(lambda: FastForestClassifier(label_weights=[1.]).fit(X, [0, 1, 0, 1]), "requires multi-label")
     check(lambda: FastForest().fit(X, y[:-1]), "X has 4 rows but y has 3 values")
     check(lambda: FastForest().fit(np.array([[1, np.nan]]), [1]), "non-finite numeric value")
     check(lambda: FastForest(bootstrap_max=0).fit(X, y), "bootstrap_max must be greater than zero")
+    check(lambda: FastForest(detrend=True).fit(X, y), "detrend requires an order column")
     check(lambda: FastForest(bootstrap_fraction=1.1, replacement=False).fit(X, y), "cannot exceed 1 without replacement")
     assert FastForest(bootstrap_fraction=1.1, replacement=True).fit(X, y).predict(X).shape == y.shape
     check(lambda: FastForest(max_features=0).fit(X, y), "max_features must be")

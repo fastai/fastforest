@@ -69,7 +69,7 @@ def _joint_suite(model, count, seed, dataset):
         "min_node_size":(2,8,16,64), "bootstrap_fraction":(None,.5),
         "bootstrap_max":(20_000,40_000,80_000,160_000,240_000), "replacement":(None,True,False),
         "max_node_samples":(160,320,640,2560), "random_splitter":(False,True),
-        "max_features":(.6,.9,1.,"sqrt")}
+        "max_features":("capped_sqrt",.6,.9,1.,"sqrt")}
     alternatives = {name:tuple(value for value in values if value != base[name]) for name,values in levels.items()}
     digest = hashlib.sha256(f"{seed}:{dataset}".encode()).digest()
     rng = np.random.default_rng(int.from_bytes(digest[:8], "little"))
@@ -199,7 +199,7 @@ def main(
     min_node_size:int=None,                      # Baseline minimum node size; model default when omitted
     split_prior_rows:float=None,                 # Regression split-score prior rows; model default when omitted
     class_weight_power:float=None,               # Classification inverse-frequency weighting; model default when omitted
-    max_features:str=None,                       # Optional shared baseline fraction or sqrt
+    max_features:str=None,                       # Optional shared baseline fraction, sqrt, or capped_sqrt
     target_statistics:bool=True,                 # Add target-statistic representations
     ordered:bool=False,                          # Run only temporal tasks using their time_on column
 ):
@@ -210,18 +210,17 @@ def main(
     replacement = replacements[replacement.lower()]
     model_params = dict(replacement=replacement, min_node_size=min_node_size,
         split_prior_rows=split_prior_rows, class_weight_power=class_weight_power, target_statistics=target_statistics)
-    if max_features is not None: model_params["max_features"] = max_features if max_features == "sqrt" else float(max_features)
+    if max_features is not None: model_params["max_features"] = max_features if max_features in ("capped_sqrt", "sqrt") else float(max_features)
     if joint_configs < 1: raise ValueError("joint_configs must be positive")
     root = Path(__file__).parents[1]
     output,data_home = root/output_dir,root/data_home
     slow_path = output/"slow.csv" if slow_csv is None else root/slow_csv
     results_dir = output/"results"
     results_dir.mkdir(parents=True, exist_ok=True)
-    tasks = pd.concat([beyond_manifest(root/metadata_csv, include_text),amlb_manifest(root/amlb_csv, data_home)], ignore_index=True, sort=False)
-    if ordered: tasks = tasks[(tasks.collection == "beyondarena") & (tasks.task_type == "temporal")]
-    if task_names:
-        selected = {name.strip() for name in task_names.split(",") if name.strip()}
-        tasks = tasks[tasks.dataset.isin(selected)]
+    tasks = beyond_manifest(root/metadata_csv, include_text)
+    if ordered: tasks = tasks[tasks.task_type == "temporal"]
+    else: tasks = pd.concat([tasks, amlb_manifest(root/amlb_csv, data_home)], ignore_index=True)
+    if task_names: tasks = tasks[tasks.dataset.isin({name.strip() for name in task_names.split(",") if name.strip()})]
     tasks.to_csv(output/"manifest.csv", index=False)
     slow = _read_slow(slow_path)
     done = {p.stem for p in results_dir.glob("*.csv")}

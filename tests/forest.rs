@@ -2,8 +2,8 @@ use std::sync::Arc;
 
 use arrow_array::{ArrayRef, Float32Array, RecordBatch};
 use arrow_schema::{DataType, Field, Schema};
-use fastforest::{ClassifierForest, Config, Encoder, EncoderOptions, FitPlan, Forest, MaxFeatures, SavedValue, StatContext, plan_fit};
-use ndarray::Array1;
+use fastforest::{ClassifierForest, Config, Encoder, EncoderOptions, FitPlan, Forest, MaxFeatures, MultiLabelSplit, SavedValue, StatContext, plan_fit};
+use ndarray::{Array1, Array2};
 
 fn numeric_batch(rows: usize, cols: usize) -> RecordBatch {
     let fields = (0..cols).map(|col| Field::new(format!("x{col}"), DataType::Float32, false)).collect::<Vec<_>>();
@@ -91,4 +91,125 @@ fn regression_and_classification_behaviour_story() {
     assert_eq!(plan_fit(1_000_000, None, None, Some(40_000), false, false, 1).unwrap().n_trees, 50);
     assert_eq!(plan_fit(1_000_000, None, None, Some(240_000), false, false, 1).unwrap().n_trees, 32);
     assert_eq!(plan_fit(10_000, None, None, Some(40_000), false, false, 1).unwrap().n_trees, 64);
+
+    let (encoder, x, native, _) = encoded(&batch);
+    let mut ml_y = Array2::<u8>::zeros((x.nrows(), 4));
+    for row in 0..x.nrows() {
+        ml_y[[row, 0]] = u8::from(native[[row, 0]] > 0.5);
+        ml_y[[row, 1]] = u8::from(native[[row, 1]] > 0.5);
+        ml_y[[row, 2]] = u8::from(native[[row, 0]] + native[[row, 1]] > 1.0);
+        ml_y[[row, 3]] = 1; // constant label
+    }
+    let ml_cfg = Config { n_trees: 16, min_node_size: 6, max_node_samples: 80, class_weight_power: 0.0, max_labels: Some(2), seed: Some(42), oob: true,
+        ..Config::classification() };
+    let weights = [2.0f32, 1.0, 0.0, 1.0];
+    let ml = ClassifierForest::fit_multilabel(x.view(), &encoder, ml_y.view(), Some(&weights), &ml_cfg, None).unwrap();
+    assert!(ml.is_multilabel() && ml.n_classes() == 4);
+    assert!(ml.predict(native.view()).is_err());
+    let ml_proba = ml.predict_proba(native.view()).unwrap();
+    let ml_pred = ml.predict_multilabel(native.view()).unwrap();
+    assert!(ml_proba.iter().all(|&p| (0.0..=1.0).contains(&p)));
+    assert!(ml_proba.chunks_exact(4).all(|row| (row[3] - 1.0).abs() < 1e-6));
+    let acc = ml_pred.iter().zip(ml_y.as_slice().unwrap()).filter(|(a, b)| a == b).count() as f32 / ml_pred.len() as f32;
+    assert!(acc > 0.90);
+    let ml2 = ClassifierForest::fit_multilabel(x.view(), &encoder, ml_y.view(), Some(&weights), &Config { seed: Some(43), ..ml_cfg }, None).unwrap();
+    let merged = ml.combined(&ml2).unwrap();
+    assert!(merged.is_multilabel() && merged.n_trees() == 32);
+    for split in [MultiLabelSplit::EntropyUnweighted, MultiLabelSplit::EntropyUniform, MultiLabelSplit::GaussianNodeStd] {
+        let variant =
+            ClassifierForest::fit_multilabel(x.view(), &encoder, ml_y.view(), Some(&weights), &Config { multilabel_split: split, ..ml_cfg.clone() }, None)
+                .unwrap();
+        let pred = variant.predict_multilabel(native.view()).unwrap();
+        let acc = pred.iter().zip(ml_y.as_slice().unwrap()).filter(|(a, b)| a == b).count() as f32 / pred.len() as f32;
+        assert!(acc > 0.85, "split {} accuracy {acc}", split.as_str());
+    }
+    assert!(MultiLabelSplit::parse("bogus").is_err());
+
+    // Two dominant labels (one 5% rare, cascading into heavy set) above max_labels must not saturate under EntropyUnweighted.
+    let mut y_heavy = Array2::<u8>::zeros((x.nrows(), 12));
+    for row in 0..x.nrows() {
+        y_heavy[[row, 0]] = u8::from(native[[row, 0]] > 0.5);
+        y_heavy[[row, 1]] = u8::from(row >= x.nrows() - 12);
+        for j in 2..12 { y_heavy[[row, j]] = u8::from(native[[row, 1]] > 0.5); }
+    }
+    let heavy_cfg = Config { n_trees: 8, min_node_size: 125, bootstrap_fraction: Some(1.0), replacement: false, max_node_samples: 240, max_labels: Some(4),
+        max_features: MaxFeatures::Fraction(1.0), seed: Some(42), ..Config::classification() };
+    let eq_fit = ClassifierForest::fit_multilabel(x.view(), &encoder, y_heavy.view(), None, &heavy_cfg, None).unwrap();
+    let mut w_dom = [1.0f32; 12];
+    (w_dom[0], w_dom[1]) = (40.0, 200.0);
+    let dom_fit = ClassifierForest::fit_multilabel(x.view(), &encoder, y_heavy.view(), Some(&w_dom), &heavy_cfg, None).unwrap();
+    assert!(eq_fit.feature_importances()[1] > 0.99 && eq_fit.feature_importances()[4] == 0.0);
+    assert!(dom_fit.feature_importances()[4] > 0.2 && dom_fit.feature_importances()[0] > 0.2 && dom_fit.feature_importances()[1] == 0.0);
+    let (eq_pred, dom_pred) = (eq_fit.predict_multilabel(native.view()).unwrap(), dom_fit.predict_multilabel(native.view()).unwrap());
+    assert!(eq_pred.as_chunks::<12>().0.iter().all(|p| p[1] == 0));
+    assert!(dom_pred.as_chunks::<12>().0.iter().enumerate().all(|(row, p)| p[1] == y_heavy[[row, 1]] && (row >= x.nrows() - 12 || p[0] == y_heavy[[row, 0]])));
+
+    // Packed u128 path (8 active labels, last weight 2) matches unpacked gathered path (9 active labels, last duplicated) bit-for-bit.
+    let (mut y8, mut y9) = (Array2::<u8>::zeros((x.nrows(), 8)), Array2::<u8>::zeros((x.nrows(), 9)));
+    for row in 0..x.nrows() {
+        let (a, b, c, d, e) = (native[[row, 0]], native[[row, 1]], native[[row, 2]], native[[row, 3]], native[[row, 4]]);
+        let vals = [a > 0.5, b > 0.5, c > 0.5, d > 0.5, e > 0.5, a + b > 1.0, c + d > 1.0, a + e > 1.0];
+        for (j, &v) in vals.iter().enumerate() {
+            y8[[row, j]] = u8::from(v);
+            y9[[row, j]] = u8::from(v);
+        }
+        y9[[row, 8]] = y8[[row, 7]];
+    }
+    let exact_cfg = Config { n_trees: 16, min_node_size: 6, max_node_samples: 80, max_labels: None, seed: Some(42), ..Config::classification() };
+    let w8 = [1.0f32, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 2.0];
+    let packed = ClassifierForest::fit_multilabel(x.view(), &encoder, y8.view(), Some(&w8), &exact_cfg, None).unwrap();
+    let unpacked = ClassifierForest::fit_multilabel(x.view(), &encoder, y9.view(), None, &exact_cfg, None).unwrap();
+    assert_eq!(packed.tree_structures(), unpacked.tree_structures());
+    let (p8, p9) = (packed.predict_proba(native.view()).unwrap(), unpacked.predict_proba(native.view()).unwrap());
+    let p9_head: Vec<f32> = p9.as_chunks::<9>().0.iter().flat_map(|row| row[..8].iter().copied()).collect();
+    assert!(same_floats(&p8, &p9_head));
+
+    // Rare labels (~0.3% positive across 4,000 rows) produce pure random split windows without panicking.
+    let rare_n = 4_000usize;
+    let rare_cols: Vec<ArrayRef> = (0..2)
+        .map(|col| Arc::new(Float32Array::from((0..rare_n).map(|row| ((row * (col + 3) + 7) % 1009) as f32 / 1009.0).collect::<Vec<_>>())) as ArrayRef)
+        .collect();
+    let rare_schema = Arc::new(Schema::new(vec![Field::new("x0", DataType::Float32, false), Field::new("x1", DataType::Float32, false)]));
+    let rare_batch = RecordBatch::try_new(rare_schema, rare_cols).unwrap();
+    let (rare_enc, rare_x, rare_native, _) = encoded(&rare_batch);
+    let mut rare_y = Array2::<u8>::zeros((rare_n, 2));
+    for i in 0..12 {
+        rare_y[[i * 317, 0]] = 1;
+        rare_y[[i * 331 + 13, 1]] = 1;
+    }
+    for split in [MultiLabelSplit::EntropyUnweighted, MultiLabelSplit::EntropyUniform, MultiLabelSplit::GaussianNodeStd] {
+        for seed in 0..5 {
+            let cfg = Config { n_trees: 8, max_node_samples: 320, multilabel_split: split, seed: Some(seed), ..Config::classification() };
+            let fit = ClassifierForest::fit_multilabel(rare_x.view(), &rare_enc, rare_y.view(), None, &cfg, None).unwrap();
+            assert_eq!(fit.predict_proba(rare_native.view()).unwrap().len(), rare_n * 2);
+        }
+    }
+
+    // Default max_cuts=31; random-threshold (15) and exact (None) cuts handle >max_node_samples features with point masses, and max_cuts=0 errors.
+    assert_eq!(Config::default().max_cuts, Some(31));
+    assert_eq!(Config::classification().max_cuts, Some(31));
+    let cut_n = 500usize;
+    let cut_x0 = Float32Array::from_iter_values((0..cut_n).map(|row| if row % 3 == 0 { 0.0 } else { row as f32 / cut_n as f32 }));
+    let cut_x1 = Float32Array::from_iter_values((0..cut_n).map(|row| ((row * 37) % cut_n) as f32 / cut_n as f32));
+    let cut_batch = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![Field::new("x0", DataType::Float32, false), Field::new("x1", DataType::Float32, false)])),
+        vec![Arc::new(cut_x0) as ArrayRef, Arc::new(cut_x1) as ArrayRef]).unwrap();
+    let (cut_enc, cut_x, cut_native, _) = encoded(&cut_batch);
+    let cut_y = Array1::from_iter((0..cut_n).map(|row| 3.0 * cut_native[[row, 0]] - 2.0 * cut_native[[row, 1]]));
+    let cut_cfg = Config { n_trees: 16, max_node_samples: 100, seed: Some(42), ..Config::default() };
+    for max_cuts in [Some(15), None] {
+        let cut_fit = Forest::fit(cut_x.view(), &cut_enc, cut_y.view(), &Config { max_cuts, ..cut_cfg }, None).unwrap();
+        let cut_pred = cut_fit.predict(cut_native.view()).unwrap();
+        let cut_mse = cut_pred.iter().zip(&cut_y).map(|(p, t)| (p - t).powi(2)).sum::<f32>() / cut_n as f32;
+        assert!(cut_mse < 0.05);
+    }
+    assert!(Forest::fit(cut_x.view(), &cut_enc, cut_y.view(), &Config { max_cuts: Some(0), ..cut_cfg }, None).is_err());
+
+    // Default max_features is CappedSqrt(0.9 / 0.6), exact through 180 features and sublinear above.
+    assert_eq!(Config::default().max_features, MaxFeatures::CappedSqrt(0.9));
+    assert_eq!(Config::classification().max_features, MaxFeatures::CappedSqrt(0.6));
+    for frac in [0.6_f32, 0.9] { assert!((1..=180).all(|p| MaxFeatures::CappedSqrt(frac).resolve(p) == MaxFeatures::Fraction(frac).resolve(p))); }
+    assert_eq!(MaxFeatures::CappedSqrt(0.6).resolve(500), 180);
+    assert_eq!(MaxFeatures::CappedSqrt(0.9).resolve(500), 270);
+    assert!(Forest::fit(cut_x.view(), &cut_enc, cut_y.view(), &Config { max_features: MaxFeatures::CappedSqrt(0.0), ..cut_cfg }, None).is_err());
 }

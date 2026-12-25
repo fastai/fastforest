@@ -21,14 +21,15 @@ def _arrow_column(column):
     try: return pa.array(column)
     except (pa.ArrowInvalid, pa.ArrowTypeError): return pa.array([None if v is None else str(v) for v in column])
 
+def _single_batch(table):
+    if not len(table): raise ValueError("X must contain at least one row")
+    return table.combine_chunks().to_batches(max_chunksize=len(table))[0]
+
 def _arrow_batch(X, expected_names=None):
     "Convert a supported table to the single native Arrow boundary."
     if isinstance(X, pa.RecordBatch): batch = X
-    elif isinstance(X, pa.Table):
-        table = X.combine_chunks()
-        batch = table.to_batches(max_chunksize=max(1, len(table)))[0]
-    elif getattr(X, "columns", None) is not None:
-        batch = pa.RecordBatch.from_pandas(X, preserve_index=False)
+    elif isinstance(X, pa.Table): batch = _single_batch(X)
+    elif getattr(X, "columns", None) is not None: batch = _single_batch(pa.Table.from_pandas(X, preserve_index=False))
     else:
         values = np.asarray(X)
         if values.ndim != 2: raise ValueError("X must be a two-dimensional array")
@@ -49,7 +50,8 @@ def _values(batch):
 def _take_rows(X, indices):
     if indices is None: return X
     if hasattr(X, "iloc"): return X.iloc[indices]
-    if isinstance(X, (pa.Table, pa.RecordBatch)): return X.take(pa.array(indices))
+    if isinstance(X, (pa.Table, pa.RecordBatch, pa.Array, pa.ChunkedArray)): return X.take(pa.array(indices))
+    if isinstance(X, (list, tuple)): return [X[i] for i in indices]
     return np.asarray(X)[indices]
 
 def _is_nan(value):
@@ -105,6 +107,7 @@ class _Column:
     name: str
     marker: object
     numeric: bool
+    cardinality: int
     all_int: bool
     values: np.ndarray
     median: object
@@ -120,7 +123,7 @@ class _Encoder:
         self.allow_new_missing,self.seed,self.stats,self.order = allow_new_missing,seed,stats,order
         self.agreement_sample_rows,self.detrend = agreement_sample_rows,detrend
 
-    def fit_transform(self, X, indices=None, y=None, y_class=None):
+    def fit_transform(self, X, indices=None, y=None, y_class=None, y_multilabel=None):
         if indices is not None:
             X = _take_rows(X, indices)
         batch,self.input_names = _arrow_batch(X)
@@ -133,7 +136,7 @@ class _Encoder:
         stats = self.stats if self.stats is not None else _STATS_OFF
         agreement_sample_rows = len(X) if self.agreement_sample_rows is None else min(len(X), self.agreement_sample_rows)
         native,ranked,self.trend = _NativeEncoder.fit(batch, [_saved_scalar(marker) for marker in markers], self.allow_new_missing, dates,
-            self.seed, y, y_class, order_column=order, agreement_sample_rows=agreement_sample_rows, detrend=self.detrend, **stats)
+            self.seed, y, y_class, y_multilabel, order_column=order, agreement_sample_rows=agreement_sample_rows, detrend=self.detrend, **stats)
         self._set_native(native, markers)
         return np.asarray(ranked)
 
@@ -145,15 +148,16 @@ class _Encoder:
         bundled = {index for _,indices,_ in self._bundles for index in indices}
         self._direct = [index for index in self._direct if index not in bundled]
         logical_markers = [markers[index] for index in self._direct]+[None]*len(self._bundles)+[np.nan]*(16*len(self._dates))
-        self.columns = tuple(_Column(name, marker, numeric, all_int, np.asarray(values, dtype=np.float32 if numeric else str), median, had_missing, encoded)
-            for marker,(name,numeric,all_int,had_missing,values,median,encoded) in zip(logical_markers, native.columns))
+        self.columns = tuple(
+            _Column(name, marker, numeric, cardinality, all_int, np.asarray(values, dtype=np.float32 if numeric else str), median, had_missing, encoded)
+            for marker,(name,numeric,cardinality,all_int,had_missing,values,median,encoded) in zip(logical_markers, native.columns))
         self.names = tuple(column.name for column in self.columns)
         encoded = [tuple(c.name if kind == "ordered" else f"{c.name}_{kind}{part+1 if part else ''}" for kind,part in c.encoded) for c in self.columns]
         self.encoded_names = tuple(name for names in encoded for name in names)
         self.encoded_to_raw = np.repeat(np.arange(len(encoded)), [len(names) for names in encoded])
         bundle_members = {name:members for name,_,members in self._bundles}
-        self.column_info = tuple(ColumnInfo(column.name, "discarded" if not len(column.values) else "numeric" if column.numeric else "lexical",
-            len(column.values), column.all_int, column.had_missing, int(column.median) if column.all_int and column.median is not None else column.median,
+        self.column_info = tuple(ColumnInfo(column.name, "discarded" if not column.cardinality else "numeric" if column.numeric else "lexical",
+            column.cardinality, column.all_int, column.had_missing, int(column.median) if column.all_int and column.median is not None else column.median,
             names, bundle_members.get(column.name, ())) for column,names in zip(self.columns, encoded))
 
     @classmethod
@@ -200,7 +204,7 @@ class _Encoder:
         result = np.empty(values.shape, dtype=object)
         for col,(column,raw) in enumerate(zip(self.columns, values.T)):
             missing = _missing_mask(raw, column.marker)
-            if not len(column.values): result[:,col] = raw
+            if not column.cardinality: result[:,col] = raw
             else:
                 displayed = raw[~missing].astype(np.float32 if column.numeric else str)
                 result[~missing,col] = displayed.astype(np.int64) if column.all_int else displayed

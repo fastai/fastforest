@@ -35,18 +35,22 @@ impl Oob {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct OutputLayout { pub leaf_outputs: usize, pub sample_scale: usize }
+
 pub(crate) struct FittedTrees<T> { pub trees: Vec<T>, pub importances: Vec<f32>, pub oob: Option<Oob> }
 
 /// Fit one ensemble per configuration to `x`, the ranks that `encoder` produced from its training rows. `grow` returns a tree and the gain of each feature.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn fit_trees<T: TrainingTree>(
-    x: ArrayView2<'_, u32>, encoder: &Encoder, n_targets: usize, outputs: usize, configs: &[Config], oob_sample: Option<usize>, tracking: Option<&[usize]>,
-    grow: impl Fn(TrainingData<'_>, &mut [u32], &Config, &mut StdRng) -> (T, Vec<f32>) + Sync) -> Result<Vec<FittedTrees<T::Native>>, ForestError> {
+    x: ArrayView2<'_, u32>, encoder: &Encoder, n_targets: usize, layout: OutputLayout, configs: &[Config], oob_sample: Option<usize>,
+    tracking: Option<&[usize]>, grow: impl Fn(TrainingData<'_>, &mut [u32], &Config, &mut StdRng) -> (T, Vec<f32>) + Sync
+) -> Result<Vec<FittedTrees<T::Native>>, ForestError> {
     let x = x.as_standard_layout();
     let x = encoder.training_data(x.view(), n_targets)?;
     validate_fits(configs, oob_sample, tracking, x.n_rows)?;
     Ok(configs.par_iter().map(|config| {
-        let max_rows = config.bootstrap_max.map(|max| max.saturating_mul(outputs.saturating_sub(1).max(1)));
+        let max_rows = config.bootstrap_max.map(|max| max.saturating_mul(layout.sample_scale.max(1)));
         let config = &Config { bootstrap_max: max_rows, ..config.clone() };
         let mut rng = StdRng::seed_from_u64(config.seed.unwrap_or_else(rand::random));
         let seeds: Vec<u64> = (0..config.n_trees).map(|_| rng.random()).collect();
@@ -58,6 +62,7 @@ pub(crate) fn fit_trees<T: TrainingTree>(
             (grow(x, &mut rows, config, &mut rng), in_bag)
         }).collect();
         let oob = tracking.map(<[usize]>::to_vec).or_else(|| oob_rows(x.n_rows, config, oob_sample)).map(|indices| {
+            let outputs = layout.leaf_outputs;
             let (mut values, mut counts) = (vec![0.0; indices.len() * outputs], vec![0; indices.len()]);
             for ((tree, _), in_bag) in &grown {
                 for ((&row, output), count) in indices.iter().zip(values.chunks_exact_mut(outputs)).zip(&mut counts) {

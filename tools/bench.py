@@ -19,7 +19,7 @@ def main(
     trees:int=50,    # Number of trees
     bootstrap_max:int=None, # Maximum training rows sampled per tree; model default when omitted
     cutoff_divisor:float=None, # No-sort splitter candidate-count divisor; model default when omitted
-    max_features:float=None, # Fraction of feature units considered per node; model default when omitted
+    max_features:str=None, # capped_sqrt, sqrt, or feature fraction; model default when omitted
     repeats:int=5,   # Timed repetitions; the best is reported
 ):
     "Benchmark ordinary fit, OOB fit, and batch prediction on synthetic data."
@@ -27,8 +27,9 @@ def main(
     X = rng.random((rows, cols), dtype=np.float32)
     y = (10 + 4*X[:, 0] - 2*X[:, 1] + X[:, -1]).astype(np.float32)
     kwargs = dict(n_trees=trees, seed=42)
-    for name,value in dict(bootstrap_max=bootstrap_max, cutoff_divisor=cutoff_divisor, max_features=max_features).items():
+    for name,value in dict(bootstrap_max=bootstrap_max, cutoff_divisor=cutoff_divisor).items():
         if value is not None: kwargs[name] = value
+    if max_features is not None: kwargs["max_features"] = max_features if max_features in ("capped_sqrt", "sqrt") else float(max_features)
 
     fit_time,model = best_time(lambda: FastForest(**kwargs).fit(X, y), repeats)
     oob_time,_ = best_time(lambda: FastForest(**kwargs, oob=True).fit(X, y), repeats)

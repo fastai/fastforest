@@ -1,5 +1,3 @@
-use serde::{Deserialize, Serialize};
-
 use crate::projection::TrainingData;
 
 pub(crate) const LEAF_COL: u32 = u32::MAX;
@@ -11,7 +9,7 @@ pub(crate) const FEATURE_MASK: u32 = MISSING_RIGHT_BIT - 1;
 pub(crate) struct Branch { pub(crate) cut_col: usize, pub(crate) cut_val: u32, pub(crate) equality: bool, pub(crate) missing_right: bool, pub(crate) gain: f32 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct TreeNode<C, P> { pub(crate) cut_val: C, pub(crate) value: P, pub(crate) child: u32, pub(crate) cut_col: u32 }
 
 impl<C: Default, P: Default> TreeNode<C, P> { pub(crate) fn new() -> Self { Self { cut_val: C::default(), value: P::default(), child: 0, cut_col: LEAF_COL } } }
