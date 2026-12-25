@@ -68,8 +68,12 @@ fn py_defaults(py: Python<'_>, classification: bool) -> PyResult<Py<PyDict>> {
     result.set_item("cutoff_divisor", config.cutoff_divisor)?;
     result.set_item("random_splitter", config.random_splitter)?;
     match config.max_features {
-        MaxFeatures::Sqrt => result.set_item("max_features", "sqrt")?, MaxFeatures::CappedSqrt(_) => result.set_item("max_features", "capped_sqrt")?,
-        MaxFeatures::Fraction(value) => result.set_item("max_features", (value as f64 * 1e6).round() / 1e6)?
+        MaxFeatures::Sqrt => result.set_item("max_features", "sqrt")?,
+        MaxFeatures::CappedSqrt(fraction) => {
+            result.set_item("max_features", "capped_sqrt")?;
+            result.set_item("capped_sqrt_fraction", fraction)?;
+        }
+        MaxFeatures::Fraction(value) => result.set_item("max_features", (value as f64 * 1e6).round() / 1e6)?,
     }
     result.set_item("seed", py.None())?;
     result.set_item("oob", config.oob)?;

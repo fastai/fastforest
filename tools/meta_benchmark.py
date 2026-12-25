@@ -1,5 +1,4 @@
-import hashlib,json,multiprocessing as mp
-import os,traceback
+import hashlib,json,os
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -7,7 +6,7 @@ import numpy as np,pandas as pd
 from fastcore.script import call_parse
 
 from fastforest import FastForest,FastForestClassifier
-from fastforest.bench import _stop
+from fastforest.bench import _call_timed
 from fastforest.datasets import amlb_slug,beyond_manifest,valid_parquet
 from fastforest.tools import forest_params,forest_suite,screen,sweep_rows,validate
 
@@ -87,43 +86,29 @@ def _joint_suite(model, count, seed, dataset):
     if count > len(paired): raise ValueError(f"joint_configs cannot exceed {len(paired)}")
     return result
 
-def _worker(send, task, data_home, screen_trees, seed, suite_kind, joint_configs, model_params, ordered):
-    try:
-        X,y,train_idx,valid_idx,dates,validation_split = _load_task(task, data_home, seed)
-        X_train,X_valid,y_train,y_valid = X.iloc[train_idx],X.iloc[valid_idx],y.iloc[train_idx],y.iloc[valid_idx]
-        classification = task["task"] == "classification"
-        cls = FastForestClassifier if classification else FastForest
-        defaults = {name:value for name,value in model_params.items() if value is not None and
-            name != ("split_prior_rows" if classification else "class_weight_power")}
-        order = task.get("time_on") if ordered else None
-        if ordered and (task.get("task_type") != "temporal" or not isinstance(order,str)): raise ValueError("ordered mode requires a temporal task with time_on")
-        model = cls(seed=seed, date_columns=dates, allow_new_missing=True, order=order, **defaults)
-        if suite_kind == "marginal": suite = forest_suite(model)
-        elif suite_kind == "joint": suite = _joint_suite(model, joint_configs, seed, task["dataset"])
-        else: suite = forest_suite(model, {})
-        screened = screen(model, X_train, y_train, suite, screen_trees, seed)
-        validated = validate(model, X_train, y_train, X_valid, y_valid, suite, seed, allow_unseen_classes=True)
-        metadata = dict(task, rows=len(X), features=X.shape[1], train_rows=len(train_idx), validation_rows=len(valid_idx),
-            validation_split=validation_split, ordered=ordered, order_column=order)
-        send.send((True,sweep_rows(suite, screened, validated, metadata)))
-    except Exception: send.send((False,traceback.format_exc()))
-    finally: send.close()
+def _worker(task, data_home, screen_trees, seed, suite_kind, joint_configs, model_params, ordered):
+    X,y,train_idx,valid_idx,dates,validation_split = _load_task(task, data_home, seed)
+    X_train,X_valid,y_train,y_valid = X.iloc[train_idx],X.iloc[valid_idx],y.iloc[train_idx],y.iloc[valid_idx]
+    classification = task["task"] == "classification"
+    cls = FastForestClassifier if classification else FastForest
+    defaults = {name:value for name,value in model_params.items() if value is not None and
+        name != ("split_prior_rows" if classification else "class_weight_power")}
+    order = task.get("time_on") if ordered else None
+    if ordered and (task.get("task_type") != "temporal" or not isinstance(order,str)): raise ValueError("ordered mode requires a temporal task with time_on")
+    model = cls(seed=seed, date_columns=dates, allow_new_missing=True, order=order, **defaults)
+    if suite_kind == "marginal": suite = forest_suite(model)
+    elif suite_kind == "joint": suite = _joint_suite(model, joint_configs, seed, task["dataset"])
+    else: suite = forest_suite(model, {})
+    screened = screen(model, X_train, y_train, suite, screen_trees, seed)
+    validated = validate(model, X_train, y_train, X_valid, y_valid, suite, seed, allow_unseen_classes=True)
+    metadata = dict(task, rows=len(X), features=X.shape[1], train_rows=len(train_idx), validation_rows=len(valid_idx),
+        validation_split=validation_split, ordered=ordered, order_column=order)
+    return sweep_rows(suite, screened, validated, metadata)
 
 def run_task(task, data_home, screen_trees, seed, timeout, suite_kind="marginal", joint_configs=20, model_params=None, ordered=False):
-    context = mp.get_context("spawn")
-    receive,send = context.Pipe(False)
-    process = context.Process(target=_worker, args=(send,task,data_home,screen_trees,seed,suite_kind,joint_configs,model_params or {},ordered))
-    process.start()
-    send.close()
-    if not receive.poll(timeout):
-        _stop(process)
-        receive.close()
-        raise TimeoutError(f"task exceeded {timeout} seconds")
-    success,result = receive.recv()
-    process.join(5)
-    if process.is_alive(): _stop(process)
-    receive.close()
-    if not success: raise RuntimeError(result)
+    args = (task, data_home, screen_trees, seed, suite_kind, joint_configs, model_params or {}, ordered)
+    result = _call_timed(_worker, args, {}, timeout, wait_ready=False)
+    if result is None: raise TimeoutError(f"task exceeded {timeout} seconds")
     return result
 
 @dataclass(frozen=True)
@@ -164,12 +149,8 @@ def compare_order(task, data_home=".data/meta_benchmark", screen_trees=8, seed=4
         baseline["full_validation_loss"], ordered["full_validation_loss"], baseline["full_fit_seconds"], ordered["full_fit_seconds"],
         baseline["train_rows"], baseline["validation_rows"], ordered["order_column"])
 
-def _combined(results_dir, output):
-    files = sorted(Path(results_dir).glob("*.csv"))
-    if not files: return 0
-    rows = pd.concat((pd.read_csv(path) for path in files), ignore_index=True)
-    rows.to_csv(output, index=False)
-    return len(files)
+def _combined(frames, output):
+    if frames: pd.concat([frames[k] for k in sorted(frames)], ignore_index=True).to_csv(output, index=False)
 
 def _read_slow(path):
     if not path.exists(): return set()
@@ -223,7 +204,8 @@ def main(
     if task_names: tasks = tasks[tasks.dataset.isin({name.strip() for name in task_names.split(",") if name.strip()})]
     tasks.to_csv(output/"manifest.csv", index=False)
     slow = _read_slow(slow_path)
-    done = {p.stem for p in results_dir.glob("*.csv")}
+    frames = {p.stem:pd.read_csv(p) for p in results_dir.glob("*.csv")}
+    done = frames.keys()
     pending = tasks[~tasks.dataset.isin(done if include_slow else done|slow)].iloc[:limit].to_dict("records")
     failures = []
     print(f"{len(tasks)} tasks · {len(pending)} pending · {len(slow)} slow", flush=True)
@@ -232,9 +214,11 @@ def main(
         print(f"[{number}/{len(pending)}] {name} ({task['task']}, {int(task['rows'])}×{int(task['features'])})", flush=True)
         try:
             result = run_task(task, data_home, screen_trees, seed, task_timeout, suite_kind, joint_configs, model_params, ordered)
-            pd.DataFrame(result).to_csv(results_dir/f"{name}.csv", index=False)
-            total = _combined(results_dir, output/"all.csv")
-            print(f"  complete · {total} datasets in combined output", flush=True)
+            frame = pd.DataFrame(result)
+            frame.to_csv(results_dir/f"{name}.csv", index=False)
+            frames[name] = frame
+            _combined(frames, output/"all.csv")
+            print(f"  complete · {len(frames)} datasets in combined output", flush=True)
         except Exception as error:
             failures.append(dict(dataset=name, error=str(error)))
             if isinstance(error,TimeoutError):
@@ -242,5 +226,5 @@ def main(
                 _write_slow(slow_path, slow)
             print(f"  failed · {error}", flush=True)
     pd.DataFrame(failures, columns=["dataset","error"]).to_csv(output/"failures.csv", index=False)
-    total = _combined(results_dir, output/"all.csv")
-    print(f"finished · {total} complete · {len(failures)} failed", flush=True)
+    if len(failures) == len(pending): _combined(frames, output/"all.csv")
+    print(f"finished · {len(frames)} complete · {len(failures)} failed", flush=True)

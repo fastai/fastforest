@@ -2,7 +2,7 @@
 
 import numpy as np
 
-from .core import FastForest,FastForestClassifier,_TrainingPool,_estimated_sample_scale,_sample_indices
+from .core import FastForest,FastForestClassifier,_TrainingPool,_estimated_sample_scale,_sample_indices,_REG_DEFAULTS,_CLASS_DEFAULTS
 from .preprocessing import _take_rows
 from .tools import _level_text,_oob_loss,validate
 
@@ -25,16 +25,13 @@ def _loss(task, forest, target, weights):
 
 def _improvement(baseline, loss): return (baseline-loss)/baseline if baseline else 0.
 
-def _chosen_level(results, name, values, baseline_loss, min_improvement):
+def _chosen_level(requested, losses, baseline):
     "Convert noisy cumulative evidence into the furthest justified level."
     chosen = 0
-    losses = {}
-    for level,value in enumerate(values[1:], 1):
-        result = next(result for result in results if result.changes == {name:value})
-        losses[value] = result.validation_loss
-        improvement = _improvement(baseline_loss, result.validation_loss)
-        chosen = max(chosen, min(level, int(np.floor(improvement/min_improvement+1e-12))))
-    return values[chosen],losses
+    for level,loss in enumerate(losses.values(), 1):
+        improvement = _improvement(baseline, loss)
+        chosen = max(chosen, min(level, int(np.floor(improvement/_SIZING_MIN_IMPROVEMENT+1e-12))))
+    return (requested,*losses)[chosen]
 
 class _Auto:
     def __init__(self, autogrow=False, tree_batch_size=32, min_improvement=.01, keep_last_batch=False, max_trees=512, **kwargs):
@@ -81,36 +78,38 @@ class _Auto:
         bootstrap_rungs = tuple(value for value in _BOOTSTRAP_LEVELS if self.bootstrap_max<value<=cap) if row_sizing else ()
         if bootstrap_rungs and stats_candidate: bootstrap_rungs = bootstrap_rungs[:-1]
         node_levels = _GROW_NODE_LEVELS if self.autogrow else _NODE_LEVELS
-        bootstrap = (self.bootstrap_max,)+bootstrap_rungs
-        nodes = (self.max_node_samples,)+tuple(value for value in node_levels if value>self.max_node_samples)
-        feature_base = (.6 if isinstance(self, FastForestClassifier) else .9) if self.max_features == "capped_sqrt" else self.max_features
-        features = (self.max_features,)+(tuple(value for value in _FEATURE_LEVELS if value>feature_base)
-            if isinstance(feature_base, float) else ())
+        defaults = _CLASS_DEFAULTS if isinstance(self, FastForestClassifier) else _REG_DEFAULTS
+        feature_base = defaults["capped_sqrt_fraction"] if self.max_features == "capped_sqrt" else self.max_features
+        levels = dict(target_statistics=[False] if stats_candidate else [], bootstrap_max=bootstrap_rungs,
+            max_node_samples=[v for v in node_levels if v > self.max_node_samples],
+            max_features=[v for v in _FEATURE_LEVELS if v > feature_base] if isinstance(feature_base, float) else [])
         params = super().get_params()
-        regime = {} if row_sizing else {"target_statistics":False}
-        configs = [("defaults", {}, dict(params))]
-        if stats_candidate: configs.append(("target_statistics=false", {"target_statistics":False}, params|{"target_statistics":False}))
-        for name,values in (("bootstrap_max",bootstrap), ("max_node_samples",nodes), ("max_features",features)):
-            configs += [(f"{name}={_level_text(value)}", {name:value}, params|regime|{name:value}) for value in values[1:]]
+        configs = [("defaults", {}, params)]
+        if not row_sizing: params = params | {"target_statistics":False}
+        for name,values in levels.items():
+            for value in values:
+                change = {name:value}
+                configs.append((f"{name}={_level_text(value)}", change, params|change))
         tracking = np.sort(_sample_indices(len(X), tracking_rows, self.seed_, 5))
-        rest = np.setdiff1d(np.arange(len(X)), tracking)
+        rest = np.delete(np.arange(len(X)), tracking)
         report = validate(self, _take_rows(X, rest), _take_rows(y, rest), _take_rows(X, tracking), _take_rows(y, tracking),
             configs, seed=self.seed_, trees=8, allow_unseen_classes=True, score_train=False)
         baseline = report.results[0].validation_loss
-        stats_losses = {}
-        rung_baseline = baseline
+        losses = {name:{} for name in levels}
+        for result in report.results[1:]:
+            (name,value), = result.changes.items()
+            losses[name][value] = result.validation_loss
+        stats_losses = losses.pop("target_statistics")
         if stats_candidate:
-            off_loss = next(result.validation_loss for result in report.results if result.changes == {"target_statistics":False})
+            off_loss = stats_losses[False]
             stats_losses = {True:baseline, False:off_loss}
             if _improvement(baseline, off_loss) >= _SIZING_MIN_IMPROVEMENT: self.target_statistics = False
-            if not row_sizing: rung_baseline = off_loss
-        self.bootstrap_max,bootstrap_losses = _chosen_level(report.results, "bootstrap_max", bootstrap, baseline, _SIZING_MIN_IMPROVEMENT)
-        self.max_node_samples,node_losses = _chosen_level(report.results, "max_node_samples", nodes, rung_baseline, _SIZING_MIN_IMPROVEMENT)
-        self.max_features,feature_losses = _chosen_level(report.results, "max_features", features, rung_baseline, _SIZING_MIN_IMPROVEMENT)
+        rung_baseline = baseline if row_sizing else stats_losses[False]
+        for name,trials in losses.items(): setattr(self, name, _chosen_level(self._requested[name], trials, rung_baseline))
         current = {name:getattr(self, name) for name in self._requested}
         changes = {name:value for name,value in current.items() if value != self._requested[name]}
         self.sizing_ = dict(active=True, threshold=threshold, tracking_rows=tracking_rows, baseline_loss=baseline,
-            changes=changes, bootstrap_losses=bootstrap_losses, node_losses=node_losses, feature_losses=feature_losses,
+            changes=changes, bootstrap_losses=losses["bootstrap_max"], node_losses=losses["max_node_samples"], feature_losses=losses["max_features"],
             stats_losses=stats_losses, seconds=report.batch_seconds, **current)
 
     def fit(self, X, y):
