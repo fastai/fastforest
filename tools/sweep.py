@@ -1,14 +1,14 @@
-import multiprocessing as mp,traceback
+import traceback
 from pathlib import Path
 
 import numpy as np
 from fastcore.script import call_parse
 from sklearn.model_selection import train_test_split
 
-from fastforest.bench import _stop
+from fastforest.bench import _spawn
 from fastforest.datasets import Dataset,_rows,load_data,split_indices
 from fastforest import FastForest,FastForestClassifier
-from fastforest.tools import forest_params,forest_suite,screen,sweep_rows,validate,write_csv
+from fastforest.tools import _max_features,forest_params,forest_suite,screen,sweep_rows,validate,write_csv
 
 def _values(raw, parse, name, none=False):
     tokens = [token.strip() for token in raw.split(",")]
@@ -24,8 +24,6 @@ def _boolean(token):
     if token.lower() in ("true", "1", "yes"): return True
     if token.lower() in ("false", "0", "no"): return False
     raise ValueError
-
-def _feature(token): return token.lower() if token.lower() in ("capped_sqrt", "sqrt") else float(token)
 
 def _setup(task, levels):
     cls = FastForestClassifier if task in ("classification", "multilabel") else FastForest
@@ -58,30 +56,20 @@ def _worker(send, dataset, data_home, max_rows, seed, screen_trees, levels):
     except BaseException: send.send(("error", traceback.format_exc()))
     finally: send.close()
 
-def _receive(receive, process, timeout, phase):
-    if not receive.poll(timeout):
-        _stop(process)
-        raise TimeoutError(f"{phase} exceeded {timeout} seconds")
+def _phase(receive, expected, timeout, phase):
+    if not receive.poll(timeout): raise TimeoutError(f"{phase} exceeded {timeout} seconds")
     status,result = receive.recv()
     if status == "error": raise RuntimeError(result)
-    return status,result
+    if status != expected: raise RuntimeError(f"expected {expected}, got {status!r}")
+    return result
 
 def _run(dataset, data_home, max_rows, seed, screen_trees, load_timeout, screen_timeout, validation_timeout, levels):
-    context = mp.get_context("spawn")
-    receive,send = context.Pipe(False)
-    process = context.Process(target=_worker, args=(send,dataset,data_home,max_rows,seed,screen_trees,levels))
-    process.start()
-    send.close()
-    status,meta = _receive(receive, process, load_timeout, "dataset loading")
-    if status != "ready": raise RuntimeError(f"expected ready message, got {status!r}")
-    status,screen_report = _receive(receive, process, screen_timeout, "eight-tree OOB screen")
-    if status != "screen": raise RuntimeError(f"expected screen result, got {status!r}")
-    status,validation_report = _receive(receive, process, validation_timeout, "full-tree validation sweep")
-    if status != "validation": raise RuntimeError(f"expected validation result, got {status!r}")
-    process.join(5)
-    if process.is_alive(): _stop(process)
-    receive.close()
-    return meta,screen_report,validation_report
+    with _spawn(_worker, dataset, data_home, max_rows, seed, screen_trees, levels) as (receive,process):
+        meta = _phase(receive, "ready", load_timeout, "dataset loading")
+        screen_report = _phase(receive, "screen", screen_timeout, "eight-tree OOB screen")
+        validation_report = _phase(receive, "validation", validation_timeout, "full-tree validation sweep")
+        process.join(5)
+        return meta,screen_report,validation_report
 
 @call_parse
 def main(
@@ -127,7 +115,7 @@ def main(
         "stat_components":_values(stat_components, int, "stat_components"),
         "cutoff_divisor":_values(cutoff_divisor, float, "cutoff_divisor"),
         "random_splitter":_values(random_splitter, _boolean, "random_splitter"),
-        "max_features":_values(max_features, _feature, "max_features"),
+        "max_features":_values(max_features, _max_features, "max_features"),
     }
     meta,screen_report,validation_report = _run(str(dataset), data_home, max_rows, seed, screen_trees,
         load_timeout, screen_timeout, validation_timeout, levels)

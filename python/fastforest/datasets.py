@@ -122,12 +122,16 @@ def valid_parquet(path):
     try: pq.read_metadata(path); return True
     except (OSError,ValueError): return False
 
+def _read_amlb(folder, target=None):
+    frame = pd.read_parquet(folder/"data.pq")
+    if not isinstance(target,str) or not target:
+        with open(folder/"metadata.json") as handle: target = json.load(handle)["data_set_description"].get("default_target_attribute")
+    if not target or target not in frame: raise ValueError(f"invalid target {target!r}")
+    return frame.drop(columns=target),frame[target]
+
 def load_amlb(dataset, data_home):
     "Load one locally cached AMLB table with its OpenML target metadata."
-    folder = Path(data_home)/"meta_benchmark"/"amlb"/_amlb[dataset][0]
-    frame = pd.read_parquet(folder/"data.pq")
-    with open(folder/"metadata.json") as handle: target = json.load(handle)["data_set_description"]["default_target_attribute"]
-    return frame.drop(columns=target),frame[target]
+    return _read_amlb(Path(data_home)/"meta_benchmark"/"amlb"/_amlb[dataset][0])
 
 def _download_stream(url, path, timeout=180):
     part = Path(path).with_suffix(Path(path).suffix + ".part")

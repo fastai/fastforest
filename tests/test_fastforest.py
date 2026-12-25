@@ -354,6 +354,8 @@ def test_bounded_pool_defaults_story(tmp_path):
     assert screened.sizing_["active"] is True and screened.sizing_["threshold"] == 3600
     assert len(screened.sizing_["stats_losses"]) == 2 and screened.sizing_["bootstrap_losses"] == {}
     assert screened.target_statistics is True
+    boundary = AutoForest(seed=42, min_node_size=10_000).fit(np.tile(big_cat, (128,1)), np.tile(leveled,128))
+    assert boundary.sizing_["stats_losses"] and list(boundary.sizing_["bootstrap_losses"]) == [320_000]
     automatic = AutoForest(autogrow=True, tree_batch_size=8, max_trees=16, min_improvement=.99, bootstrap_max=100, seed=42).fit(X[:600], y[:600])
     assert automatic.n_trees_ == 8 and len(automatic.tree_history_) == 2
     assert automatic.tree_history_[-1]["accepted"] is False and automatic.sizing_["active"] is True

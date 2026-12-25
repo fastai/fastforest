@@ -50,6 +50,7 @@ d = { 'settings': { 'branch': 'main',
                                   'fastforest.bench._stop': ('bench.html#_stop', 'python/fastforest/bench.py'),
                                   'fastforest.bench._receive': ('bench.html#_receive', 'python/fastforest/bench.py'),
                                   'fastforest.bench.call_timed': ('bench.html#call_timed', 'python/fastforest/bench.py'),
+                                  'fastforest.bench._spawn': ('bench.html#_spawn', 'python/fastforest/bench.py'),
                                   'fastforest.bench._call_timed': ('bench.html#_call_timed', 'python/fastforest/bench.py'),
                                   'fastforest.bench._machine': ('bench.html#_machine', 'python/fastforest/bench.py'),
                                   'fastforest.bench._version': ('bench.html#_version', 'python/fastforest/bench.py'),
@@ -77,8 +78,6 @@ d = { 'settings': { 'branch': 'main',
                                                                               'python/fastforest/bench.py'),
                                   'fastforest.bench.profile_fit': ('bench.html#profile_fit', 'python/fastforest/bench.py'),
                                   'fastforest.bench._opt_int': ('bench.html#_opt_int', 'python/fastforest/bench.py'),
-                                  'fastforest.bench._max_features': ('bench.html#_max_features', 'python/fastforest/bench.py'),
-                                  'fastforest.bench._replacement': ('bench.html#_replacement', 'python/fastforest/bench.py'),
                                   'fastforest.bench.compare': ('bench.html#compare', 'python/fastforest/bench.py')}}}
 
 docs = {'Docs': ['fastforest.bench']}
