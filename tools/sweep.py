@@ -25,7 +25,7 @@ def _boolean(token):
     if token.lower() in ("false", "0", "no"): return False
     raise ValueError
 
-def _feature(token): return "sqrt" if token.lower() == "sqrt" else float(token)
+def _feature(token): return token.lower() if token.lower() in ("capped_sqrt", "sqrt") else float(token)
 
 def _setup(task, levels):
     cls = FastForestClassifier if task in ("classification", "multilabel") else FastForest
@@ -92,10 +92,11 @@ def main(
     bootstrap_max:str="default,80000,160000", # Model default first; none disables the cap
     replacement:str="none,true,false", # Baseline first; none uses the adaptive task/row rule
     max_node_samples:str="default,160,640,1280,2560", # Model default first
+    max_cuts:str="default,none,15", # Cap on random continuous cutoffs per feature; none for exact
     split_prior_rows:str="default,1,5,8", # Regression split-score prior rows
     class_weight_power:str="default,0,0.25,0.5,1", # Classification inverse-frequency weighting
     max_labels:str="default,4,16,32,none", # Multi-label labels/projections scored per node
-    multilabel_split:str="default,entropy_uniform,gaussian_node_std,rademacher_node_std", # Multi-label split strategy
+    multilabel_split:str="default,entropy_uniform,gaussian_node_std", # Multi-label split strategy
     stat_components:str="default,2,4", # Multi-label target-statistic principal components
     cutoff_divisor:str="default", # Model default first; relevant to the random splitter
     random_splitter:str="false",  # Baseline first
@@ -118,6 +119,7 @@ def main(
         "bootstrap_max":_values(bootstrap_max, int, "bootstrap_max", True),
         "replacement":_values(replacement, _boolean, "replacement", True),
         "max_node_samples":_values(max_node_samples, int, "max_node_samples"),
+        "max_cuts":_values(max_cuts, int, "max_cuts", True),
         "split_prior_rows":_values(split_prior_rows, float, "split_prior_rows"),
         "class_weight_power":_values(class_weight_power, float, "class_weight_power"),
         "max_labels":_values(max_labels, int, "max_labels", True),

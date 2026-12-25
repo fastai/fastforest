@@ -3,7 +3,7 @@ import numpy as np,pyarrow as pa
 from ._core import Forest as _Forest
 from ._core import ClassifierForest as _ClassifierForest
 from ._core import _defaults as _native_defaults
-from ._core import _fit_plan,_resolve_replacement,_sample_indices
+from ._core import _fit_plan,_sample_indices
 from ._core import _load_model,_save_classification,_save_regression
 from ._core import _predict_classification_file,_predict_regression_file
 from ._core import _compile_classification,_compile_regression
@@ -14,14 +14,16 @@ from .sklearn import sklearn_hist_preprocessor,sklearn_preprocessor
 _REG_DEFAULTS,_CLASS_DEFAULTS = _native_defaults(False),_native_defaults(True)
 
 __all__ = ["FastForest", "FastForestClassifier", "load", "ColumnInfo", "Importance", "Explanation", "PartialDependence", "FeatureRelations", "FeatureDependence",
-    "permutation_importance", "drop_column_importance", "partial_dependence", "feature_relations", "feature_dependence",
+    "permutation_importance", "prediction_importance", "drop_column_importance", "partial_dependence", "feature_relations", "feature_dependence",
     "sklearn_preprocessor", "sklearn_hist_preprocessor", "__version__"]
 
 def _target(y, indices=None, *, regression=False):
     "Select a one-dimensional target, converting regression values to contiguous float32."
     y = np.asarray(_take_rows(y, indices))
     if y.ndim != 1: raise ValueError("y must be a one-dimensional array")
-    if not regression: return y
+    if not regression:
+        if _has_missing(y): raise ValueError("class labels cannot be missing")
+        return y
     try: return np.ascontiguousarray(y, dtype=np.float32)
     except (TypeError,ValueError) as error: raise ValueError("y must be numeric") from error
 
@@ -34,7 +36,6 @@ def _has_missing(arr):
 def _class_vector(y, indices):
     "Map arbitrary class labels to contiguous native integer IDs."
     y = _target(y, indices)
-    if _has_missing(y): raise ValueError("class labels cannot be missing")
     try: classes,codes = np.unique(y, return_inverse=True)
     except TypeError as error: raise ValueError("class labels must be mutually comparable") from error
     if len(classes) < 2: raise ValueError("classification requires at least two classes")
@@ -45,47 +46,32 @@ def _is_multilabel(y):
     if isinstance(y, (pa.Table, pa.RecordBatch)) or getattr(y, "columns", None) is not None: return True
     if isinstance(y, (pa.Array, pa.ChunkedArray)): return False
     if (ndim := getattr(y, "ndim", None)) is not None: return ndim == 2
-    if isinstance(y, (list, tuple)) and (not y or y[0] is None or isinstance(y[0], (str, bytes, bytearray, int, float, bool, np.generic))): return False
+    if isinstance(y, (list, tuple)) and (not y or np.ndim(y[0]) == 0): return False
     return np.asarray(y).ndim == 2
 
 def _multilabel_source(y, indices):
-    "Extract `(labels, named, is_bool, arr)` from an Arrow table, DataFrame, or array."
+    "Extract `(labels, named, arr)` from an Arrow table, DataFrame, or array."
     sub = _take_rows(y, indices)
     if isinstance(sub, (pa.Table, pa.RecordBatch)):
         if any(col.null_count for col in sub.columns): raise ValueError("multi-label targets cannot be missing")
-        is_bool = bool(sub.num_columns) and all(pa.types.is_boolean(field.type) for field in sub.schema)
         arr = np.column_stack([col.to_numpy(zero_copy_only=False) for col in sub.columns]) if sub.num_columns else np.empty((len(sub), 0), dtype=np.uint8)
-        return tuple(str(name) for name in sub.schema.names),True,is_bool,arr
+        return tuple(str(name) for name in sub.schema.names),True,arr
     if getattr(sub, "columns", None) is not None:
         if sub.isna().any().any(): raise ValueError("multi-label targets cannot be missing")
-        return tuple(str(name) for name in sub.columns),True,bool(len(sub.columns)) and all(dt.kind == "b" for dt in sub.dtypes),sub.to_numpy()
+        return tuple(str(name) for name in sub.columns),True,sub.to_numpy()
     arr = np.asarray(sub)
     if arr.ndim != 2: raise ValueError("y must be a one- or two-dimensional array")
-    return tuple(range(arr.shape[1])),False,arr.dtype == np.bool_,arr
-
-def _binary_codes(arr, is_bool):
-    kind = arr.dtype.kind
-    if is_bool or kind == "b": return np.ascontiguousarray(arr, dtype=np.uint8)
-    bad = ValueError("multi-label targets must be binary (0/1 or boolean)")
-    if kind in "iu":
-        if arr.size and (arr.min() < 0 or arr.max() > 1): raise bad
-    else:
-        if _has_missing(arr): raise ValueError("multi-label targets cannot be missing")
-        if kind != "f":
-            try: arr = np.asarray(arr, dtype=np.float64)
-            except (TypeError,ValueError) as error: raise bad from error
-        if np.any((arr != 0) & (arr != 1)): raise bad
-    return np.ascontiguousarray(arr, dtype=np.uint8)
+    return tuple(range(arr.shape[1])),False,arr
 
 def _multilabel_matrix(y, indices, expected_labels=None):
     "Validate and convert a two-dimensional binary target to contiguous uint8."
-    labels,named,is_bool,arr = _multilabel_source(y, indices)
+    labels,named,arr = _multilabel_source(y, indices)
     if arr.shape[1] == 0: raise ValueError("multi-label classification requires at least one label")
     if named and len(set(labels)) != len(labels): raise ValueError("multi-label names must be unique")
     if expected_labels is not None:
         if len(labels) != len(expected_labels): raise ValueError(f"expected {len(expected_labels)} labels, got {len(labels)}")
         if named and labels != tuple(str(name) for name in expected_labels): raise ValueError("validation label columns must match training labels")
-    return np.asarray(labels),_binary_codes(arr, is_bool),is_bool
+    return np.asarray(labels),_binary_codes(arr, "multi-label targets must be binary (0/1 or boolean)", "multi-label targets cannot be missing")
 
 def _label_weights(spec, labels):
     "Resolve optional per-label split and tracking weights to a contiguous float32 vector."
@@ -124,16 +110,14 @@ class _TrainingPool:
         elif statistics is not None: stats["target_statistics"] = statistics
         self.encoder = _Encoder(model.missing_values, model.date_columns, model.allow_new_missing, seed, stats, model.order, sample_rows,
             detrend=getattr(model, "detrend", False))
-        self.multilabel,self.bool_labels,self.label_weights = False,False,None
+        self.multilabel,self.label_weights = False,None
         self.classes,self.sample_scale = None,1
         if not isinstance(model, FastForestClassifier):
             self.target = _target(y, indices, regression=True)
             self.encoded = self.encoder.fit_transform(X, indices, y=self.target)
         elif _is_multilabel(y):
-            if model.class_weight_power != _CLASS_DEFAULTS["class_weight_power"]:
-                raise ValueError("class_weight_power applies only to single-target classification; use label_weights for multi-label")
             self.multilabel = True
-            self.classes,self.target,self.bool_labels = _multilabel_matrix(y, indices)
+            self.classes,self.target = _multilabel_matrix(y, indices)
             self.label_weights = _label_weights(model.label_weights, self.classes)
             self.encoded = self.encoder.fit_transform(X, indices, y_multilabel=(self.target, self.label_weights))
         else:
@@ -178,7 +162,7 @@ def _saved_metadata(model):
 
 def load(path):
     "Load a portable `.ffm` regression or classification model."
-    task,encoder,regression,classifier,metadata,classes,boolean = _load_model(str(path))
+    task,encoder,regression,classifier,metadata,classes = _load_model(str(path))
     markers,dates,params = metadata
     markers = [_loaded_scalar(value) for value in markers]
     params = {name:_loaded_scalar(value) for name,value in params}
@@ -188,24 +172,25 @@ def load(path):
     model = FastForestClassifier(**params)
     model.classes_ = np.asarray([_loaded_scalar(value) for value in classes])
     model.n_classes_ = len(model.classes_)
-    return _finish_classifier(model, adapted, classifier, None, None, boolean)
+    return _finish_classifier(model, adapted, classifier, None, None)
 
 def _native_max_features(value):
-    "Check the public feature selection, returning None for the square root."
-    if value == "sqrt": return None
+    "Check the public feature selection: 'capped_sqrt', 'sqrt', or a float in (0, 1]."
+    if value in ("capped_sqrt", "sqrt"): return value
     if isinstance(value, (float, np.floating)) and np.isfinite(value) and 0 < value <= 1: return float(value)
-    raise ValueError("max_features must be 'sqrt' or a float in (0, 1]")
+    raise ValueError("max_features must be 'capped_sqrt', 'sqrt', or a float in (0, 1]")
 
 _STAT_PARAMS = ("target_statistics", "min_rows_per_level", "min_stat_agreement", "stat_components", "frequency", "natural_sort")
 
-def _native_config(params, replacement, plan, target_rows, seed, oob, multilabel=False):
-    "Build the native fit-configuration dict from public parameters and a resolved `(n_trees, rows_per_tree)` plan."
+def _native_config(params, plan, target_rows, seed, oob, multilabel):
+    "Build the native fit-configuration dict from public parameters and a resolved `(n_trees, rows_per_tree, pool_rows, replacement)` plan."
     power = params.get("class_weight_power", _CLASS_DEFAULTS["class_weight_power"])
     if multilabel and power != _CLASS_DEFAULTS["class_weight_power"]:
         raise ValueError("class_weight_power applies only to single-target classification; use label_weights for multi-label")
     return dict(n_trees=plan[0], min_node_size=params["min_node_size"], bootstrap_fraction=params["bootstrap_fraction"],
-        bootstrap_max=params["bootstrap_max"], sample_rows=min(plan[1], target_rows), replacement=replacement,
-        max_node_samples=params["max_node_samples"], split_prior_rows=params.get("split_prior_rows", _REG_DEFAULTS["split_prior_rows"]),
+        bootstrap_max=params["bootstrap_max"], sample_rows=min(plan[1], target_rows), replacement=plan[3],
+        max_node_samples=params["max_node_samples"], max_cuts=params.get("max_cuts", _REG_DEFAULTS["max_cuts"]),
+        split_prior_rows=params.get("split_prior_rows", _REG_DEFAULTS["split_prior_rows"]),
         class_weight_power=power, cutoff_divisor=params["cutoff_divisor"], seed=seed, oob=oob,
         random_splitter=params["random_splitter"], max_features=_native_max_features(params["max_features"]),
         max_labels=params.get("max_labels", _CLASS_DEFAULTS["max_labels"]),
@@ -233,11 +218,10 @@ def _finish_regression(model, encoder, native, pool_indices):
         model.oob_prediction_ = model.oob_prediction_ + encoder.trend[1][native.oob_indices]
     return model
 
-def _finish_classifier(model, encoder, native, pool_indices, target, bool_labels=False):
+def _finish_classifier(model, encoder, native, pool_indices, target):
     "Attach native classification results to a fitted public estimator."
     _finish_common(model, encoder, native, pool_indices)
     model.multilabel_ = bool(native.is_multilabel)
-    model._bool_labels = bool(bool_labels)
     model.prediction_trees_per_batch_ = native.prediction_trees_per_batch
     model.oob_decision_function_ = native.oob_decision_function
     local_oob = native.oob_indices
@@ -267,20 +251,20 @@ class _ForestFacade:
     def _fit(self, X, y, trees, seed, grow=None):
         if len(X) != len(y): raise ValueError(f"X has {len(X)} rows but y has {len(y)} values")
         classifier = isinstance(self, FastForestClassifier)
-        self.replacement_ = _resolve_replacement(len(X), self.replacement, classifier)
-        def plan(scale): return _fit_plan(len(X), trees, self.bootstrap_fraction, self.bootstrap_max, self.replacement_, self.oob, scale)
+        def plan(scale): return _fit_plan(len(X), trees, self.bootstrap_fraction, self.bootstrap_max, self.replacement, self.oob, scale, classifier)
         estimate = _estimated_sample_scale(y, seed) if classifier else 1
         resolved = plan(estimate)
+        self.replacement_ = resolved[3]
         indices = _pool_indices(len(X), resolved[2], seed)
         pool = _TrainingPool(self, X, y, indices, seed, resolved[1])
         if pool.sample_scale != estimate: resolved = plan(pool.sample_scale)
         def fit_batch(seed, tracking=None):
-            config = _native_config(self.get_params(), self.replacement_, resolved, len(pool.target), seed, self.oob, pool.multilabel)
+            config = _native_config(self.get_params(), resolved, len(pool.target), seed, self.oob, pool.multilabel)
             return pool.fit([config], tracking=tracking)[0]
         native = grow(fit_batch, pool.target, pool.sample_scale, pool.label_weights) if grow else fit_batch(seed)
         if not classifier: return _finish_regression(self, pool.encoder, native, indices)
         self.classes_,self.n_classes_ = pool.classes,len(pool.classes)
-        return _finish_classifier(self, pool.encoder, native, indices, pool.target, pool.bool_labels)
+        return _finish_classifier(self, pool.encoder, native, indices, pool.target)
 
     def split_importance(self, feature_names=None):
         "Return fast split-gain importance; prefer permutation importance for reliable analysis."
@@ -289,15 +273,21 @@ class _ForestFacade:
         values = np.asarray(self.feature_importances_)
         return Importance(names, values, np.zeros_like(values), np.nan, "split-gain")
 
-    def _importance_defaults(self, kwargs):
+    def _importance_defaults(self, kwargs, *, metric=True):
+        if self._model is None: raise RuntimeError(f"{type(self).__name__} must be fitted before importance analysis")
         kwargs.setdefault("feature_names", self._encoder.input_names)
         kwargs.setdefault("features", self._encoder.analysis_groups)
-        if self._analysis_metric is not None: kwargs.setdefault("metric", self._analysis_metric)
+        if metric and self._analysis_metric is not None: kwargs.setdefault("metric", self._analysis_metric)
 
     def feature_importance(self, X=None, y=None, method="permutation", **kwargs):
-        "Measure feature importance, using reliable validation-set permutation by default."
+        "Measure feature importance by validation permutation, prediction movement, or split gain."
         if method == "split": return self.split_importance(kwargs.pop("feature_names", None))
-        if method != "permutation": raise ValueError("method must be 'permutation' or 'split'")
+        if method == "prediction":
+            if X is None: raise ValueError("prediction importance requires X")
+            if y is not None: raise ValueError("prediction importance does not take y")
+            self._importance_defaults(kwargs, metric=False)
+            return prediction_importance(self, X, **kwargs)
+        if method != "permutation": raise ValueError("method must be 'permutation', 'prediction', or 'split'")
         if X is None or y is None: raise ValueError("permutation importance requires X and y")
         self._importance_defaults(kwargs)
         return permutation_importance(self, X, y, **kwargs)
@@ -306,6 +296,11 @@ class _ForestFacade:
         "Measure importance by refitting without each feature or feature group."
         self._importance_defaults(kwargs)
         return drop_column_importance(self, X_train, y_train, X_valid, y_valid, **kwargs)
+
+    def partial_dependence(self, X, features, **kwargs):
+        "Compute partial dependence and ICE values for one or two features."
+        if self._model is None: raise RuntimeError(f"{type(self).__name__} must be fitted before analysis")
+        return partial_dependence(self, X, features, **kwargs)
 
     def get_params(self):
         "Return constructor parameters."
@@ -324,7 +319,8 @@ class FastForest(_ForestFacade):
     "A fast approximate-forest regressor."
     def __init__(self, n_trees=_REG_DEFAULTS["n_trees"], min_node_size=_REG_DEFAULTS["min_node_size"],
         bootstrap_fraction=_REG_DEFAULTS["bootstrap_fraction"], bootstrap_max=_REG_DEFAULTS["bootstrap_max"], replacement=None,
-        max_node_samples=_REG_DEFAULTS["max_node_samples"], split_prior_rows=_REG_DEFAULTS["split_prior_rows"],
+        max_node_samples=_REG_DEFAULTS["max_node_samples"], max_cuts=_REG_DEFAULTS["max_cuts"],
+        split_prior_rows=_REG_DEFAULTS["split_prior_rows"],
         cutoff_divisor=_REG_DEFAULTS["cutoff_divisor"], random_splitter=_REG_DEFAULTS["random_splitter"],
         max_features=_REG_DEFAULTS["max_features"], seed=_REG_DEFAULTS["seed"], oob=_REG_DEFAULTS["oob"], missing_values=None,
         date_columns=None, allow_new_missing=_REG_DEFAULTS["allow_new_missing"],
@@ -374,10 +370,6 @@ class FastForest(_ForestFacade):
         if len(names) != self.n_features_in_: raise ValueError("feature_names must have one name per column")
         return Explanation(prediction, bias, contributions, values, names)
 
-    def partial_dependence(self, X, features, **kwargs):
-        "Compute partial dependence and ICE values for one or two features."
-        return partial_dependence(self, X, features, **kwargs)
-
 class FastForestClassifier(_ForestFacade):
     "A fast multiclass and multi-label approximate-forest classifier."
     @property
@@ -385,7 +377,8 @@ class FastForestClassifier(_ForestFacade):
 
     def __init__(self, n_trees=_CLASS_DEFAULTS["n_trees"], min_node_size=_CLASS_DEFAULTS["min_node_size"],
         bootstrap_fraction=_CLASS_DEFAULTS["bootstrap_fraction"], bootstrap_max=_CLASS_DEFAULTS["bootstrap_max"], replacement=None,
-        max_node_samples=_CLASS_DEFAULTS["max_node_samples"], class_weight_power=_CLASS_DEFAULTS["class_weight_power"], max_labels=_CLASS_DEFAULTS["max_labels"],
+        max_node_samples=_CLASS_DEFAULTS["max_node_samples"], max_cuts=_CLASS_DEFAULTS["max_cuts"],
+        class_weight_power=_CLASS_DEFAULTS["class_weight_power"], max_labels=_CLASS_DEFAULTS["max_labels"],
         multilabel_split=_CLASS_DEFAULTS["multilabel_split"], label_weights=None, cutoff_divisor=_CLASS_DEFAULTS["cutoff_divisor"],
         random_splitter=_CLASS_DEFAULTS["random_splitter"], max_features=_CLASS_DEFAULTS["max_features"], seed=_CLASS_DEFAULTS["seed"],
         oob=_CLASS_DEFAULTS["oob"], missing_values=None, date_columns=None, allow_new_missing=_CLASS_DEFAULTS["allow_new_missing"],
@@ -402,16 +395,14 @@ class FastForestClassifier(_ForestFacade):
     def predict(self, X):
         "Predict class labels or multi-label binary indicators for feature rows `X`."
         if self._model is None: raise RuntimeError("FastForestClassifier must be fitted before prediction")
-        if self.multilabel_:
-            preds = self.predict_proba(X) >= .5
-            return preds if self._bool_labels else preds.astype(np.uint8)
+        if self.multilabel_: return (self.predict_proba(X) >= .5).astype(np.uint8)
         return self.classes_[self._encoder.predict(self._model, X)]
 
     def save(self, path):
         "Save this fitted classifier and preprocessing schema to a portable `.ffm` file."
         if self._model is None: raise RuntimeError("FastForestClassifier must be fitted before saving")
         _save_classification(str(path), self._encoder._native, self._model, _saved_metadata(self),
-            [_saved_scalar(value) for value in self.classes_], self._bool_labels)
+            [_saved_scalar(value) for value in self.classes_])
 
     def predict_file(self, input, output, batch_size=65_536, proba=False):
         "Stream class predictions or probabilities with bounded memory."
@@ -426,4 +417,5 @@ class FastForestClassifier(_ForestFacade):
             [_saved_scalar(value) for value in self.classes_], str(output))
 
 from .analysis import (Explanation, FeatureDependence, FeatureRelations, Importance, PartialDependence,
-    _average_precision, drop_column_importance, feature_dependence, feature_relations, partial_dependence, permutation_importance)
+    _average_precision, _binary_codes, drop_column_importance, feature_dependence, feature_relations, partial_dependence, permutation_importance,
+    prediction_importance)

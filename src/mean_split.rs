@@ -4,7 +4,7 @@ use rand::rngs::StdRng;
 use crate::split::Tally;
 
 #[derive(Clone, Copy, Default)]
-pub(crate) struct Sums { target: f32, square: f32, count: usize }
+pub(crate) struct Sums { pub(crate) target: f32, pub(crate) square: f32, pub(crate) count: usize }
 
 impl Sums {
     fn add(&mut self, target: f32, square: f32, count: usize) {
@@ -12,6 +12,20 @@ impl Sums {
         self.square += square;
         self.count += count;
     }
+
+    fn sub(self, other: Self) -> Self { Self { target: self.target - other.target, square: self.square - other.square, count: self.count - other.count } }
+}
+
+/// Shrinks a side's mean towards its parent's, so that a small child needs a clear difference.
+#[inline(always)]
+pub(crate) fn std_loss(side: Sums, total_count: usize, parent_mean: f32, prior_rows: f32) -> f32 {
+    let n = side.count as f32;
+    let mean = side.target / n;
+    let spread = side.square - if prior_rows == 0.0 { side.target * side.target / n } else { side.target * mean };
+    let variance = if side.count == 1 { 0.0 } else { (spread / (n - 1.0)).max(0.0) };
+    let shrink = prior_rows / (n + prior_rows);
+    let residual = mean - parent_mean;
+    -(variance + shrink * shrink * residual * residual).sqrt() * n / total_count as f32
 }
 
 /// Scores cuts by the standard deviation left in each child.
@@ -23,17 +37,8 @@ impl<'a> MeanTally<'a> {
     /// The mean target of the rows that the last cut was judged on.
     pub(crate) fn mean(&self) -> f32 { self.mean }
 
-    /// Shrinks the side's mean towards its parent's, so that a small child needs a clear difference.
     #[inline(always)]
-    fn loss(&self, target: f32, square: f32, count: usize) -> f32 {
-        let n = count as f32;
-        let mean = target / n;
-        let spread = square - if self.prior_rows == 0.0 { target * target / n } else { target * mean };
-        let variance = if count == 1 { 0.0 } else { (spread / (n - 1.0)).max(0.0) };
-        let shrink = self.prior_rows / (n + self.prior_rows);
-        let residual = mean - self.mean;
-        -(variance + shrink * shrink * residual * residual).sqrt() * n / self.total.count as f32
-    }
+    fn loss(&self, side: Sums) -> f32 { std_loss(side, self.total.count, self.mean, self.prior_rows) }
 }
 
 impl Tally for MeanTally<'_> {
@@ -46,12 +51,12 @@ impl Tally for MeanTally<'_> {
         rows[1..].iter().all(|&row| (self.y[row as usize] - first).abs() <= 1.0e-8 + 1.0e-5 * first.abs())
     }
 
-    fn begin(&mut self, rows: &[u32], _rng: &mut StdRng) -> f32 {
+    fn begin(&mut self, rows: &[u32], _full_node: bool, _rng: &mut StdRng) -> f32 {
         let mut total = Sums::default();
         for (pos, &row) in rows.iter().enumerate() { self.add_row(&mut total, row as usize, pos); }
         self.total = total;
         self.mean = total.target / total.count as f32;
-        self.loss(total.target, total.square, total.count)
+        self.loss(total)
     }
 
     fn clear_bins(&mut self, bins: usize) {
@@ -83,8 +88,5 @@ impl Tally for MeanTally<'_> {
     fn count(&self, side: &Sums) -> usize { side.count }
 
     #[inline(always)]
-    fn score(&self, left: &Sums) -> f32 {
-        self.loss(left.target, left.square, left.count)
-            + self.loss(self.total.target - left.target, self.total.square - left.square, self.total.count - left.count)
-    }
+    fn score(&self, left: &Sums) -> f32 { self.loss(*left) + self.loss(self.total.sub(*left)) }
 }

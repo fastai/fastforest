@@ -10,7 +10,7 @@ if TYPE_CHECKING: from .core import *
 from .reload import reloadlib
 
 __all__ = ["FastForest", "FastForestClassifier", "load", "ColumnInfo", "Importance", "Explanation", "PartialDependence",
-    "FeatureRelations", "FeatureDependence", "permutation_importance", "drop_column_importance", "partial_dependence",
+    "FeatureRelations", "FeatureDependence", "permutation_importance", "prediction_importance", "drop_column_importance", "partial_dependence",
     "feature_relations", "feature_dependence", "sklearn_preprocessor", "sklearn_hist_preprocessor", "__version__"]
 
 def __getattr__(name):

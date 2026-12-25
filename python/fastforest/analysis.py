@@ -58,30 +58,82 @@ def _binary_ap(y, score):
     prev[0],prev[1:] = 0.,tps[:-1]
     return float(np.sum((tps-prev)*(tps/(ends+1)))/pos)
 
-def _binary_targets(y):
-    err = ValueError("average_precision requires binary or multi-label targets")
-    if y.dtype.kind == "b": return y.astype(np.uint8, copy=False)
-    if y.dtype.kind in "iu":
-        if y.size and (y.min() < 0 or y.max() > 1): raise err
-        return y.astype(np.uint8, copy=False)
-    if y.dtype.kind == "O":
-        if not all(isinstance(v, (bool, np.bool_, int, np.integer, float, np.floating)) for v in y.ravel()): raise err
-        y = np.asarray(y, dtype=np.float64)
-    if y.dtype.kind == "f":
-        if np.isnan(y).any() or np.any((y != 0) & (y != 1)): raise err
-        return y.astype(np.uint8, copy=False)
-    raise err
+_AP_ERR = "average_precision requires binary or multi-label targets"
+
+def _binary_codes(arr, error, missing=None):
+    "Validate binary `0`/`1` or boolean values and return contiguous uint8 codes."
+    kind = arr.dtype.kind
+    if kind == "b": return np.ascontiguousarray(arr, dtype=np.uint8)
+    if kind in "iu":
+        if arr.size and (arr.min() < 0 or arr.max() > 1): raise ValueError(error)
+        return np.ascontiguousarray(arr, dtype=np.uint8)
+    if kind == "O":
+        if missing and (np.equal(arr, None).any() or np.not_equal(arr, arr).any()): raise ValueError(missing)
+        if not all(isinstance(v, (int, float, np.bool_, np.integer, np.floating)) for v in arr.ravel()): raise ValueError(error)
+        arr = np.asarray(arr, dtype=np.float64)
+        kind = "f"
+    if kind == "f":
+        if np.isnan(arr).any(): raise ValueError(missing or error)
+        if np.any((arr != 0) & (arr != 1)): raise ValueError(error)
+        return np.ascontiguousarray(arr, dtype=np.uint8)
+    raise ValueError(error)
 
 def _average_precision(y, proba):
-    y,proba = _binary_targets(np.asarray(y)),np.asarray(proba, dtype=np.float64)
+    y,proba = _binary_codes(np.asarray(y), _AP_ERR),np.asarray(proba, dtype=np.float64)
     if y.ndim == 1:
         if proba.ndim == 2 and proba.shape == (len(y), 2): return _binary_ap(y, proba[:,1])
         if proba.ndim == 1 and len(proba) == len(y): return _binary_ap(y, proba)
-        raise ValueError("average_precision requires binary or multi-label targets")
+        raise ValueError(_AP_ERR)
     if y.ndim == 2 and proba.shape == y.shape:
         valid = [v for j in range(y.shape[1]) if not np.isnan(v := _binary_ap(y[:,j], proba[:,j]))]
         return float(np.mean(valid)) if valid else np.nan
-    raise ValueError("average_precision requires binary or multi-label targets")
+    raise ValueError(_AP_ERR)
+
+def _target_names(y):
+    if isinstance(y, (pa.Table, pa.RecordBatch)): return tuple(str(name) for name in y.schema.names)
+    if getattr(y, "columns", None) is not None: return tuple(str(name) for name in y.columns)
+    return None
+
+def _validate_targets(model, y):
+    if not getattr(model, "multilabel_", False): return
+    names = _target_names(y)
+    if names is None: return
+    expected = tuple(str(name) for name in model.classes_)
+    if len(names) != len(expected): raise ValueError(f"expected {len(expected)} target columns, got {len(names)}")
+    if names != expected: raise ValueError("target columns must match training labels")
+
+def _select_target(classes, target):
+    is_bool = isinstance(target, (bool, np.bool_))
+    for i,label in enumerate(classes):
+        if isinstance(label, (bool, np.bool_)) == is_bool and label == target: return i
+    numeric = all(isinstance(c, (int, float, np.integer, np.floating)) and not isinstance(c, (bool, np.bool_)) for c in classes)
+    if not numeric and isinstance(target, (int, np.integer)) and not is_bool and 0 <= int(target) < len(classes): return int(target)
+    raise ValueError(f"unknown target {target!r}")
+
+def _predict_target(model, target, *, required="target is required for multiclass and multi-label partial dependence"):
+    if not hasattr(model, "predict_proba"):
+        if target is not None: raise ValueError("target is only supported for classification models")
+        return model.predict
+    if not hasattr(model, "classes_"): raise RuntimeError(f"{type(model).__name__} must be fitted before analysis")
+    if target is None:
+        if not getattr(model, "multilabel_", False) and len(model.classes_) == 2: col = 1
+        else: raise ValueError(required)
+    else: col = _select_target(model.classes_, target)
+    return lambda Z: model.predict_proba(Z)[:,col]
+
+def _target_slice(model, y, target, metric):
+    if getattr(model, "multilabel_", False) and (y.ndim != 2 or y.shape[1] != len(model.classes_)):
+        raise ValueError(f"expected (n_rows, {len(model.classes_)}) targets, got {y.shape}")
+    proba = metric == "average_precision"
+    if target is None: return y,(lambda m,Z: m.predict_proba(Z) if proba else m.predict(Z))
+    if not hasattr(model, "predict_proba"): raise ValueError("target is only supported for classification models")
+    if not hasattr(model, "classes_"): raise RuntimeError(f"{type(model).__name__} must be fitted before analysis")
+    col = _select_target(model.classes_, target)
+    if getattr(model, "multilabel_", False):
+        return y[:,col],(lambda m,Z: m.predict_proba(Z)[:,col]) if proba else (lambda m,Z: m.predict(Z)[:,col])
+    label = model.classes_[col]
+    pred = (lambda m,Z: m.predict_proba(Z)[:,_select_target(m.classes_, label)]) if proba else (lambda m,Z: (m.predict(Z) == label).astype(np.uint8))
+    return (y == label).astype(np.uint8),pred
 
 def _target_array(y):
     if isinstance(y, (pa.Table, pa.RecordBatch)): return np.column_stack([col.to_numpy(zero_copy_only=False) for col in y.columns])
@@ -108,15 +160,24 @@ class Importance:
     std: np.ndarray
     baseline: float
     method: str
+    targets: tuple = ()
 
-    def sorted(self):
+    def __getitem__(self, target):
+        "Select one output column from multi-output importance as a 1D `Importance`."
+        if not self.targets: raise TypeError("single-output importance cannot be indexed by target")
+        col = _select_target(self.targets, target)
+        return Importance(self.names, self.values[:,col], self.std[:,col], self.baseline, self.method)
+
+    def sorted(self, target=None):
         "Return importance ordered from largest to smallest."
+        if target is not None: return self[target].sorted()
+        if self.values.ndim > 1: raise ValueError("select a target with imp[target] or target= for multi-output importance")
         order = np.argsort(-self.values)
         return Importance(tuple(self.names[i] for i in order), self.values[order], self.std[order], self.baseline, self.method)
 
-    def plot(self, top=None, ax=None):
+    def plot(self, top=None, ax=None, target=None):
         "Plot a compact horizontal importance chart."
-        result = self.sorted()
+        result = self.sorted(target=target)
         if top is not None: result = Importance(result.names[:top], result.values[:top], result.std[:top], result.baseline, result.method)
         order = np.arange(len(result.names))[::-1]
         if ax is None: _,ax = _plt().subplots(figsize=(7, max(2, len(order)*0.32)))
@@ -200,6 +261,7 @@ class FeatureRelations:
     correlation: np.ndarray
     linkage: np.ndarray
     order: tuple
+    counts: np.ndarray
 
     def groups(self, threshold=.2):
         "Return average-linkage feature groups merged within `threshold` distance."
@@ -253,40 +315,63 @@ class FeatureDependence:
         plt.colorbar(image, ax=ax, label="permutation dependence")
         return ax
 
-def _permutation_drops(model, X, y, groups, score, n_repeats, seed, *, proba=False):
-    predict = model.predict_proba if proba else model.predict
-    baseline = score(y, predict(X))
+def _permute_groups(X, groups, n_repeats, seed, measure, tail=()):
     rng = np.random.default_rng(seed)
-    drops = np.empty((len(groups), n_repeats))
+    values = np.empty((len(groups), n_repeats)+tail, dtype=np.float64)
     shuffled = X.copy()
     for i,group in enumerate(groups):
         original = X[:,group]
         for repeat in range(n_repeats):
             shuffled[:,group] = rng.permutation(original)
-            drops[i,repeat] = baseline-score(y, predict(shuffled))
+            values[i,repeat] = measure(shuffled)
         shuffled[:,group] = original
-    return baseline,drops
+    return values
 
-def permutation_importance(model, X, y, features=None, n_repeats=5, n_samples=5000, metric="r2", seed=42, feature_names=None):
+def _permutation_drops(model, X, y, groups, score, n_repeats, seed, *, predict=None):
+    predict = predict or model.predict
+    baseline = score(y, predict(X))
+    return baseline,_permute_groups(X, groups, n_repeats, seed, lambda Z: baseline-score(y, predict(Z)))
+
+def permutation_importance(model, X, y, features=None, n_repeats=5, n_samples=5000, metric="r2", seed=42, feature_names=None, target=None):
     "Measure validation-set importance by permuting individual or grouped features."
+    _validate_targets(model, y)
     X,y = _sample(X, n_samples, seed, y)
     X,names = _data(X, feature_names, model)
     y = _target_array(y)
     if n_repeats < 1: raise ValueError("n_repeats must be at least 1")
+    y,pred = _target_slice(model, y, target, metric)
     labels,groups = _groups(features, names)
-    baseline,drops = _permutation_drops(model, X, y, groups, _metric(metric), n_repeats, seed, proba=metric == "average_precision")
+    baseline,drops = _permutation_drops(model, X, y, groups, _metric(metric), n_repeats, seed, predict=lambda Z: pred(model, Z))
     return Importance(tuple(labels), drops.mean(axis=1), drops.std(axis=1), float(baseline), "permutation")
 
+def prediction_importance(model, X, features=None, n_repeats=5, n_samples=5000, seed=42, feature_names=None, target=None):
+    "Measure label-free importance as mean absolute prediction or probability movement under feature permutation."
+    if n_repeats < 1: raise ValueError("n_repeats must be at least 1")
+    if target is not None: predict,targets = _predict_target(model, target),()
+    elif hasattr(model, "predict_proba"):
+        if not hasattr(model, "classes_"): raise RuntimeError(f"{type(model).__name__} must be fitted before analysis")
+        predict,targets = model.predict_proba,tuple(c.item() if isinstance(c, np.generic) else c for c in model.classes_)
+    else: predict,targets = model.predict,()
+    X = _sample(X, n_samples, seed)
+    X,names = _data(X, feature_names, model)
+    labels,groups = _groups(features, names)
+    base = np.asarray(predict(X), dtype=np.float64)
+    moves = _permute_groups(X, groups, n_repeats, seed,
+        lambda Z: np.abs(np.asarray(predict(Z), dtype=np.float64)-base).mean(axis=0), base.shape[1:])
+    return Importance(tuple(labels), moves.mean(axis=1), moves.std(axis=1), np.nan, "prediction", targets=targets)
+
 def drop_column_importance(model, X_train, y_train, X_valid=None, y_valid=None, features=None, metric="r2", seed=42,
-    feature_names=None, n_train_samples=40_000, n_valid_samples=5000):
+    feature_names=None, n_train_samples=40_000, n_valid_samples=5000, target=None):
     "Measure importance by retraining after dropping each feature or feature group."
     if (X_valid is None) != (y_valid is None): raise ValueError("X_valid and y_valid must be provided together")
+    _validate_targets(model, y_train)
+    if y_valid is not None: _validate_targets(model, y_valid)
     X_train,y_train = _sample(X_train, n_train_samples, seed, y_train)
     X_train,columns = _arrow_batch(X_train, model._encoder.input_names if hasattr(model, "_encoder") else None)
     if X_valid is None: X_valid,y_valid = X_train,y_train
     X_valid,y_valid = _sample(X_valid, n_valid_samples, seed+1, y_valid)
     X_valid,_ = _arrow_batch(X_valid, columns)
-    y_valid = _target_array(y_valid)
+    y_valid,pred = _target_slice(model, _target_array(y_valid), target, metric)
     labels,groups = _groups(features, _names(columns, feature_names))
     params = model.get_params() | {"seed":seed}
     if "n_trees" in params: params["oob"] = False
@@ -302,18 +387,17 @@ def drop_column_importance(model, X_train, y_train, X_valid=None, y_valid=None, 
         if order is not None: options["order"] = columns[order] if order in keep else None
         if order in group and options.get("detrend"): options["detrend"] = False
         fitted = type(model)(**options).fit(X_train.select(keep), y_train)
-        predict = fitted.predict_proba if metric == "average_precision" else fitted.predict
-        return score(y_valid, predict(X_valid.select(keep)))
+        return score(y_valid, pred(fitted, X_valid.select(keep)))
     baseline = without(())
     values = np.asarray([baseline-without(group) for group in groups])
     return Importance(tuple(labels), values, np.zeros_like(values), float(baseline), "drop-column")
 
-def _ice(model, X, label, indices, grid, active=None):
+def _ice(predict, X, label, indices, grid, active=None):
     values = grid if active is None else (np.equal(indices, i).astype(int) for i in active)
     individual = np.empty((len(X), len(grid)))
     for j,value in enumerate(values):
         X[:,indices] = value
-        individual[:,j] = model.predict(X)
+        individual[:,j] = predict(X)
     return PartialDependence((label,), (grid,), individual.mean(axis=0), individual)
 
 def _pdp_grid(encoder, X, i, grid_points):
@@ -334,8 +418,9 @@ def _pdp_grid(encoder, X, i, grid_points):
     else: grid = np.unique(np.quantile(column, np.linspace(0, 1, grid_points)))
     return grid.astype(np.int64) if all_int else grid
 
-def partial_dependence(model, X, features, grid_points=20, n_samples=500, seed=42, feature_names=None):
+def partial_dependence(model, X, features, grid_points=20, n_samples=500, seed=42, feature_names=None, target=None):
     "Compute one-feature PDP/ICE data or a two-feature partial-dependence surface."
+    predict = _predict_target(model, target)
     X = _sample(X, n_samples, seed)
     X,names = _data(X, feature_names, model)
     encoder = getattr(model, "_encoder", None)
@@ -343,37 +428,70 @@ def partial_dependence(model, X, features, grid_points=20, n_samples=500, seed=4
         for name,indices,members in encoder._bundles:
             if name == features:
                 grid = np.asarray(("(none)",*members), dtype=object)
-                return _ice(model, X, name, indices, grid, (-1,*indices))
+                return _ice(predict, X, name, indices, grid, (-1,*indices))
     if isinstance(features, dict):
         if len(features) != 1: raise ValueError("categorical partial dependence requires one named feature group")
         (label,),(idx,) = _groups(features, names)
-        return _ice(model, X, label, idx, np.asarray(names)[list(idx)], idx)
+        return _ice(predict, X, label, idx, np.asarray(names)[list(idx)], idx)
     idx = _indices(features, names)
     if len(idx) not in (1, 2): raise ValueError("partial dependence requires one or two features")
     grids = tuple(_pdp_grid(encoder, X, i, grid_points) for i in idx)
-    if len(idx) == 1: return _ice(model, X, names[idx[0]], idx, grids[0])
+    if len(idx) == 1: return _ice(predict, X, names[idx[0]], idx, grids[0])
     left,right = grids
     average = np.empty((len(left), len(right)))
     for i,j in np.ndindex(average.shape):
         X[:,idx] = left[i],right[j]
-        average[i,j] = model.predict(X).mean()
+        average[i,j] = predict(X).mean()
     return PartialDependence(tuple(names[i] for i in idx), grids, average, None)
 
 def _ranks(values):
-    if (values == None).all(): return np.zeros(len(values))
-    low = np.asarray(pc.rank(values, tiebreaker="min"))
-    high = np.asarray(pc.rank(values, tiebreaker="max"))
+    if not len(values): return np.zeros(0)
+    low = np.asarray(pc.rank(values, tiebreaker="min"), dtype=np.float64)
+    high = np.asarray(pc.rank(values, tiebreaker="max"), dtype=np.float64)
     return (low+high)/2 - 1
 
+def _pearson(a, b):
+    a,b = a-a.mean(),b-b.mean()
+    denom = float(np.sqrt(np.dot(a, a)*np.dot(b, b)))
+    return float(np.clip(np.dot(a, b)/denom, -1., 1.)) if denom > 0 else np.nan
+
+def _pairwise_spearman(cols, obs, obs_np, counts):
+    n_cols,n_rows = len(cols),len(obs_np)
+    correlation = np.full((n_cols, n_cols), np.nan, dtype=np.float64)
+    keys = [obs_np[:,i].tobytes() for i in range(n_cols)]
+    groups,self_ranks = {},{}
+    for i in range(n_cols):
+        if counts[i,i] < 2: continue
+        self_ranks[i] = _ranks(cols[i] if counts[i,i] == n_rows else cols[i].filter(obs[i]))
+        groups.setdefault(keys[i], []).append(i)
+    for idx in groups.values():
+        if len(idx) < 2: continue
+        with np.errstate(invalid="ignore"): correlation[np.ix_(idx, idx)] = np.clip(np.corrcoef(np.vstack([self_ranks[i] for i in idx])), -1., 1.)
+    for i in range(n_cols):
+        for j in range(i+1, n_cols):
+            if counts[i,j] < 2 or keys[i] == keys[j]: continue
+            if counts[i,j] == counts[i,i]: ra,rb = self_ranks[i],_ranks(cols[j].filter(obs[i]))
+            elif counts[i,j] == counts[j,j]: ra,rb = _ranks(cols[i].filter(obs[j])),self_ranks[j]
+            else:
+                valid = pc.and_(obs[i], obs[j])
+                ra,rb = _ranks(cols[i].filter(valid)),_ranks(cols[j].filter(valid))
+            correlation[i,j] = correlation[j,i] = _pearson(ra, rb)
+    np.fill_diagonal(correlation, 1.)
+    return correlation
+
 def feature_relations(X, feature_names=None, n_samples=5000, seed=42):
-    "Compute tie-aware Spearman correlation and average-linkage feature clustering."
+    "Compute tie-aware pairwise Spearman correlation and average-linkage feature clustering."
     X = _sample(X, n_samples, seed)
-    X,names = _data(X, feature_names)
-    if X.shape[1] < 2: raise ValueError("feature relations require at least two features")
-    ranked = [_ranks(col) for col in X.T]
-    with np.errstate(invalid="ignore"): correlation = np.nan_to_num(np.corrcoef(ranked))
-    np.fill_diagonal(correlation, 1)
-    distance = 1-np.abs(correlation)
+    batch,names = _arrow_batch(X)
+    names = _names(names, feature_names)
+    if batch.num_columns < 2: raise ValueError("feature relations require at least two features")
+    cols = [col.dictionary_decode() if pa.types.is_dictionary(col.type) else col for col in batch.columns]
+    cols = [col.cast(pa.large_string()) if pa.types.is_string_view(col.type) else col for col in cols]
+    obs = [pc.invert(pc.is_null(col, nan_is_null=True)) for col in cols]
+    obs_np = np.column_stack([mask.to_numpy(zero_copy_only=False) for mask in obs])
+    counts = obs_np.T.astype(np.int64) @ obs_np.astype(np.int64)
+    correlation = _pairwise_spearman(cols, obs, obs_np, counts)
+    distance = 1-np.abs(np.nan_to_num(correlation))
     clusters = {i:(i,) for i in range(len(names))}
     linkage = []
     while len(clusters) > 1:
@@ -382,7 +500,7 @@ def feature_relations(X, feature_names=None, n_samples=5000, seed=42):
         clusters[len(names)+len(linkage)] = members
         linkage.append((left, right, value, len(members)))
     order, = clusters.values()
-    return FeatureRelations(names, correlation, np.asarray(linkage), order)
+    return FeatureRelations(names, correlation, np.asarray(linkage), order, counts)
 
 def feature_dependence(X, n_samples=5000, n_trees=25, seed=42, feature_names=None):
     """Predict each feature from the others and measure nonlinear permutation dependencies.

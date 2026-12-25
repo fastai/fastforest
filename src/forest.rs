@@ -2,7 +2,6 @@ use ndarray::{ArrayView1, ArrayView2};
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 use rayon::prelude::*;
-use serde::{Deserialize, Serialize};
 use std::{fmt, slice::from_ref};
 
 use crate::ensemble::{FittedTrees, Oob, OutputLayout, TrainingTree, combined_importance, fit_trees};
@@ -13,49 +12,47 @@ use crate::projection::TrainingData;
 use crate::split::SplitFinder;
 use crate::tree::{TreeNode, grow_tree, native_leaf, native_nodes, structure, training_leaf};
 
+const CAPPED_SQRT_CROSSOVER: usize = 180;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum MaxFeatures { Sqrt, Fraction(f32) }
+pub enum MaxFeatures { Sqrt, Fraction(f32), CappedSqrt(f32) }
 
 impl MaxFeatures {
-    pub(crate) fn resolve(self, total: usize) -> usize {
-        let selected = match self { Self::Sqrt => (total as f64).sqrt() as usize, Self::Fraction(fraction) => (total as f32 * fraction) as usize };
+    pub fn resolve(self, total: usize) -> usize {
+        if total == 0 { return 0; }
+        let selected = match self {
+            Self::Sqrt => (total as f64).sqrt() as usize,
+            Self::Fraction(fraction) => (total as f32 * fraction) as usize,
+            Self::CappedSqrt(fraction) => {
+                let effective = if total <= CAPPED_SQRT_CROSSOVER { total as f32 } else { (CAPPED_SQRT_CROSSOVER as f64 * total as f64).sqrt() as f32 };
+                (effective * fraction) as usize
+            }
+        };
         selected.clamp(1, total)
     }
 
     fn validate(self) -> Result<(), ForestError> {
-        if let Self::Fraction(fraction) = self && !(fraction.is_finite() && 0.0 < fraction && fraction <= 1.0) {
-            return Err(ForestError::new("max_features fraction must be finite and in (0, 1]"));
+        match self {
+            Self::Fraction(fraction) | Self::CappedSqrt(fraction) if !(fraction.is_finite() && 0.0 < fraction && fraction <= 1.0) => {
+                Err(ForestError::new("max_features fraction must be finite and in (0, 1]"))
+            }
+            _ => Ok(()),
         }
-        Ok(())
     }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum MultiLabelSplit {
-    EntropyUniform, EntropyImportance, #[default] EntropyUnweighted, EntropyDouble, RademacherNodeGini, RademacherNodeStd, RademacherTreeGini,
-    RademacherTreeStd, GaussianNodeGini, GaussianNodeStd, GaussianTreeGini, GaussianTreeStd
-}
+pub enum MultiLabelSplit { EntropyUniform, #[default] EntropyUnweighted, GaussianNodeStd }
 
 impl MultiLabelSplit {
     pub fn as_str(self) -> &'static str {
-        match self {
-            Self::EntropyUniform => "entropy_uniform", Self::EntropyImportance => "entropy_importance", Self::EntropyUnweighted => "entropy_unweighted",
-            Self::EntropyDouble => "entropy_double", Self::RademacherNodeGini => "rademacher_node_gini", Self::RademacherNodeStd => "rademacher_node_std",
-            Self::RademacherTreeGini => "rademacher_tree_gini", Self::RademacherTreeStd => "rademacher_tree_std",
-            Self::GaussianNodeGini => "gaussian_node_gini", Self::GaussianNodeStd => "gaussian_node_std", Self::GaussianTreeGini => "gaussian_tree_gini",
-            Self::GaussianTreeStd => "gaussian_tree_std"
-        }
+        match self { Self::EntropyUniform => "entropy_uniform", Self::EntropyUnweighted => "entropy_unweighted", Self::GaussianNodeStd => "gaussian_node_std" }
     }
 
     pub fn parse(name: &str) -> Result<Self, ForestError> {
         match name {
-            "entropy_uniform" => Ok(Self::EntropyUniform), "entropy_importance" => Ok(Self::EntropyImportance),
-            "entropy_unweighted" => Ok(Self::EntropyUnweighted), "entropy_double" => Ok(Self::EntropyDouble),
-            "rademacher_node_gini" => Ok(Self::RademacherNodeGini), "rademacher_node_std" => Ok(Self::RademacherNodeStd),
-            "rademacher_tree_gini" => Ok(Self::RademacherTreeGini), "rademacher_tree_std" => Ok(Self::RademacherTreeStd),
-            "gaussian_node_gini" => Ok(Self::GaussianNodeGini), "gaussian_node_std" => Ok(Self::GaussianNodeStd),
-            "gaussian_tree_gini" => Ok(Self::GaussianTreeGini), "gaussian_tree_std" => Ok(Self::GaussianTreeStd),
-            _ => Err(ForestError::new(format!("unknown multilabel_split {name:?}")))
+            "entropy_uniform" => Ok(Self::EntropyUniform), "entropy_unweighted" => Ok(Self::EntropyUnweighted),
+            "gaussian_node_std" => Ok(Self::GaussianNodeStd), _ => Err(ForestError::new(format!("unknown multilabel_split {name:?}")))
         }
     }
 }
@@ -63,20 +60,21 @@ impl MultiLabelSplit {
 #[derive(Clone, Debug)]
 pub struct Config {
     pub n_trees: usize, pub min_node_size: usize, pub bootstrap_fraction: Option<f32>, pub bootstrap_max: Option<usize>, pub sample_rows: Option<usize>,
-    pub replacement: bool, pub max_node_samples: usize, pub split_prior_rows: f32, pub class_weight_power: f32, pub cutoff_divisor: f32, pub seed: Option<u64>,
-    pub oob: bool, pub random_splitter: bool, pub max_features: MaxFeatures, pub max_labels: Option<usize>, pub multilabel_split: MultiLabelSplit
+    pub replacement: bool, pub max_node_samples: usize, pub max_cuts: Option<usize>, pub split_prior_rows: f32, pub class_weight_power: f32,
+    pub cutoff_divisor: f32, pub seed: Option<u64>, pub oob: bool, pub random_splitter: bool, pub max_features: MaxFeatures, pub max_labels: Option<usize>,
+    pub multilabel_split: MultiLabelSplit
 }
 
 impl Default for Config {
     fn default() -> Self {
         Self { n_trees: 50, min_node_size: 8, bootstrap_fraction: None, bootstrap_max: Some(160_000), sample_rows: None, replacement: false,
-            max_node_samples: 320, split_prior_rows: 3.0, class_weight_power: 0.75, cutoff_divisor: 10.0, seed: None, oob: false, random_splitter: false,
-            max_features: MaxFeatures::Fraction(0.9), max_labels: Some(8), multilabel_split: MultiLabelSplit::default() }
+            max_node_samples: 320, max_cuts: Some(31), split_prior_rows: 3.0, class_weight_power: 0.75, cutoff_divisor: 10.0, seed: None, oob: false,
+            random_splitter: false, max_features: MaxFeatures::CappedSqrt(0.9), max_labels: Some(8), multilabel_split: MultiLabelSplit::default() }
     }
 }
 
 impl Config {
-    pub fn classification() -> Self { Self { max_features: MaxFeatures::Fraction(0.6), ..Self::default() } }
+    pub fn classification() -> Self { Self { max_features: MaxFeatures::CappedSqrt(0.6), ..Self::default() } }
 
     pub(crate) fn resolved_bootstrap_fraction(&self) -> f32 { self.bootstrap_fraction.unwrap_or(if self.oob { 0.8 } else { 1.0 }) }
 
@@ -91,6 +89,7 @@ impl Config {
         if self.bootstrap_max == Some(0) { return Err(ForestError::new("bootstrap_max must be greater than zero")); }
         if self.sample_rows == Some(0) { return Err(ForestError::new("sample_rows must be greater than zero")); }
         if self.max_node_samples < 2 { return Err(ForestError::new("max_node_samples must be at least 2")); }
+        if self.max_cuts == Some(0) { return Err(ForestError::new("max_cuts must be greater than zero")); }
         if !self.split_prior_rows.is_finite() || self.split_prior_rows < 0.0 {
             return Err(ForestError::new("split_prior_rows must be finite and non-negative"));
         }
@@ -145,8 +144,8 @@ pub(crate) fn oob_rows(n_rows: usize, config: &Config, rows: Option<usize>) -> O
     })
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-struct Tree<C = f32> { nodes: Vec<TreeNode<C, f32>> }
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Tree<C = f32> { pub(crate) nodes: Vec<TreeNode<C, f32>> }
 
 impl Tree {
     fn root_value(&self) -> f32 { self.nodes[0].value }
@@ -186,10 +185,15 @@ impl TrainingTree for Tree<u32> {
     fn into_native(self, x: TrainingData<'_>) -> Tree { Tree { nodes: native_nodes(self.nodes, x) } }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Forest { trees: Vec<Tree>, n_features: usize, feature_importances: Vec<f32>, pub trend: Option<Trend>, #[serde(skip)] oob: Option<Oob> }
+#[derive(Clone, Debug)]
+pub struct Forest { trees: Vec<Tree>, n_features: usize, feature_importances: Vec<f32>, pub trend: Option<Trend>, oob: Option<Oob> }
 
 impl Forest {
+    pub(crate) fn trees(&self) -> &[Tree] { &self.trees }
+
+    pub(crate) fn from_loaded(trees: Vec<Tree>, n_features: usize, feature_importances: Vec<f32>, trend: Option<Trend>) -> Self {
+        Self { trees, n_features, feature_importances, trend, oob: None }
+    }
     pub(crate) fn validate_loaded(&self, encoded_features: usize) -> Result<(), ForestError> {
         if self.trees.is_empty() { return Err(ForestError::new("saved forest contains no trees")); }
         if self.n_features != encoded_features || self.feature_importances.len() != encoded_features {

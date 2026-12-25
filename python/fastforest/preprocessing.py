@@ -107,6 +107,7 @@ class _Column:
     name: str
     marker: object
     numeric: bool
+    cardinality: int
     all_int: bool
     values: np.ndarray
     median: object
@@ -147,15 +148,16 @@ class _Encoder:
         bundled = {index for _,indices,_ in self._bundles for index in indices}
         self._direct = [index for index in self._direct if index not in bundled]
         logical_markers = [markers[index] for index in self._direct]+[None]*len(self._bundles)+[np.nan]*(16*len(self._dates))
-        self.columns = tuple(_Column(name, marker, numeric, all_int, np.asarray(values, dtype=np.float32 if numeric else str), median, had_missing, encoded)
-            for marker,(name,numeric,all_int,had_missing,values,median,encoded) in zip(logical_markers, native.columns))
+        self.columns = tuple(
+            _Column(name, marker, numeric, cardinality, all_int, np.asarray(values, dtype=np.float32 if numeric else str), median, had_missing, encoded)
+            for marker,(name,numeric,cardinality,all_int,had_missing,values,median,encoded) in zip(logical_markers, native.columns))
         self.names = tuple(column.name for column in self.columns)
         encoded = [tuple(c.name if kind == "ordered" else f"{c.name}_{kind}{part+1 if part else ''}" for kind,part in c.encoded) for c in self.columns]
         self.encoded_names = tuple(name for names in encoded for name in names)
         self.encoded_to_raw = np.repeat(np.arange(len(encoded)), [len(names) for names in encoded])
         bundle_members = {name:members for name,_,members in self._bundles}
-        self.column_info = tuple(ColumnInfo(column.name, "discarded" if not len(column.values) else "numeric" if column.numeric else "lexical",
-            len(column.values), column.all_int, column.had_missing, int(column.median) if column.all_int and column.median is not None else column.median,
+        self.column_info = tuple(ColumnInfo(column.name, "discarded" if not column.cardinality else "numeric" if column.numeric else "lexical",
+            column.cardinality, column.all_int, column.had_missing, int(column.median) if column.all_int and column.median is not None else column.median,
             names, bundle_members.get(column.name, ())) for column,names in zip(self.columns, encoded))
 
     @classmethod
@@ -202,7 +204,7 @@ class _Encoder:
         result = np.empty(values.shape, dtype=object)
         for col,(column,raw) in enumerate(zip(self.columns, values.T)):
             missing = _missing_mask(raw, column.marker)
-            if not len(column.values): result[:,col] = raw
+            if not column.cardinality: result[:,col] = raw
             else:
                 displayed = raw[~missing].astype(np.float32 if column.numeric else str)
                 result[~missing,col] = displayed.astype(np.int64) if column.all_int else displayed

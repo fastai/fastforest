@@ -83,8 +83,9 @@ class _Auto:
         node_levels = _GROW_NODE_LEVELS if self.autogrow else _NODE_LEVELS
         bootstrap = (self.bootstrap_max,)+bootstrap_rungs
         nodes = (self.max_node_samples,)+tuple(value for value in node_levels if value>self.max_node_samples)
-        features = (self.max_features,)+(tuple(value for value in _FEATURE_LEVELS if value>self.max_features)
-            if isinstance(self.max_features, float) else ())
+        feature_base = (.6 if isinstance(self, FastForestClassifier) else .9) if self.max_features == "capped_sqrt" else self.max_features
+        features = (self.max_features,)+(tuple(value for value in _FEATURE_LEVELS if value>feature_base)
+            if isinstance(feature_base, float) else ())
         params = super().get_params()
         regime = {} if row_sizing else {"target_statistics":False}
         configs = [("defaults", {}, dict(params))]
