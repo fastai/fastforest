@@ -315,11 +315,11 @@ def fit_scores(
         dataset=dataset, seed=seed) for name in models)
 
 # %% #186057fc
-def _child_call(send, target, args, kwargs):
+def _child_call(send, target, args, kwargs, wait_ready):
     try: os.setsid()
     except (AttributeError, PermissionError): pass
     try:
-        send.send(("ready", None))
+        if wait_ready: send.send(("ready", None))
         send.send((True, target(*args, **kwargs)))
     except BaseException: send.send((False, traceback.format_exc()))
     finally: send.close()
@@ -345,24 +345,27 @@ def call_timed(
     **kwargs, # Keyword arguments for `target`
 ):
     "Run `target(*args, **kwargs)` in a fresh process: its result, or None on timeout."
+    return _call_timed(target, args, kwargs, timeout, wait_ready=True)
+
+def _call_timed(target, args, kwargs, timeout, *, wait_ready):
     from fastforest.bench import _child_call
     context = mp.get_context("spawn")
     receive,send = context.Pipe(False)
-    process = context.Process(target=_child_call, args=(send, target, args, kwargs))
-    process.start()
-    send.close()
-    if not receive.poll(30):
-        _stop(process)
-        raise RuntimeError("subprocess did not start within 30 seconds")
-    status,result = _receive(receive, process)
-    if status != "ready": raise RuntimeError(result)
-    process.join(timeout)
-    if process.is_alive():
-        _stop(process)
-        return None
-    succeeded,result = _receive(receive, process)
-    if not succeeded: raise RuntimeError(result)
-    return result
+    process = context.Process(target=_child_call, args=(send, target, args, kwargs, wait_ready))
+    with receive:
+        with send: process.start()
+        try:
+            if wait_ready:
+                if not receive.poll(30): raise RuntimeError("subprocess did not start within 30 seconds")
+                status,result = _receive(receive, process)
+                if status != "ready": raise RuntimeError(result)
+            if not receive.poll(timeout): return None
+            succeeded,result = _receive(receive, process)
+            process.join(5)
+            if not succeeded: raise RuntimeError(result)
+            return result
+        finally:
+            if process.is_alive(): _stop(process)
 
 
 # %% #e347fdc8
@@ -516,16 +519,20 @@ def _benchmark(dataset, timeout, runs, retry_timeouts, db_path):
         results.append(result)
     return results
 
+def _default_models(dataset):
+    if dataset_task(dataset) == "multilabel": return "FastForest", "RandomForest", "CatBoost", "XGBoost"
+    return "FastForest", "RandomForest", "HistGBM"
+
 def benchmark_dataset(
     dataset, # `Dataset` member or string id
-    models=("FastForest", "RandomForest", "HistGBM"), # Models to compare
+    models=None, # Model names; defaults depend on each dataset's task
     timeout=60, # Seconds allowed per model, including loading
     retry_timeouts=False, # Re-run combinations that previously timed out at >= timeout
     db_path=BENCH_DB, # Run-log database for recording and timeout caching
     **kwargs, # Passed to `fit_dataset`
 ):
     "Run one dataset's canonical benchmark split."
-    return _benchmark(dataset, timeout, ((model,model,kwargs) for model in models), retry_timeouts, db_path)
+    return benchmark_datasets([dataset], models, timeout=timeout, retry_timeouts=retry_timeouts, db_path=db_path, **kwargs)
 
 # %% #34d9d1e5
 def _run_configs_in_process(datasets, merged, seed_list, model, kwargs):
@@ -577,21 +584,33 @@ def benchmark_configs(
 
 def benchmark_datasets(
     datasets, # Iterable of `Dataset` members or string ids
-    models=("FastForest", "RandomForest", "HistGBM"), # Models to compare
+    models=None, # Model names; defaults depend on each dataset's task
     output=None, # Resumable full-precision CSV, saved after each dataset
     resume=False, # Skip dataset/model pairs already present in `output`
-    **kwargs, # Passed to `benchmark_dataset`
+    *,
+    timeout=60, # Seconds allowed per model, including loading
+    retry_timeouts=False, # Re-run combinations that previously timed out at >= timeout
+    db_path=BENCH_DB, # Run-log database for recording and timeout caching
+    **kwargs, # Passed to `fit_dataset`
 ):
     "Run canonical benchmarks across several datasets."
+    datasets = tuple(map(Dataset, datasets))
+    if models is not None:
+        models = tuple(models)
+        if unknown := set(models) - set(_models): raise ValueError(f"unknown models {sorted(unknown)}")
+        if any(dataset_task(ds) == "multilabel" for ds in datasets):
+            if unsupported := set(models) - set(_multilabel_models):
+                raise ValueError(f"models without native multi-label support: {sorted(unsupported)}")
     completed = set()
     if resume and output and Path(output).exists():
         previous = pd.read_csv(output)
         completed = set(zip(previous.dataset,previous.model))
     collected = FitResults()
-    for dataset in map(Dataset, datasets):
-        pending = [model for model in models if (str(dataset),model) not in completed]
+    for dataset in datasets:
+        selected = models if models is not None else _default_models(dataset)
+        pending = [(m,m,kwargs) for m in selected if (str(dataset),m) not in completed]
         if not pending: continue
-        results = benchmark_dataset(dataset, models=pending, **kwargs)
+        results = _benchmark(dataset, timeout, pending, retry_timeouts, db_path)
         collected.extend(results)
         if output: results.save_run(output)
     return collected
@@ -746,9 +765,7 @@ README_DATASETS = tuple(map(Dataset, (
     "sgemm", "california", "concrete", "diamonds", "allstate", "diabetes", "bluebook", "walmart", "rossmann", "ashrae",
     "covertype", "adult", "bank", "click", "shuttle", "airlines", "higgs", "kddcup99", "sf_police")))
 README_MULTILABEL = tuple(map(Dataset, ("emotions", "birds", "yeast", "stackoverflow_2024", "diabetes_meds", "mediamill", "nus_wide")))
-MULTILABEL_DATASETS = tuple(map(Dataset, (
-    "emotions", "foodtruck", "birds", "water_quality", "scene", "yeast", "yelp", "corel16k001", "mediamill",
-    "nus_wide", "stackoverflow_2024", "diabetes_meds")))
+MULTILABEL_DATASETS = tuple(ds for ds in Dataset if dataset_task(ds) == "multilabel")
 
 def _opt_int(value):
     if isinstance(value, str) and value.lower() in ("none", "null"): return None
@@ -806,29 +823,22 @@ def compare(
     if timeout < 1: raise ValueError("timeout must be positive")
     suites = dict(readme=README_DATASETS, readme_multilabel=README_MULTILABEL, multilabel=MULTILABEL_DATASETS)
     selected = suites[datasets] if datasets in suites else tuple(map(Dataset, datasets.split(","))) if datasets else (dataset,)
-    all_multilabel = all(dataset_task(ds) == "multilabel" for ds in selected)
-    models = models.split(",") if models else (["FastForest", "RandomForest", "CatBoost", "XGBoost"] if all_multilabel
-        else ["FastForest", "RandomForest", "HistGBM"])
-    unknown = set(models) - set(_models)
-    if unknown: raise ValueError(f"unknown models {sorted(unknown)}")
-    if any(dataset_task(ds) == "multilabel" for ds in selected):
-        unsupported = sorted(set(models) - set(_multilabel_models))
-        if unsupported: raise ValueError(f"models without native multi-label support: {unsupported}")
-    ff_kwargs = dict(n_trees=ff_trees, bootstrap_fraction=bootstrap_fraction, replacement=_replacement(replacement),
-        random_splitter=random_splitter, date_columns=None if dates else {}, target_statistics=target_statistics,
-        frequency=frequency, natural_sort=natural_sort)
-    overrides = dict(min_node_size=min_node_size, bootstrap_max=bootstrap_max, max_node_samples=max_node_samples,
+    models = models.split(",") if models else None
+    overrides = dict(n_trees=ff_trees, bootstrap_fraction=bootstrap_fraction, replacement=_replacement(replacement),
+        min_node_size=min_node_size, bootstrap_max=bootstrap_max, max_node_samples=max_node_samples,
         split_prior_rows=split_prior_rows, class_weight_power=class_weight_power, multilabel_split=multilabel_split,
         cutoff_divisor=cutoff_divisor, min_rows_per_level=min_rows_per_level, min_stat_agreement=min_stat_agreement,
         stat_components=stat_components)
-    if max_features is not None: overrides["max_features"] = _max_features(max_features)
-    overrides = {k:v for k,v in overrides.items() if v is not None}
-    if max_labels is not None: overrides["max_labels"] = _opt_int(max_labels)
-    if max_cuts is not None: overrides["max_cuts"] = _opt_int(max_cuts)
-    ff_kwargs.update(overrides)
-    canonical = (not overrides and ff_trees is None and bootstrap_fraction is None and ff_kwargs["replacement"] is None
-        and not random_splitter and dates and target_statistics and not frequency and natural_sort)
-    if save and not force and not (canonical and max_rows is None and rf_trees == 100):
+    ff_kwargs = {k:v for k,v in overrides.items() if v is not None}
+    if max_features is not None: ff_kwargs["max_features"] = _max_features(max_features)
+    if max_labels is not None: ff_kwargs["max_labels"] = _opt_int(max_labels)
+    if max_cuts is not None: ff_kwargs["max_cuts"] = _opt_int(max_cuts)
+    if random_splitter: ff_kwargs["random_splitter"] = True
+    if not dates: ff_kwargs["date_columns"] = {}
+    if not target_statistics: ff_kwargs["target_statistics"] = False
+    if frequency: ff_kwargs["frequency"] = True
+    if not natural_sort: ff_kwargs["natural_sort"] = False
+    if save and not force and (ff_kwargs or max_rows is not None or rf_trees != 100):
         raise ValueError("save promotes README rows and requires the default configuration; pass force to promote anyway")
     results = benchmark_datasets(selected, models=models, output=output, resume=resume, timeout=timeout,
         retry_timeouts=retry_timeouts, rf_trees=rf_trees, ff_kwargs=ff_kwargs, max_rows=max_rows, data_home=data_home)
