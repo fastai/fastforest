@@ -5,8 +5,8 @@ import numpy as np
 from fastcore.script import call_parse
 from sklearn.model_selection import train_test_split
 
-from fastforest.bench import _spawn
-from fastforest.datasets import Dataset,_rows,load_data,split_indices
+from fastforest.bench import _load_prepared,_spawn
+from fastforest.datasets import Dataset,_rows,split_indices
 from fastforest import FastForest,FastForestClassifier
 from fastforest.tools import _max_features,forest_params,forest_suite,screen,sweep_rows,validate,write_csv
 
@@ -36,9 +36,7 @@ def _setup(task, levels):
 
 def _worker(send, dataset, data_home, max_rows, seed, screen_trees, levels):
     try:
-        dataset = Dataset(dataset)
-        _,X,y,missing,task = load_data(dataset, data_home)
-        if task != "multilabel": y = np.asarray(y, dtype=np.float32 if task == "regression" else None)
+        dataset,X,y,missing,task = _load_prepared(dataset, data_home)
         if max_rows is not None and max_rows < len(X):
             selected,_ = train_test_split(np.arange(len(X)), train_size=max_rows, random_state=seed,
                 stratify=y if task == "classification" else None)
