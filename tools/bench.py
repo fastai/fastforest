@@ -2,6 +2,7 @@ import time, numpy as np
 from fastcore.script import call_parse
 
 from fastforest import FastForest
+from fastforest.tools import _max_features
 
 def best_time(f, repeats):
     "Run `f` repeatedly and return the best elapsed time and final result."
@@ -29,7 +30,7 @@ def main(
     kwargs = dict(n_trees=trees, seed=42)
     for name,value in dict(bootstrap_max=bootstrap_max, cutoff_divisor=cutoff_divisor).items():
         if value is not None: kwargs[name] = value
-    if max_features is not None: kwargs["max_features"] = max_features if max_features in ("capped_sqrt", "sqrt") else float(max_features)
+    if max_features is not None: kwargs["max_features"] = _max_features(max_features)
 
     fit_time,model = best_time(lambda: FastForest(**kwargs).fit(X, y), repeats)
     oob_time,_ = best_time(lambda: FastForest(**kwargs, oob=True).fit(X, y), repeats)

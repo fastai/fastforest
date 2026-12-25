@@ -11,7 +11,8 @@ __all__ = ['BENCH_DB', 'README_DATASETS', 'README_MULTILABEL', 'MULTILABEL_DATAS
 
 # %% #69bfcc9e
 import multiprocessing as mp
-import json,os,platform,re,shutil,signal,sqlite3,subprocess,sys,tempfile,time,traceback
+import json,os,platform,re,shutil,signal,sqlite3,subprocess,tempfile,time,traceback
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 
@@ -25,6 +26,7 @@ from fastcore.script import is_cli
 from .analysis import _average_precision,_binary_ap
 from .sklearn import _clean_frame,_schema,sklearn_hist_preprocessor,sklearn_preprocessor
 from .datasets import Dataset,_rows,dataset_task,load_data,order_column,split_indices
+from .tools import _max_features,_replacement
 
 # %% #7eeb3b23
 pd.set_option("display.notebook_repr_html", False)
@@ -347,25 +349,29 @@ def call_timed(
     "Run `target(*args, **kwargs)` in a fresh process: its result, or None on timeout."
     return _call_timed(target, args, kwargs, timeout, wait_ready=True)
 
-def _call_timed(target, args, kwargs, timeout, *, wait_ready):
-    from fastforest.bench import _child_call
+@contextmanager
+def _spawn(worker, *args):
     context = mp.get_context("spawn")
     receive,send = context.Pipe(False)
-    process = context.Process(target=_child_call, args=(send, target, args, kwargs, wait_ready))
+    process = context.Process(target=worker, args=(send, *args))
     with receive:
         with send: process.start()
-        try:
-            if wait_ready:
-                if not receive.poll(30): raise RuntimeError("subprocess did not start within 30 seconds")
-                status,result = _receive(receive, process)
-                if status != "ready": raise RuntimeError(result)
-            if not receive.poll(timeout): return None
-            succeeded,result = _receive(receive, process)
-            process.join(5)
-            if not succeeded: raise RuntimeError(result)
-            return result
+        try: yield receive,process
         finally:
             if process.is_alive(): _stop(process)
+
+def _call_timed(target, args, kwargs, timeout, *, wait_ready):
+    from fastforest.bench import _child_call
+    with _spawn(_child_call, target, args, kwargs, wait_ready) as (receive,process):
+        if wait_ready:
+            if not receive.poll(30): raise RuntimeError("subprocess did not start within 30 seconds")
+            status,result = _receive(receive, process)
+            if status != "ready": raise RuntimeError(result)
+        if not receive.poll(timeout): return None
+        succeeded,result = _receive(receive, process)
+        process.join(5)
+        if not succeeded: raise RuntimeError(result)
+        return result
 
 
 # %% #e347fdc8
@@ -692,17 +698,15 @@ def promote(
 _IDLE_FRAMES = ("__psynch_cvwait", "kevent", "mach_msg", "semaphore_wait", "swtch_pri",
     "workq_kernreturn", "__ulock_wait", "sched_yield", "wait_and_reset")
 
-def _profile_worker(spec_json):
-    spec = json.loads(spec_json)
-    prepared = _load_prepared(spec["dataset"], spec.get("data_home", ".data"))
+def _profile_worker(send, dataset, model, seconds, loops, ff_kwargs, max_rows, data_home, seed):
+    prepared = _load_prepared(dataset, data_home)
     ds,_,_,missing,task = prepared
-    seed,loops,seconds = spec.get("seed", 42),spec.get("loops"),spec.get("seconds", 3)
-    X_tr,y_tr,*_ = _split_prepared(prepared, spec.get("max_rows"), seed)
-    ff_kw = _apply_order(ds, spec.get("ff_kwargs"))
-    print("READY", flush=True)
+    X_tr,y_tr,*_ = _split_prepared(prepared, max_rows, seed)
+    ff_kw = _apply_order(ds, ff_kwargs)
+    send.send("ready")
     start,i = time.monotonic(),0
     while i == 0 or (i < loops if loops else time.monotonic() - start < seconds + 0.5):
-        make_model(spec.get("model", "FastForest"), task, X_tr, missing, seed + i, spec.get("rf_trees", 100), ff_kw).fit(X_tr, y_tr)
+        make_model(model, task, X_tr, missing, seed+i, 100, ff_kw).fit(X_tr, y_tr)
         i += 1
 
 def _parse_sample_profile(text, top):
@@ -738,27 +742,13 @@ def profile_fit(
     "Profile `model` fitting `dataset` with macOS `sample` after data loading, returning top active symbols."
     sampler = shutil.which("sample") or ("/usr/bin/sample" if Path("/usr/bin/sample").exists() else None)
     if not sampler: raise RuntimeError("macOS sample profiler is not available")
-    spec = json.dumps(dict(dataset=str(Dataset(dataset)), model=model, seconds=seconds, loops=loops,
-        ff_kwargs=ff_kwargs or {}, max_rows=max_rows, data_home=str(data_home), seed=seed))
+    from fastforest.bench import _profile_worker
     with tempfile.TemporaryDirectory() as td:
         out = Path(td)/"profile.txt"
-        proc = subprocess.Popen([sys.executable, "-m", "fastforest.bench", "--profile-worker", spec], stdout=subprocess.PIPE, text=True)
-        try:
-            if not any(line.strip() == "READY" for line in proc.stdout):
-                proc.wait()
-                raise RuntimeError(f"profile worker exited before fit started (code {proc.returncode})")
-            subprocess.run([sampler, str(proc.pid), str(seconds), "-mayDie", "-file", str(out)], check=True, capture_output=True)
-        finally:
-            if proc.poll() is None:
-                proc.terminate()
-                try: proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait()
-            if proc.stdout: proc.stdout.close()
+        with _spawn(_profile_worker, str(Dataset(dataset)), model, seconds, loops, ff_kwargs, max_rows, data_home, seed) as (receive,process):
+            _receive(receive, process)
+            subprocess.run([sampler, str(process.pid), str(seconds), "-mayDie", "-file", str(out)], check=True, capture_output=True)
         return _parse_sample_profile(out.read_text(), top)
-
-if __name__ == "__main__" and len(sys.argv) > 2 and sys.argv[1] == "--profile-worker": _profile_worker(sys.argv[2])
 
 # %% #9985a86c
 README_DATASETS = tuple(map(Dataset, (
@@ -770,18 +760,6 @@ MULTILABEL_DATASETS = tuple(ds for ds in Dataset if dataset_task(ds) == "multila
 def _opt_int(value):
     if isinstance(value, str) and value.lower() in ("none", "null"): return None
     return int(value)
-
-def _max_features(value):
-    "Parse capped square-root, square-root, or fractional feature selection."
-    if isinstance(value, str) and value.lower() in ("capped_sqrt", "sqrt"): return value.lower()
-    return float(value)
-
-def _replacement(value):
-    value = value.lower()
-    if value == "none": return None
-    if value == "true": return True
-    if value == "false": return False
-    raise ValueError("replacement must be none, true, or false")
 
 def compare(
     dataset:Dataset=Dataset.california, # Regression or classification dataset

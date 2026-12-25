@@ -75,8 +75,8 @@ class _Auto:
             self.sizing_ = inactive | dict(threshold=threshold)
             return
         cap = len(X)//sample_scale
-        bootstrap_rungs = tuple(value for value in _BOOTSTRAP_LEVELS if self.bootstrap_max<value<=cap) if row_sizing else ()
-        if bootstrap_rungs and stats_candidate: bootstrap_rungs = bootstrap_rungs[:-1]
+        bootstrap_levels = _BOOTSTRAP_LEVELS[:-1] if stats_candidate else _BOOTSTRAP_LEVELS
+        bootstrap_rungs = [v for v in bootstrap_levels if self.bootstrap_max<v<=cap] if row_sizing else []
         node_levels = _GROW_NODE_LEVELS if self.autogrow else _NODE_LEVELS
         defaults = _CLASS_DEFAULTS if isinstance(self, FastForestClassifier) else _REG_DEFAULTS
         feature_base = defaults["capped_sqrt_fraction"] if self.max_features == "capped_sqrt" else self.max_features

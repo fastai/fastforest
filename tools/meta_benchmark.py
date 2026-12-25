@@ -1,4 +1,4 @@
-import hashlib,json,os
+import hashlib,os
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -7,8 +7,8 @@ from fastcore.script import call_parse
 
 from fastforest import FastForest,FastForestClassifier
 from fastforest.bench import _call_timed
-from fastforest.datasets import amlb_slug,beyond_manifest,valid_parquet
-from fastforest.tools import forest_params,forest_suite,screen,sweep_rows,validate
+from fastforest.datasets import _read_amlb,amlb_slug,beyond_manifest,valid_parquet
+from fastforest.tools import _max_features,_replacement,forest_params,forest_suite,screen,sweep_rows,validate
 
 def amlb_manifest(path, data_home):
     "Load downloaded, non-overlapping AMLB datasets."
@@ -36,15 +36,9 @@ def _split(rows, seed):
 
 def _load_task(task, data_home, seed):
     if task["collection"] == "amlb":
-        folder = Path(data_home)/"amlb"/task["data_path"]
-        frame = pd.read_parquet(folder/"data.pq")
-        with open(folder/"metadata.json") as handle: metadata = json.load(handle)["data_set_description"]
-        target = task.get("target")
-        if not isinstance(target,str) or not target: target = metadata.get("default_target_attribute")
-        if not target or target not in frame: raise ValueError(f"invalid target {target!r}")
-        y = frame[target]
-        X,dates = _date_columns(frame.drop(columns=target))
-        train_idx,valid_idx = _split(len(frame), seed)
+        X,y = _read_amlb(Path(data_home)/"amlb"/task["data_path"], task.get("target"))
+        X,dates = _date_columns(X)
+        train_idx,valid_idx = _split(len(X), seed)
         return X,y,train_idx,valid_idx,dates,"random 80/20"
     cache = Path(data_home)
     os.environ.setdefault("HF_HOME", str(cache/"huggingface"))
@@ -186,12 +180,10 @@ def main(
 ):
     "Run resumable FastForest sweeps over one canonical split per BeyondArena dataset."
     if suite_kind not in ("marginal", "joint", "baseline"): raise ValueError("suite_kind must be marginal, joint, or baseline")
-    replacements = {"adaptive":None,"true":True,"false":False}
-    if replacement.lower() not in replacements: raise ValueError("replacement must be adaptive, true, or false")
-    replacement = replacements[replacement.lower()]
+    replacement = _replacement(replacement, "adaptive")
     model_params = dict(replacement=replacement, min_node_size=min_node_size,
         split_prior_rows=split_prior_rows, class_weight_power=class_weight_power, target_statistics=target_statistics)
-    if max_features is not None: model_params["max_features"] = max_features if max_features in ("capped_sqrt", "sqrt") else float(max_features)
+    if max_features is not None: model_params["max_features"] = _max_features(max_features)
     if joint_configs < 1: raise ValueError("joint_configs must be positive")
     root = Path(__file__).parents[1]
     output,data_home = root/output_dir,root/data_home

@@ -7,6 +7,16 @@ import numpy as np
 
 from .preprocessing import _take_rows
 
+def _max_features(value):
+    "Parse capped square-root, square-root, or fractional feature selection."
+    if isinstance(value, str) and value.lower() in ("capped_sqrt", "sqrt"): return value.lower()
+    return float(value)
+
+def _replacement(value, adaptive="none"):
+    choices = {adaptive:None, "true":True, "false":False}
+    if value.lower() not in choices: raise ValueError(f"replacement must be {adaptive}, true, or false")
+    return choices[value.lower()]
+
 @dataclass(frozen=True)
 class Metric:
     key: str
