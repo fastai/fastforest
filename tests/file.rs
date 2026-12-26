@@ -54,6 +54,11 @@ fn mixed_file_and_model_story() {
     );
     let sampled = view_csv(&data, &CsvViewOptions { sample: Some(CsvSample::Rows(20)), seed: 42, ..CsvViewOptions::default() }).unwrap();
     assert!(sampled.starts_with("20 randomly sampled rows from 240\n"));
+    assert!(view_csv(&summary, &CsvViewOptions { sample: Some(CsvSample::Rows(1)), rows: Some(usize::MAX), ..CsvViewOptions::default() }).is_err());
+    assert_eq!(
+        view_csv(&summary, &CsvViewOptions { columns: vec!["dataset".into(), "fit_seconds".into()], ..CsvViewOptions::default() }).unwrap(),
+        "dataset,fit_seconds\na,1.23\nb,2.35\n"
+    );
 
     let unknown = fit_file(&data, &FileFitOptions { order: Some("nope".into()), ..options("target", 12) });
     assert!(unknown.unwrap_err().to_string().contains("unknown order column"));

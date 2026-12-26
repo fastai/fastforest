@@ -92,6 +92,8 @@ def beyond_manifest(path, include_text=False):
     tasks["collection"] = "beyondarena"
     return tasks
 
+def _task_names(spec): return {name for name in map(str.strip, spec.split(",")) if name}
+
 def _zip_member(archive, suffix):
     "Find a zip member by its case-insensitive filename suffix."
     matches = [name for name in archive.namelist() if name.lower().endswith(suffix.lower())]
@@ -275,18 +277,31 @@ def load_data(dataset, data_home):
     missing = dict.fromkeys(_rossmann_missing, np.nan) if dataset == Dataset.rossmann else None
     return name,X,y,missing,dataset_task(dataset)
 
-def _rows(X, indexes): return X.iloc[indexes] if hasattr(X, "iloc") else X[indexes]
-
 def split_indices(
     dataset, # `Dataset` member
     X, # Features, used by date-based splits
     y, # Classification labels for stratification; None for regression
-    seed=42, # Random state for the default 80/20 split
+    seed=42, # Random state for sampling and splitting
+    *,
+    max_rows=None, # Total row cap including validation
+    split_seed=None, # Override the 80/20 split seed independently of sampling
 ):
     "Return the dataset's canonical training and validation row indexes."
     dataset = _raw_dates.get(dataset, dataset)
-    idx = np.arange(len(X))
-    if dataset == Dataset.bluebook: return idx[:-12_000],idx[-12_000:],"final 12,000 rows"
+    n = len(X)
+    if dataset == Dataset.bluebook:
+        holdout = 12_000
+        cut = n - holdout
+        size = cut if max_rows is None else min(n, max_rows) - holdout
+        if size < 1: raise ValueError(f"Blue Book needs more than {holdout:,} rows including validation")
+        train = np.arange(cut) if size == cut else np.random.default_rng(seed).choice(cut, size, replace=False)
+        return train,np.arange(cut, n),f"final {holdout:,} rows"
+    idx = np.arange(n)
+    if max_rows is not None and max_rows < n:
+        if max_rows < 2: raise ValueError("max_rows must be at least 2")
+        idx,_ = train_test_split(idx, train_size=max_rows, random_state=seed, stratify=y)
+        if y is not None: y = np.asarray(y)[idx]
+        if dataset in _orders: X = X.iloc[idx]
     if dataset == Dataset.walmart:
         dates = pd.to_datetime(X.Date)
         cutoff = np.sort(dates.unique())[-12]
@@ -302,5 +317,5 @@ def split_indices(
         dates = pd.to_datetime(X.Dates)
         cutoff = dates.quantile(.9)
         return idx[dates < cutoff],idx[dates >= cutoff],"final 10%"
-    train,test = train_test_split(idx, test_size=.2, random_state=seed, stratify=y)
+    train,test = train_test_split(idx, test_size=.2, random_state=seed if split_seed is None else split_seed, stratify=y)
     return train,test,"one 80/20 split"

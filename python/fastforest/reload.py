@@ -28,16 +28,16 @@ def _ensure_hook():
 def _dep_order(pkg):
     "Names of `pkg`'s imported Python submodules, each after every submodule it imports."
     prefix = pkg.__name__+"."
-    sources = {name:Path(module.__file__).read_text() for name,module in sys.modules.items()
-        if name.startswith(prefix) and getattr(module, "__file__", "").endswith(".py")}
     pattern = re.compile(rf"from +(?:\.|{pkg.__name__}\.)(\w+) +import|import +{pkg.__name__}\.(\w+)")
-    deps = {name:{prefix+(a or b) for a,b in pattern.findall(source)} & sources.keys() for name,source in sources.items()}
-    order,todo = [],sorted(sources)
+    deps = {}
+    for name,module in sys.modules.items():
+        if name.startswith(prefix) and getattr(module, "__file__", "").endswith(".py"):
+            deps[name] = {prefix+(a or b) for a,b in pattern.findall(Path(module.__file__).read_text())}
+    todo = sorted(deps)
     while todo:
-        name = next((n for n in todo if not (deps[n]-set(order))), todo[0])
+        name = next((n for n in todo if deps[n].isdisjoint(todo)), todo[0])
         todo.remove(name)
-        order.append(name)
-    return order
+        yield name
 
 def reloadlib(pkg=None):
     "Rebuild and reload `pkg` (default: fastforest); see this module's docstring for important usage details."

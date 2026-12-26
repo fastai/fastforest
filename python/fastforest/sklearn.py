@@ -20,24 +20,26 @@ def _clean_frame(df, markers, numeric=()):
     for name in numeric: result[name] = pd.to_numeric(result[name], errors="raise")
     return result
 
-def _schema(df, missing_values, max_levels):
-    columns = list(df.columns)
-    markers = _marker_map(columns, missing_values)
-    cleaned = _clean_frame(df, markers)
-    numeric,categorical = [],[]
+def _schema(df, missing_values):
     import pandas as pd
-    for name in columns:
-        observed = cleaned[name].dropna()
+    markers = _marker_map(list(df.columns), missing_values)
+    numeric,categorical = [],{}
+    for name,col in _clean_frame(df, markers).items():
+        observed = col.dropna()
         if len(observed):
             try: pd.to_numeric(observed, errors="raise")
-            except (TypeError, ValueError): categorical.append(name)
+            except (TypeError, ValueError): categorical[name] = observed
             else: numeric.append(name)
-        elif pd.api.types.is_numeric_dtype(cleaned[name]): numeric.append(name)
-        else: categorical.append(name)
-    cardinality = cleaned[categorical].nunique() if categorical else {}
-    low = tuple(name for name in categorical if cardinality[name] <= max_levels)
-    high = tuple(name for name in categorical if cardinality[name] > max_levels)
-    return markers,tuple(numeric),low,high
+        elif pd.api.types.is_numeric_dtype(col): numeric.append(name)
+        else: categorical[name] = observed
+    return markers,tuple(numeric),categorical
+
+def _split_schema(df, missing_values, max_levels):
+    markers,numeric,categorical = _schema(df, missing_values)
+    low,high = [],[]
+    for name,col in categorical.items():
+        (low if col.nunique() <= max_levels else high).append(name)
+    return markers,numeric,tuple(low),tuple(high)
 
 def _adapter(markers, numeric):
     from sklearn.preprocessing import FunctionTransformer
@@ -60,7 +62,7 @@ def sklearn_preprocessor(df, missing_values=None, onehot_max=20, random_state=42
     from sklearn.preprocessing import OneHotEncoder
 
     if onehot_max < 1: raise ValueError("onehot_max must be positive")
-    markers,numeric,onehot,target = _schema(df, missing_values, onehot_max)
+    markers,numeric,onehot,target = _split_schema(df, missing_values, onehot_max)
     transformers = []
     if numeric: transformers.append(("numeric", SimpleImputer(strategy="median"), numeric))
     if onehot: transformers.append(("onehot", OneHotEncoder(handle_unknown="ignore"), onehot))
@@ -76,7 +78,7 @@ def sklearn_hist_preprocessor(df, missing_values=None, native_max=255, random_st
     from sklearn.preprocessing import OrdinalEncoder
 
     if native_max < 1: raise ValueError("native_max must be positive")
-    markers,numeric,native,target = _schema(df, missing_values, native_max)
+    markers,numeric,native,target = _split_schema(df, missing_values, native_max)
     transformers = []
     if numeric: transformers.append(("numeric", "passthrough", numeric))
     if target: transformers.append(("target", _target_encoder(random_state, target_type), target))

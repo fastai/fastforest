@@ -5,7 +5,6 @@ import numpy as np,pandas as pd,pyarrow as pa,pytest
 
 from fastforest import FastForest,FastForestClassifier,feature_dependence,feature_relations,load,sklearn_preprocessor
 from fastforest.auto import AutoForest,AutoForestClassifier
-from fastforest._core import _sample_indices
 from fastforest.preprocessing import _Encoder
 from fastforest.tools import forest_suite,screen,validate
 
@@ -97,20 +96,6 @@ def test_fit_predict_oob_story(tmp_path):
     related = np.column_stack([X[:200, :3], X[:200, 0]])
     relations = feature_relations(related, ["signal", "other", "weak", "signal_copy"])
     assert ("signal", "signal_copy") in relations.groups(threshold=0.01) and (relations.counts == 200).all()
-    # Shared missingness must not manufacture spurious positive Spearman correlation; pairwise counts are exposed.
-    shared_a = np.concatenate([np.full(80, np.nan), np.arange(20, dtype=np.float64)])
-    shared_b = np.concatenate([np.full(80, np.nan), np.arange(19, -1, -1, dtype=np.float64)])
-    partial = np.concatenate([np.arange(90, dtype=np.float64), np.full(10, np.nan)])
-    shared_df = pd.DataFrame(dict(a=shared_a, b=shared_b, complete=np.arange(100, dtype=np.float64),
-        partial=partial, cat=pd.Categorical([None if i < 10 else f"c{i%3}" for i in range(100)]),
-        flag=np.arange(100)%2 == 0, all_null=pd.Series([None]*100, dtype=object)))
-    shared_rel = feature_relations(shared_df)
-    assert shared_rel.correlation[0,1] < -.99 and shared_rel.counts[0,1] == 20 and shared_rel.counts[0,2] == 20
-    assert shared_rel.correlation[0,3] > .99 and shared_rel.counts[0,3] == 10 and shared_rel.counts[2,4] == 90
-    assert shared_rel.counts[2,5] == 100 and shared_rel.counts[0,6] == 0
-    assert np.isnan(shared_rel.correlation[0,6]) and shared_rel.correlation[6,6] == 1. and len(shared_rel.groups()) >= 1
-    sv_tbl = pa.table(dict(sv=pa.array([None if i < 10 else f"s{i%4}" for i in range(100)], type=pa.string_view()), n=np.arange(100, dtype=np.float64)))
-    assert feature_relations(sv_tbl).counts[0,1] == 90
     related = pd.DataFrame(related, columns=['signal', 'other', 'weak', 'signal_copy'])
     related.loc[::10, 'signal'] = np.nan
     dependence = feature_dependence(related.assign(empty=np.nan), n_samples=None, n_trees=5)
@@ -183,9 +168,14 @@ def test_fit_predict_oob_story(tmp_path):
     future_frame = pd.DataFrame({"time":[30]*6, "level":list("abcdef")})
     plain_ceiling = ordered_without_stats.predict(future_frame).max()
     detrended = FastForest(n_trees=4, seed=42, order="time", target_statistics=False, detrend=True).fit(ordered_frame, ordered_y)
-    assert detrended.predict(future_frame).min() > plain_ceiling + 10 # the linear trend extrapolates where trees cannot
+    detrended_pred = detrended.predict(future_frame)
+    assert detrended_pred.min() > plain_ceiling + 10 # the linear trend extrapolates where trees cannot
+    assert np.allclose(detrended.predict_trees(future_frame).mean(axis=1), detrended_pred, atol=1e-4)
+    detrended_exp = detrended.explain(future_frame)
+    assert np.allclose(detrended_exp.prediction, detrended_pred, atol=1e-4)
+    assert np.allclose(detrended_exp.bias+detrended_exp.contributions.sum(axis=1), detrended_pred, atol=1e-4)
     detrended.save(tmp_path/"detrended.ffm")
-    assert np.array_equal(load(tmp_path/"detrended.ffm").predict(future_frame), detrended.predict(future_frame))
+    assert np.array_equal(load(tmp_path/"detrended.ffm").predict(future_frame), detrended_pred)
     gaps = ordered_frame.assign(time=ordered_frame.time.where(ordered_frame.index % 10 > 0))
     assert np.isfinite(FastForest(n_trees=4, seed=42, order="time", detrend=True).fit(gaps, ordered_y).predict(gaps)).all() # rows with no order value
     count_column = list(stat_encoder.encoded_names).index("x2_count")
@@ -194,9 +184,9 @@ def test_fit_predict_oob_story(tmp_path):
     counted = FastForest(n_trees=4, seed=42, missing_values={0:"NA"}, target_statistics=False, frequency=True).fit(mixed_frame, mixed_y)
     assert counted.column_info_[2].encoded_features == ("x2", "x2_count") and np.isfinite(counted.predict(mixed_frame[:4])).all()
     items = pd.DataFrame({"item":["item2","item10","item3"]*20})
-    assert FastForest(n_trees=2, seed=42).fit(items, np.arange(60.))._encoder.columns[0].values.tolist() == ["item2", "item3", "item10"] # digit runs compare numerically by default
+    assert FastForest(n_trees=2, seed=42).fit(items, np.arange(60.))._encoder.transform(items.iloc[:3])[:,0].tolist() == [0., 2., 1.] # digit runs compare numerically by default
     lexical = FastForest(n_trees=2, seed=42, natural_sort=False).fit(items, np.arange(60.))
-    assert lexical._encoder.columns[0].values.tolist() == ["item10", "item2", "item3"] # natural_sort=False restores plain lexical order
+    assert lexical._encoder.transform(items.iloc[:3])[:,0].tolist() == [1., 0., 2.] # natural_sort=False restores plain lexical order
     binary_model = FastForestClassifier(n_trees=8, seed=42, missing_values={0:"NA"}, target_statistics=True, stat_components=2,
         min_rows_per_level=1, min_stat_agreement=0).fit(mixed_frame, mixed[:,1] == "common")
     assert "x2_stat" in binary_model._encoder.encoded_names # binary classification is the two-class profile projection
@@ -247,13 +237,6 @@ def test_fit_predict_oob_story(tmp_path):
     bad_numeric = novel.copy()
     bad_numeric[0,0] = "not-a-number"
     with pytest.raises(ValueError, match="was numeric during training"): mixed_model.predict(bad_numeric)
-
-    pool = np.asarray(_sample_indices(len(mixed_frame), 117, 42, 2))
-    borrowed,owned = (_Encoder({0:"NA"}),_Encoder({0:"NA"}))
-    borrowed_values = borrowed.fit_transform(mixed_frame, pool)
-    owned_values = owned.fit_transform(mixed_frame.iloc[pool])
-    assert np.array_equal(borrowed_values, owned_values)
-    assert borrowed.column_info == owned.column_info and borrowed.encoded_names == owned.encoded_names
 
     dated = pd.DataFrame({"eventDate":["2023-12-31 23:30:15", "2024-01-01 00:00:00", "2024-02-29 12:05:09", "2024-04-01 08:15:30",
         "2024-05-01 08:15:30", "2024-06-01 08:15:30"]*60, "signal":np.arange(360)})
@@ -327,7 +310,7 @@ def test_bounded_pool_defaults_story(tmp_path):
 
     large_X = rng.random((10_000, 2), dtype=np.float32)
     bounded = FastForest(n_trees=2, bootstrap_max=100, seed=42, oob=True).fit(large_X, large_X[:,0])
-    assert bounded.column_info_[0].cardinality == 126 and not len(bounded._encoder.columns[0].values) # ceil(.63*2*100); raw floats dropped without stats
+    assert bounded.column_info_[0].cardinality == 126 # ceil(.63*2*100)
     bounded.save(tmp_path/"bounded.ffm")
     restored_bounded = load(tmp_path/"bounded.ffm")
     assert restored_bounded.column_info_[0].cardinality == 126 and np.array_equal(restored_bounded.predict(large_X[:20]), bounded.predict(large_X[:20]))
@@ -476,6 +459,14 @@ def test_multilabel_classification_and_bundle_safety_story(tmp_path):
         min_rows_per_level=1, min_stat_agreement=.5).fit(X, Y)
     assert model.multilabel_ and model.classes_.tolist() == list(Y.columns) and model.n_classes_ == 5
     assert "cat_stat" in model._encoder.encoded_names # multi-label ClassProfiles statistic passes gate
+    c8 = np.arange(n)%8
+    cat8,l0,l2 = pd.DataFrame(dict(cat=[f"g{i}" for i in c8])), (c8 >= 4).astype(np.uint8), (c8%2).astype(np.uint8)
+    rank1 = FastForestClassifier(n_trees=4, seed=42, stat_components=2, min_rows_per_level=1, min_stat_agreement=0).fit(cat8, np.column_stack([l0, l0, 1-l0]))
+    assert list(rank1._encoder.encoded_names) == ["cat", "cat_stat"] # rank-deficient targets skip collapsed stat components
+    dup_orth = FastForestClassifier(n_trees=4, seed=42, stat_components=3, min_rows_per_level=1, min_stat_agreement=0).fit(cat8, np.column_stack([l0, l0, l2]))
+    assert list(dup_orth._encoder.encoded_names) == ["cat", "cat_stat", "cat_stat2"]
+    proj = dup_orth._encoder.transform(cat8)
+    assert abs(np.corrcoef(proj[:,1], proj[:,2])[0,1]) < 1e-6 and abs(np.corrcoef(proj[:,2], l2)[0,1]) > .99
     proba = model.predict_proba(X)
     pred = model.predict(X)
     assert proba.dtype == np.float32 and proba.shape == (n, 5) and np.all((proba >= 0) & (proba <= 1))
@@ -619,3 +610,19 @@ def test_validation_errors():
     ]: check(lambda kwargs=kwargs: FastForest(target_statistics=True, **kwargs).fit(X, y), name)
     check(lambda: FastForest().predict(X), "must be fitted")
     check(lambda: FastForest().explain(X), "must be fitted")
+
+def test_pairwise_observed_feature_relations():
+    # Shared missingness must not manufacture spurious positive Spearman correlation; pairwise counts are exposed.
+    shared_a = np.concatenate([np.full(80, np.nan), np.arange(20, dtype=np.float64)])
+    shared_b = np.concatenate([np.full(80, np.nan), np.arange(19, -1, -1, dtype=np.float64)])
+    partial = np.concatenate([np.arange(90, dtype=np.float64), np.full(10, np.nan)])
+    shared_df = pd.DataFrame(dict(a=shared_a, b=shared_b, complete=np.arange(100, dtype=np.float64),
+        partial=partial, cat=pd.Categorical([None if i < 10 else f"c{i%3}" for i in range(100)]),
+        flag=np.arange(100)%2 == 0, all_null=pd.Series([None]*100, dtype=object)))
+    shared_rel = feature_relations(shared_df)
+    assert shared_rel.correlation[0,1] < -.99 and shared_rel.counts[0,1] == 20 and shared_rel.counts[0,2] == 20
+    assert shared_rel.correlation[0,3] > .99 and shared_rel.counts[0,3] == 10 and shared_rel.counts[2,4] == 90
+    assert shared_rel.counts[2,5] == 100 and shared_rel.counts[0,6] == 0
+    assert np.isnan(shared_rel.correlation[0,6]) and shared_rel.correlation[6,6] == 1. and len(shared_rel.groups()) >= 1
+    sv_tbl = pa.table(dict(sv=pa.array([None if i < 10 else f"s{i%4}" for i in range(100)], type=pa.string_view()), n=np.arange(100, dtype=np.float64)))
+    assert feature_relations(sv_tbl).counts[0,1] == 90

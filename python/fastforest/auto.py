@@ -3,8 +3,8 @@
 import numpy as np
 
 from .core import FastForest,FastForestClassifier,_TrainingPool,_estimated_sample_scale,_sample_indices,_REG_DEFAULTS,_CLASS_DEFAULTS
-from .preprocessing import _take_rows
-from .tools import _level_text,_oob_loss,validate
+from .preprocessing import _take_xy
+from .tools import _trial,_oob_loss,validate
 
 __all__ = ["AutoForest", "AutoForestClassifier"]
 
@@ -58,7 +58,7 @@ class _Auto:
         "Fit the encoder on a bounded sample: does any column keep a target statistic?"
         rows = min(len(X), 50_000)
         indices = np.sort(_sample_indices(len(X), rows, self.seed_, 6)) if rows < len(X) else None
-        encoder = _TrainingPool(self, X, y, indices, self.seed_, rows).encoder
+        encoder = _TrainingPool(self, *_take_xy(X, y, indices), self.seed_, rows).encoder
         return any(kind == "stat" for column in encoder.columns for kind,_ in column.encoded)
 
     def _size_samples(self, X, y, sample_scale):
@@ -86,13 +86,10 @@ class _Auto:
         params = super().get_params()
         configs = [("defaults", {}, params)]
         if not row_sizing: params = params | {"target_statistics":False}
-        for name,values in levels.items():
-            for value in values:
-                change = {name:value}
-                configs.append((f"{name}={_level_text(value)}", change, params|change))
+        for name,values in levels.items(): configs.extend(_trial(params, name, value) for value in values)
         tracking = np.sort(_sample_indices(len(X), tracking_rows, self.seed_, 5))
         rest = np.delete(np.arange(len(X)), tracking)
-        report = validate(self, _take_rows(X, rest), _take_rows(y, rest), _take_rows(X, tracking), _take_rows(y, tracking),
+        report = validate(self, *_take_xy(X, y, rest), *_take_xy(X, y, tracking),
             configs, seed=self.seed_, trees=8, allow_unseen_classes=True, score_train=False)
         baseline = report.results[0].validation_loss
         losses = {name:{} for name in levels}
@@ -130,15 +127,12 @@ class _Auto:
         loss = _loss(task, forest, target, label_weights)
         self.tree_history_ = [dict(trees=self.tree_batch_size, loss=loss, improvement=None, accepted=True)]
         while loss > 0 and forest.n_trees+self.tree_batch_size<=self.max_trees:
-            batch = fit_batch()
-            combined = forest.combined(batch)
+            combined = forest.combined(fit_batch())
             new_loss = _loss(task, combined, target, label_weights)
             improvement = _improvement(loss, new_loss)
             accepted = improvement>=self.min_improvement
             self.tree_history_.append(dict(trees=combined.n_trees, loss=new_loss, improvement=improvement, accepted=accepted))
-            if not accepted:
-                if self.keep_last_batch: forest,loss = combined,new_loss
-                break
+            if not accepted: return combined if self.keep_last_batch else forest
             forest,loss = combined,new_loss
         return forest
 

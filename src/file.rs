@@ -124,10 +124,9 @@ fn validate_options(names: &[String], options: &FileFitOptions) -> Result<Option
         let index =
             options.targets.iter().position(|target| target == name).ok_or_else(|| ForestError::new(format!("unknown label_weights column {name:?}")))?;
         if !seen.insert(index) { return Err(ForestError::new(format!("duplicate label_weights column {name:?}"))); }
-        if !weight.is_finite() || *weight < 0.0 { return Err(ForestError::new("label_weights must be finite and non-negative")); }
         weights[index] = *weight;
     }
-    if !weights.iter().any(|&w| w > 0.0) { return Err(ForestError::new("label_weights must contain at least one positive weight")); }
+    crate::classification::validate_label_weights(&weights, options.targets.len())?;
     Ok(Some(weights))
 }
 
@@ -183,11 +182,13 @@ fn fit_sampled(
     label_weights: Option<&[f32]>) -> Result<SavedModel, ForestError> {
     let encode = |target, classes| {
         let plan = options.plan(total_rows, classes)?;
-        let sample_rows = plan.rows_per_tree.min(predictors.num_rows());
-        let context = StatContext { target: Some(target), order_column, agreement_sample_rows: sample_rows, detrend: options.detrend };
+        let replacement = options.replacement(total_rows);
+        let sample_rows = if replacement { plan.rows_per_tree } else { plan.rows_per_tree.min(predictors.num_rows()) };
+        let context =
+            StatContext { target: Some(target), order_column, agreement_sample_rows: sample_rows.min(predictors.num_rows()), detrend: options.detrend };
         let (encoder, x, trend) = Encoder::fit_arrow(
             predictors, &metadata.markers, options.allow_new_missing, metadata.date_columns.clone(), options.config.seed, &options.stat_options, context)?;
-        let config = Config { n_trees: plan.n_trees, sample_rows: Some(sample_rows), replacement: options.replacement(total_rows), ..options.config.clone() };
+        let config = Config { n_trees: plan.n_trees, sample_rows: Some(sample_rows), replacement, ..options.config.clone() };
         Ok::<_, ForestError>((encoder, x, trend, config))
     };
     match options.task {

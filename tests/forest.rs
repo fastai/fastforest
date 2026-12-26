@@ -1,8 +1,10 @@
 use std::sync::Arc;
 
-use arrow_array::{ArrayRef, Float32Array, RecordBatch};
+use arrow_array::{ArrayRef, Float32Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
-use fastforest::{ClassifierForest, Config, Encoder, EncoderOptions, FitPlan, Forest, MaxFeatures, MultiLabelSplit, SavedValue, StatContext, plan_fit};
+use fastforest::{
+    ClassifierForest, Config, Encoder, EncoderOptions, Encoding, FitPlan, Forest, MaxFeatures, MultiLabelSplit, SavedValue, StatContext, StatTarget, plan_fit,
+};
 use ndarray::{Array1, Array2};
 
 fn numeric_batch(rows: usize, cols: usize) -> RecordBatch {
@@ -212,4 +214,55 @@ fn regression_and_classification_behaviour_story() {
     assert_eq!(MaxFeatures::CappedSqrt(0.6).resolve(500), 180);
     assert_eq!(MaxFeatures::CappedSqrt(0.9).resolve(500), 270);
     assert!(Forest::fit(cut_x.view(), &cut_enc, cut_y.view(), &Config { max_features: MaxFeatures::CappedSqrt(0.0), ..cut_cfg }, None).is_err());
+
+    // bootstrap_fraction > 1 with replacement=true draws > n_rows (not clamped to n_rows).
+    let (s_enc, s_x, _, _) = encoded(&numeric_batch(12, 2));
+    let s_y = Array1::from_iter((0..12).map(|r| r as f32));
+    let over = Forest::fit(
+        s_x.view(), &s_enc, s_y.view(),
+        &Config { n_trees: 1, min_node_size: 20, bootstrap_fraction: Some(2.0), bootstrap_max: None, replacement: true, seed: Some(42), ..Config::default() },
+        None).unwrap();
+    assert!(over.tree_structures()[0].2 > 0);
+
+    // Detrended predict_trees/explain, agreement_sample_rows=0, direct_numeric parity, and bundle/date name clash.
+    let fcol = |v: Vec<Option<f32>>| Arc::new(Float32Array::from(v)) as ArrayRef;
+    let ord_schema = Arc::new(Schema::new(["time", "lvl", "const"].map(|n| Field::new(n, DataType::Float32, true)).to_vec()));
+    let ord_batch = RecordBatch::try_new(ord_schema.clone(), vec![
+        fcol((0..120).map(|r| Some((r / 12) as f32)).collect()), fcol((0..120).map(|r| (r % 10 != 0).then_some((r % 6) as f32)).collect()),
+        fcol(vec![Some(1.0); 120]),
+    ]).unwrap();
+    let ord_markers = vec![SavedValue { kind: 5, value: String::new() }; 3];
+    let ord_y: Vec<f32> = (0..120).map(|r| 3.0 * (r / 12) as f32 + if r % 10 == 0 { 8.0 } else { (r % 6) as f32 }).collect();
+    let ord_opts = EncoderOptions { target_statistics: true, min_rows_per_level: 1, min_stat_agreement: 0.8, frequency: true, ..EncoderOptions::default() };
+    let (ord_enc, ord_x, trend) = Encoder::fit_arrow(
+        &ord_batch, &ord_markers, false, vec![], Some(42), &ord_opts,
+        StatContext { target: Some(StatTarget::Regression(&ord_y)), order_column: Some(0), detrend: true, ..StatContext::default() }).unwrap();
+    assert!(ord_enc.columns()[1].encodings().iter().any(|e| matches!(e, Encoding::Statistic(0))));
+    let (trend, trend_vals) = trend.unwrap();
+    let resid = Array1::from_iter(ord_y.iter().zip(&trend_vals).map(|(y, t)| y - t));
+    let mut detrended = Forest::fit(ord_x.view(), &ord_enc, resid.view(), &Config { n_trees: 8, seed: Some(42), ..Config::default() }, None).unwrap();
+    detrended.trend = Some(trend);
+    let probe =
+        RecordBatch::try_new(ord_schema, vec![fcol(vec![Some(25.0), Some(5.0)]), fcol(vec![None, Some(2.0)]), fcol(vec![None, Some(f32::NAN)])]).unwrap();
+    let mut probe_x = ord_enc.transform_arrow(&probe, &ord_markers).unwrap();
+    let lvl_col = ord_enc.columns()[0].encodings().len();
+    assert!(probe_x[[0, lvl_col]].is_nan() && (probe_x[[0, lvl_col + 2]] - 12.0).abs() < 1e-5);
+    probe_x[[1, 0]] = f32::NAN;
+    let (dp, dt, (de, db, dc)) =
+        (detrended.predict(probe_x.view()).unwrap(), detrended.predict_trees(probe_x.view()).unwrap(), detrended.explain(probe_x.view()).unwrap());
+    for (i, &p) in dp.iter().enumerate() {
+        let (tm, parts) =
+            (dt[i * 8..(i + 1) * 8].iter().sum::<f32>() / 8.0, dc[i * detrended.n_features()..(i + 1) * detrended.n_features()].iter().sum::<f32>());
+        assert!((tm - p).abs() < 1e-4 && (de[i] - p).abs() < 1e-4 && (db + parts - p).abs() < 1e-4);
+    }
+    let clash = RecordBatch::try_new(Arc::new(Schema::new(vec![
+        Field::new("eventDate", DataType::Utf8, false), Field::new("eventYear_0", DataType::Float32, false),
+        Field::new("eventYear_1", DataType::Float32, false),
+    ])), vec![
+        Arc::new(StringArray::from_iter_values((0..40).map(|r| format!("2024-01-{:02}", (r % 28) + 1)))) as ArrayRef,
+        fcol((0..40).map(|r| Some(f32::from(u8::from(r % 2 == 0)))).collect()), fcol((0..40).map(|r| Some(f32::from(u8::from(r % 2 == 1)))).collect()),
+    ]).unwrap();
+    let (clash_enc, _, _) =
+        Encoder::fit_arrow(&clash, &ord_markers, false, vec![(0, "%Y-%m-%d".into())], Some(1), &EncoderOptions::default(), StatContext::default()).unwrap();
+    assert_eq!(clash_enc.bundle_layout()[0].0, "bundle_1");
 }

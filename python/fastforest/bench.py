@@ -20,21 +20,19 @@ import numpy as np,pandas as pd
 from sklearn.ensemble import HistGradientBoostingClassifier,HistGradientBoostingRegressor,RandomForestClassifier,RandomForestRegressor
 from sklearn.metrics import f1_score,log_loss,mean_squared_error,r2_score
 from sklearn.pipeline import make_pipeline
-from sklearn.model_selection import train_test_split
 
 from fastcore.script import is_cli
 from .analysis import _average_precision,_binary_ap
+from .preprocessing import _take_xy
 from .sklearn import _clean_frame,_schema,sklearn_hist_preprocessor,sklearn_preprocessor
-from .datasets import Dataset,_rows,dataset_task,load_data,order_column,split_indices
-from .tools import _max_features,_replacement
+from .datasets import Dataset,dataset_task,load_data,order_column,split_indices
+from .tools import _max_features,_replacement,_md_table,_num,_TABLE_MODELS,REGRESSION,CLASSIFICATION,MULTILABEL
 
 # %% #7eeb3b23
 pd.set_option("display.notebook_repr_html", False)
 
 # %% #40b19433
 _headline = ("rmse", "r2", "ap", "micro_ap", "f1", "micro_f1", "log_loss", "brier", "fit", "predict", "n_trees", "status")
-
-def _fmt(value): return f"{value:#.4g}" if isinstance(value, float) else str(value)
 
 class FitResult(dict):
     "`fit_score` results: a dict with a headline-first display; diagnostics stay subscriptable."
@@ -72,7 +70,7 @@ class FitResult(dict):
         extra = len(self)-len(pairs)
         tail = f" (+{extra} diagnostics)" if extra else ""
         label = f"{self.label}: " if self.label else ""
-        def show(k, v): return f"{k} {v} (cached {self['cached_timeout']:g}s)" if k == "status" and "cached_timeout" in self else f"{k} {_fmt(v)}"
+        def show(k, v): return f"{k} {v} (cached {self['cached_timeout']:g}s)" if k == "status" and "cached_timeout" in self else f"{k} {_num(v)}"
         return label + ", ".join(show(k, v) for k,v in pairs) + tail
 
 # %% #8da89cf9
@@ -89,11 +87,8 @@ class FitResults(list):
 
     def _repr_markdown_(self):
         keys = [key for key in ("seed", *_headline) if any(key in result for result in self)]
-        head = "| result | " + " | ".join(keys) + " |"
-        rule = "|---" * (len(keys)+1) + "|"
-        rows = ("| " + (result.label or "?") + " | " + " | ".join(_fmt(result[key]) if key in result else "" for key in keys) + " |"
-            for result in self)
-        return "\n".join((head, rule, *rows))
+        rows = ([r.label or "?", *(_num(r.get(k,"")) for k in keys)] for r in self)
+        return _md_table(("result", *keys), rows)
 
     def for_dataset(self, dataset):
         "Select one dataset's results."
@@ -132,13 +127,9 @@ class _FrameAdapter:
     "Adapt a mixed DataFrame for CatBoost (`catboost`) or categorical-capable GBMs (`category`)."
     def __init__(self, X, missing_values, mode, rename=False):
         self.mode,self.rename = mode,rename
-        if not hasattr(X, "columns"):
-            self.markers = self.numeric = self.categorical = self.levels = ()
-            return
-        self.markers,self.numeric,low,high = _schema(X, missing_values, 1)
-        self.categorical = low + high
-        cleaned = _clean_frame(X, self.markers, self.numeric)
-        self.levels = {col:pd.Index(cleaned[col].dropna().astype(str).unique()) for col in self.categorical}
+        self.markers,self.numeric,cols = _schema(X, missing_values) if hasattr(X, "columns") else ({},(),{})
+        self.categorical = tuple(cols)
+        if mode != "catboost": self.levels = {name:pd.Index(col.astype(str).unique()) for name,col in cols.items()}
 
     def transform(self, X):
         if not hasattr(X, "columns"): return X
@@ -156,12 +147,9 @@ class _AdaptedModel:
 
     def fit(self, X, y):
         X = self.adapter.transform(X) if self.adapter else X
-        if self.encode_labels:
-            self.classes_,y = np.unique(y, return_inverse=True)
-            self.model.fit(X, y)
-        else:
-            self.model.fit(X, y)
-            if hasattr(self.model, "classes_"): self.classes_ = np.asarray(self.model.classes_)
+        if self.encode_labels: self.classes_,y = np.unique(y, return_inverse=True)
+        self.model.fit(X, y)
+        if not self.encode_labels and hasattr(self.model, "classes_"): self.classes_ = np.asarray(self.model.classes_)
         return self
 
     def predict(self, X): return self.model.predict(self.adapter.transform(X) if self.adapter else X)
@@ -170,7 +158,7 @@ class _AdaptedModel:
 # %% #fc7ddd54
 _forests = ("FastForest","AutoForest","Autogrow")
 _gbms = ("CatBoost", "XGBoost", "LightGBM", "Perpetual")
-_models = (*_forests, "RandomForest", "HistGBM", *_gbms)
+_model_names = {m:_TABLE_MODELS.get(m, m) for m in (*_forests, "RandomForest", "HistGBM", *_gbms)}
 _multilabel_models = (*_forests, "RandomForest", "CatBoost", "XGBoost")
 
 def _make_forest(name, task, missing_values, seed, ff_kwargs):
@@ -209,9 +197,13 @@ def _make_gbm(name, task, X_train, missing_values, seed):
     adapter = _FrameAdapter(X_train, missing_values, "category")
     return _AdaptedModel(PerpetualBooster(objective="SquaredLoss" if task == "regression" else "LogLoss", seed=seed), adapter)
 
+def _check_models(models, multilabel):
+    if unknown := set(models).difference(_model_names): raise ValueError(f"unknown models {sorted(unknown)}")
+    if multilabel and (unsupported := set(models).difference(_multilabel_models)):
+        raise ValueError(f"models without native multi-label support: {sorted(unsupported)}")
+
 def make_model(name, task, X_train, missing_values, seed, rf_trees, ff_kwargs):
-    if task == "multilabel" and name not in _multilabel_models:
-        raise ValueError(f"{name} does not natively support multi-label classification; use one of {_multilabel_models}")
+    _check_models((name,), task == "multilabel")
     if name in _forests: return _make_forest(name, task, missing_values, seed, ff_kwargs)
     if name in _gbms: return _make_gbm(name, task, X_train, missing_values, seed)
     if name == "RandomForest":
@@ -251,21 +243,19 @@ def _forest_stats(model, task):
         stats.update(n_logical_features=len(model.feature_names_in_), n_encoded_features=len(model._encoder.encoded_names),
             n_physical_features=len(np.unique(direct)), n_projected_features=int((phys == np.iinfo(np.uint32).max).sum()))
         stats["bundles"] = [(column.name,column.members) for column in model.column_info_ if column.members]
-        stats["split_diagnostics"] = np.zeros((len(model.feature_importances_), 4), dtype=np.int64)
-        if hasattr(model._model, "split_counts_by_depth"):
-            depth_counts = np.asarray(model._model.split_counts_by_depth)
-            encoded_diagnostics = np.column_stack((depth_counts[:,:,0].sum(axis=1), depth_counts[:,:,1].sum(axis=1),
-                depth_counts[:,:4,0].sum(axis=1), depth_counts[:,4:8,0].sum(axis=1)))
-            stats["encoded_split_diagnostics"] = encoded_diagnostics
-            np.add.at(stats["split_diagnostics"], model._encoder.encoded_to_raw, encoded_diagnostics)
+        if (counts := getattr(model._model, "split_counts_by_depth", None)) is not None:
+            splits,equality = np.asarray(counts, dtype=np.int64).reshape(-1, stats["max_depth"]+1, 2).transpose(2,0,1)
+            diagnostics = np.column_stack((splits.sum(axis=1), equality.sum(axis=1), splits[:,:4].sum(axis=1), splits[:,4:8].sum(axis=1)))
+            stats["encoded_split_diagnostics"] = diagnostics
+            stats["split_diagnostics"] = model._encoder.aggregate(diagnostics.T).T
+        else: stats["split_diagnostics"] = np.zeros((len(model.feature_importances_), 4), dtype=np.int64)
     return stats
 
 # %% #0510aaf0
 def _multilabel_proba(model, X):
     raw = model.predict_proba(X)
     if not isinstance(raw, list): return np.asarray(raw, dtype=np.float32)
-    rf = model[-1] if hasattr(model, "__getitem__") else model
-    cols = [p[:, 1] if len(cls) == 2 else np.full(len(p), float(cls[0]), dtype=np.float32) for p,cls in zip(raw, rf.classes_)]
+    cols = [p[:, 1] if len(cls) == 2 else np.full(len(p), float(cls[0]), dtype=np.float32) for p,cls in zip(raw, model.classes_)]
     return np.column_stack(cols).astype(np.float32)
 
 def fit_score(name, task, X_train, y_train, X_test, y_test, missing_values, rf_trees, ff_kwargs, dataset=None, seed=42):
@@ -479,15 +469,11 @@ def _load_prepared(dataset, data_home):
     if task != "multilabel": y = np.asarray(y, dtype=np.float32 if task == "regression" else None)
     return dataset,X,y,missing_values,task
 
-def _split_prepared(prepared, max_rows, seed):
+def _split_prepared(prepared, max_rows, seed, *, split_seed=None):
     dataset,X,y,_,task = prepared
-    if max_rows is not None and max_rows < len(X):
-        if max_rows < 2: raise ValueError("max_rows must be at least 2")
-        selected,_ = train_test_split(np.arange(len(X)), train_size=max_rows, random_state=seed,
-            stratify=y if task == "classification" else None)
-        X,y = _rows(X,selected),_rows(y,selected)
-    train,test,split = split_indices(dataset, X, y if task == "classification" else None, seed=seed)
-    return _rows(X,train),_rows(y,train),_rows(X,test),_rows(y,test),split,len(X),X.shape[1]
+    train,test,split = split_indices(dataset, X, y if task=="classification" else None, seed, max_rows=max_rows, split_seed=split_seed)
+    rows = len(X) if max_rows is None else min(len(X), max_rows)
+    return (*_take_xy(X, y, train), *_take_xy(X, y, test), split, rows, X.shape[1])
 
 # %% #bfe9a899
 def fit_dataset(
@@ -501,11 +487,15 @@ def fit_dataset(
 ):
     "Load, canonically split, and score one model/dataset pair."
     prepared = _load_prepared(dataset, data_home)
+    split = _split_prepared(prepared, max_rows, seed)
+    return _score_split(model, prepared, split, rf_trees, ff_kwargs, seed)
+
+def _score_split(model, prepared, split, rf_trees, ff_kwargs, seed):
     dataset,_,_,missing_values,task = prepared
-    X_tr,y_tr,X_te,y_te,split,n_rows,n_cols = _split_prepared(prepared, max_rows, seed)
+    X_tr,y_tr,X_te,y_te,method,n_rows,n_cols = split
     result = fit_score(model, task, X_tr, y_tr, X_te, y_te, missing_values, rf_trees, _apply_order(dataset, ff_kwargs),
         dataset=dataset, seed=seed)
-    result["split"],result["dataset_rows"],result["dataset_features"] = split,n_rows,n_cols
+    result.update(split=method, dataset_rows=n_rows, dataset_features=n_cols)
     return result
 
 def _benchmark(dataset, timeout, runs, retry_timeouts, db_path):
@@ -541,23 +531,6 @@ def benchmark_dataset(
     return benchmark_datasets([dataset], models, timeout=timeout, retry_timeouts=retry_timeouts, db_path=db_path, **kwargs)
 
 # %% #34d9d1e5
-def _run_configs_in_process(datasets, merged, seed_list, model, kwargs):
-    rf_trees,max_rows,data_home = kwargs.get("rf_trees", 100),kwargs.get("max_rows"),kwargs.get("data_home", ".data")
-    collected = FitResults()
-    for ds in datasets:
-        prepared = _load_prepared(ds, data_home)
-        ds,_,_,missing_values,task = prepared
-        for seed in seed_list:
-            X_tr,y_tr,X_te,y_te,split,n_rows,n_cols = _split_prepared(prepared, max_rows, seed)
-            for label,ff_kw in merged:
-                result = fit_score(model, task, X_tr, y_tr, X_te, y_te, missing_values, rf_trees, _apply_order(ds, ff_kw),
-                    dataset=ds, seed=seed)
-                result.model = label
-                result["split"],result["dataset_rows"],result["dataset_features"] = split,n_rows,n_cols
-                if len(seed_list) > 1: result["seed"] = seed
-                collected.append(result)
-    return collected
-
 def benchmark_configs(
     dataset, # `Dataset` member, string id, or iterable of them
     configs, # Mapping of result labels to FastForest keyword overrides
@@ -576,13 +549,21 @@ def benchmark_configs(
     datasets = (Dataset(dataset),) if isinstance(dataset, (str, Dataset)) else tuple(map(Dataset, dataset))
     seed_list = (int(seeds),) if isinstance(seeds, (int, np.integer)) else tuple(int(s) for s in seeds)
     merged = [(label, {**base, **overrides}) for label,overrides in configs.items()]
-    if in_process: return _run_configs_in_process(datasets, merged, seed_list, model, kwargs)
     collected = FitResults()
     for ds in datasets:
+        if in_process: prepared = _load_prepared(ds, kwargs.get("data_home", ".data"))
         for seed in seed_list:
-            extra = kwargs if seed == 42 else {**kwargs, "seed": seed}
-            runs = ((model, label, dict(ff_kwargs=ff_kw, **extra)) for label,ff_kw in merged)
-            batch = _benchmark(ds, timeout, runs, retry_timeouts, db_path)
+            if in_process:
+                split = _split_prepared(prepared, kwargs.get("max_rows"), seed)
+                batch = FitResults()
+                for label,ff_kw in merged:
+                    result = _score_split(model, prepared, split, kwargs.get("rf_trees", 100), ff_kw, seed)
+                    result.model = label
+                    batch.append(result)
+            else:
+                extra = kwargs if seed == 42 else {**kwargs, "seed": seed}
+                runs = ((model, label, dict(ff_kwargs=ff_kw, **extra)) for label,ff_kw in merged)
+                batch = _benchmark(ds, timeout, runs, retry_timeouts, db_path)
             if len(seed_list) > 1:
                 for result in batch: result["seed"] = seed
             collected.extend(batch)
@@ -603,13 +584,10 @@ def benchmark_datasets(
     datasets = tuple(map(Dataset, datasets))
     if models is not None:
         models = tuple(models)
-        if unknown := set(models) - set(_models): raise ValueError(f"unknown models {sorted(unknown)}")
-        if any(dataset_task(ds) == "multilabel" for ds in datasets):
-            if unsupported := set(models) - set(_multilabel_models):
-                raise ValueError(f"models without native multi-label support: {sorted(unsupported)}")
+        _check_models(models, any(dataset_task(ds) == "multilabel" for ds in datasets))
     completed = set()
     if resume and output and Path(output).exists():
-        previous = pd.read_csv(output)
+        previous = pd.read_csv(output, usecols=["dataset", "model"])
         completed = set(zip(previous.dataset,previous.model))
     collected = FitResults()
     for dataset in datasets:
@@ -622,9 +600,7 @@ def benchmark_datasets(
     return collected
 
 # %% #e81587d3
-_CSV_COLS = dict(regression=("dataset", "model", "rmse", "r2", "fit", "predict", "status", "note"),
-    classification=("dataset", "model", "f1", "log_loss", "fit", "proba", "status", "note"),
-    multilabel=("dataset", "model", "ap", "log_loss", "fit", "proba", "status", "note"))
+_metrics = dict(regression=REGRESSION, classification=CLASSIFICATION, multilabel=MULTILABEL)
 
 def save_results(
     results, # Mapping of model name ('FastForest', 'RandomForest', ...) to `FitResult`, or None for a timeout
@@ -634,24 +610,21 @@ def save_results(
 ):
     "Merge model results into the benchmark CSV for `task`, replacing existing rows for `dataset`."
 
-    if task not in _CSV_COLS: raise ValueError(f"unknown task: {task!r}")
+    if task not in _metrics: raise ValueError(f"unknown task: {task!r}")
     ids = {Dataset.covertype:"covertype_bin", Dataset.walmart_raw:"walmart"}
     dataset_id = ids.get(dataset, str(dataset))
     _check_dataset_meta(dataset_id, results, results_dir)
-    cols = list(_CSV_COLS[task])
+    keys = [m.key for m in _metrics[task]]
+    cols = ["dataset", "model", *keys, "status", "note"]
     path = Path(results_dir)/f"{task}.csv"
     table = pd.read_csv(path, dtype={"status":object, "note":object}) if path.exists() else pd.DataFrame(columns=cols)
-    names = dict(FastForest="fastforest", AutoForest="AutoForest", Autogrow="autogrow", RandomForest="sklearn RF",
-        HistGBM="sklearn HistGBM", CatBoost="CatBoost", XGBoost="XGBoost", LightGBM="LightGBM", Perpetual="Perpetual")
-    replaced = (table.dataset == dataset_id)&table.model.isin([names[name] for name in results])
+    replaced = (table.dataset == dataset_id)&table.model.isin([_model_names[name] for name in results])
     rows = []
     for name,result in results.items():
         if name in ("AutoForest","Autogrow") and result is not None and not result["sizing_active"]: continue
-        row = dict(dataset=dataset_id, model=names[name], status="", note="")
+        row = dict(dataset=dataset_id, model=_model_names[name], status="", note="")
         if result is None: row.update(status="timeout", note="timed out")
-        elif task == "classification": row.update(f1=result["f1"], log_loss=result["log_loss"], fit=result["fit"], proba=result["predict"])
-        elif task == "multilabel": row.update(ap=result["ap"], log_loss=result["log_loss"], fit=result["fit"], proba=result["predict"])
-        else: row.update(rmse=result["rmse"], r2=result["r2"], fit=result["fit"], predict=result["predict"])
+        else: row.update({k:result["predict" if k=="proba" else k] for k in keys})
         rows.append(row)
     kept,fresh = table[~replaced],pd.DataFrame(rows, columns=cols)
     out = fresh if kept.empty else kept if fresh.empty else pd.concat([kept, fresh], ignore_index=True)
@@ -701,7 +674,7 @@ _IDLE_FRAMES = ("__psynch_cvwait", "kevent", "mach_msg", "semaphore_wait", "swtc
 def _profile_worker(send, dataset, model, seconds, loops, ff_kwargs, max_rows, data_home, seed):
     prepared = _load_prepared(dataset, data_home)
     ds,_,_,missing,task = prepared
-    X_tr,y_tr,*_ = _split_prepared(prepared, max_rows, seed)
+    X_tr,y_tr = _split_prepared(prepared, max_rows, seed)[:2]
     ff_kw = _apply_order(ds, ff_kwargs)
     send.send("ready")
     start,i = time.monotonic(),0

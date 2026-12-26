@@ -7,7 +7,7 @@ from fastcore.script import call_parse
 
 from fastforest import FastForest,FastForestClassifier
 from fastforest.bench import _call_timed
-from fastforest.datasets import _read_amlb,amlb_slug,beyond_manifest,valid_parquet
+from fastforest.datasets import _read_amlb,_task_names,amlb_slug,beyond_manifest,valid_parquet
 from fastforest.tools import _max_features,_replacement,forest_params,forest_suite,screen,sweep_rows,validate
 
 def amlb_manifest(path, data_home):
@@ -21,9 +21,7 @@ def amlb_manifest(path, data_home):
     return tasks[available].reset_index(drop=True)
 
 def _date_columns(X):
-    dates = {}
-    for name in X.columns:
-        if pd.api.types.is_datetime64_any_dtype(X[name]): dates[name] = "%Y-%m-%d %H:%M:%S"
+    dates = {name:"%Y-%m-%d %H:%M:%S" for name in X.columns if pd.api.types.is_datetime64_any_dtype(X[name])}
     if not dates: return X,None
     X = X.copy()
     for name,format in dates.items(): X[name] = X[name].dt.strftime(format)
@@ -146,10 +144,6 @@ def compare_order(task, data_home=".data/meta_benchmark", screen_trees=8, seed=4
 def _combined(frames, output):
     if frames: pd.concat([frames[k] for k in sorted(frames)], ignore_index=True).to_csv(output, index=False)
 
-def _read_slow(path):
-    if not path.exists(): return set()
-    return set(pd.read_csv(path).dataset)
-
 def _write_slow(path, datasets):
     path.parent.mkdir(parents=True, exist_ok=True)
     pd.DataFrame({"dataset":sorted(datasets)}).to_csv(path, index=False)
@@ -180,8 +174,7 @@ def main(
 ):
     "Run resumable FastForest sweeps over one canonical split per BeyondArena dataset."
     if suite_kind not in ("marginal", "joint", "baseline"): raise ValueError("suite_kind must be marginal, joint, or baseline")
-    replacement = _replacement(replacement, "adaptive")
-    model_params = dict(replacement=replacement, min_node_size=min_node_size,
+    model_params = dict(replacement=_replacement(replacement, "adaptive"), min_node_size=min_node_size,
         split_prior_rows=split_prior_rows, class_weight_power=class_weight_power, target_statistics=target_statistics)
     if max_features is not None: model_params["max_features"] = _max_features(max_features)
     if joint_configs < 1: raise ValueError("joint_configs must be positive")
@@ -193,9 +186,9 @@ def main(
     tasks = beyond_manifest(root/metadata_csv, include_text)
     if ordered: tasks = tasks[tasks.task_type == "temporal"]
     else: tasks = pd.concat([tasks, amlb_manifest(root/amlb_csv, data_home)], ignore_index=True)
-    if task_names: tasks = tasks[tasks.dataset.isin({name.strip() for name in task_names.split(",") if name.strip()})]
+    if task_names: tasks = tasks[tasks.dataset.isin(_task_names(task_names))]
     tasks.to_csv(output/"manifest.csv", index=False)
-    slow = _read_slow(slow_path)
+    slow = set(pd.read_csv(slow_path).dataset) if slow_path.exists() else set()
     frames = {p.stem:pd.read_csv(p) for p in results_dir.glob("*.csv")}
     done = frames.keys()
     pending = tasks[~tasks.dataset.isin(done if include_slow else done|slow)].iloc[:limit].to_dict("records")

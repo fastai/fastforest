@@ -4,6 +4,7 @@ use rand::{RngExt, SeedableRng};
 use rayon::prelude::*;
 
 use crate::forest::{oob_rows, sample_rows, validate_fits};
+use crate::prediction::row_block_size;
 use crate::projection::TrainingData;
 use crate::{Config, Encoder, ForestError};
 
@@ -46,9 +47,9 @@ pub(crate) fn fit_trees<T: TrainingTree>(
     x: ArrayView2<'_, u32>, encoder: &Encoder, n_targets: usize, layout: OutputLayout, configs: &[Config], oob_sample: Option<usize>,
     tracking: Option<&[usize]>, grow: impl Fn(TrainingData<'_>, &mut [u32], &Config, &mut StdRng) -> (T, Vec<f32>) + Sync
 ) -> Result<Vec<FittedTrees<T::Native>>, ForestError> {
+    validate_fits(configs, oob_sample, tracking, x.nrows())?;
     let x = x.as_standard_layout();
     let x = encoder.training_data(x.view(), n_targets)?;
-    validate_fits(configs, oob_sample, tracking, x.n_rows)?;
     Ok(configs.par_iter().map(|config| {
         let max_rows = config.bootstrap_max.map(|max| max.saturating_mul(layout.sample_scale.max(1)));
         let config = &Config { bootstrap_max: max_rows, ..config.clone() };
@@ -63,17 +64,20 @@ pub(crate) fn fit_trees<T: TrainingTree>(
         }).collect();
         let oob = tracking.map(<[usize]>::to_vec).or_else(|| oob_rows(x.n_rows, config, oob_sample)).map(|indices| {
             let outputs = layout.leaf_outputs;
+            let block = row_block_size(indices.len());
             let (mut values, mut counts) = (vec![0.0; indices.len() * outputs], vec![0; indices.len()]);
-            for ((tree, _), in_bag) in &grown {
-                for ((&row, output), count) in indices.iter().zip(values.chunks_exact_mut(outputs)).zip(&mut counts) {
-                    if in_bag[row] { continue; }
-                    tree.add_prediction(x, row, output);
-                    *count += 1;
+            indices.par_chunks(block).zip(values.par_chunks_mut(block * outputs)).zip(counts.par_chunks_mut(block)).for_each(|((rows, values), counts)| {
+                for ((tree, _), in_bag) in &grown {
+                    for ((&row, output), count) in rows.iter().zip(values.chunks_exact_mut(outputs)).zip(counts.iter_mut()) {
+                        if in_bag[row] { continue; }
+                        tree.add_prediction(x, row, output);
+                        *count += 1;
+                    }
                 }
-            }
-            for (output, &count) in values.chunks_exact_mut(outputs).zip(&counts) {
-                for value in output { *value = if count == 0 { f32::NAN } else { *value / count as f32 }; }
-            }
+                for (output, &count) in values.chunks_exact_mut(outputs).zip(&*counts) {
+                    for value in output { *value = if count == 0 { f32::NAN } else { *value / count as f32 }; }
+                }
+            });
             Oob { values, counts, indices }
         });
         let mut importances = vec![0.0; x.features.len()];

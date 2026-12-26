@@ -1,11 +1,10 @@
 import csv
 from dataclasses import dataclass
-from pathlib import Path
 from time import perf_counter
 
 import numpy as np
 
-from .preprocessing import _take_rows
+from .preprocessing import _take_xy
 
 def _max_features(value):
     "Parse capped square-root, square-root, or fractional feature selection."
@@ -29,7 +28,9 @@ CLASSIFICATION = (Metric("f1", "F1 acc ↑", True), Metric("log_loss", "Log loss
     Metric("fit", "Fit (s) ↓", False), Metric("proba", "Proba (s) ↓", False))
 MULTILABEL = (Metric("ap", "AP ↑", True), Metric("log_loss", "Log loss ↓", False),
     Metric("fit", "Fit (s) ↓", False), Metric("proba", "Proba (s) ↓", False))
-MODEL_ORDER = ("fastforest", "AutoForest", "autogrow", "sklearn RF", "sklearn HistGBM", "CatBoost", "XGBoost")
+_TABLE_MODELS = dict(FastForest="fastforest", AutoForest="AutoForest", Autogrow="autogrow", RandomForest="sklearn RF",
+    HistGBM="sklearn HistGBM", CatBoost="CatBoost", XGBoost="XGBoost")
+MODEL_ORDER = tuple(_TABLE_MODELS.values())
 
 def _num(value): return f"{value:#.4g}" if isinstance(value, float) else str(value)
 
@@ -134,10 +135,11 @@ def standard_levels(model, multilabel=False):
     return {name:(base[name],)+tuple(value for value in STANDARD_ALTERNATIVES[name] if value != base[name])
         for name in forest_params(model, multilabel=multilabel)}
 
-def _level_text(value):
-    if value is None: return "none"
-    if isinstance(value, bool): return str(value).lower()
-    return f"{value:g}" if isinstance(value, float) else str(value)
+def _trial(base, name, value):
+    changes = {name:value}
+    if value is None or isinstance(value, bool): text = str(value).lower()
+    else: text = f"{value:g}" if isinstance(value, float) else str(value)
+    return f"{name}={text}", changes, base|changes
 
 def forest_suite(model, levels=None, multilabel=False):
     "Return one-axis forest configurations; every level list starts with its shared baseline."
@@ -151,9 +153,7 @@ def forest_suite(model, levels=None, multilabel=False):
         values = tuple(dict.fromkeys(levels.get(name, (default,))))
         if not values: raise ValueError(f"{name} must contain at least its baseline")
         if values[0] != default: raise ValueError(f"the first {name} value must equal the model baseline {default!r}")
-        for value in values[1:]:
-            changes = {name:value}
-            result.append((f"{name}={_level_text(value)}", changes, base|changes))
+        result.extend(_trial(base, name, value) for value in values[1:])
     return result
 
 def _predict(task, forest, encoded):
@@ -194,10 +194,30 @@ class _Sweep:
         if not self.configs: raise ValueError("configs must contain at least one configuration")
         if len(X) != len(y): raise ValueError(f"X has {len(X)} rows but y has {len(y)} values")
         self.rows,self.trees,self.oob = len(X),trees,oob
-        self.stat_configs = [(params.get("target_statistics", model.target_statistics), params.get("stat_components", model.stat_components))
-            for _,_,params in self.configs]
+        self.model,self.X,self.y = model,X,y
         scale = _estimated_sample_scale(y, self.seed) if self.classifier else 1
-        self.plans = [self.plan(i, scale) for i in range(len(self.configs))]
+        plans = [self.plan(i, scale) for i in range(len(self.configs))]
+        self.pool_rows = max(plan[2] for plan in plans)
+        self.groups = {}
+        for i,(_,sample,rows,replacement) in enumerate(plans):
+            params = self.configs[i][2]
+            if oob:
+                if not replacement and sample >= rows: raise ValueError(f"configuration {params} leaves no rows for OOB evaluation")
+                sample,rows = plans[0][1],self.pool_rows
+            key = sample,rows,params.get("target_statistics", model.target_statistics),params.get("stat_components", model.stat_components)
+            self.groups.setdefault(key, []).append(i)
+
+    def pools(self, score_train=True):
+        from .core import _TrainingPool,_pool_indices
+        if self.oob: indices = _pool_indices(self.rows, self.pool_rows, self.seed)
+        for (sample,rows,ts,sc),group in self.groups.items():
+            started = perf_counter()
+            if not self.oob: indices = _pool_indices(self.rows, rows, self.seed)
+            X,y = _take_xy(self.X, self.y, indices)
+            pool = _TrainingPool(self.model, X, y, self.seed, sample, dict(target_statistics=ts, stat_components=sc))
+            elapsed = perf_counter()-started
+            X = pool.encoder.transform(X) if score_train else None
+            yield group,pool,X,elapsed
 
     def plan(self, i, scale):
         from .core import _fit_plan
@@ -206,25 +226,16 @@ class _Sweep:
 
     def config(self, i, pool):
         from .core import _native_config
-        return _native_config(self.configs[i][2], self.plan(i, pool.sample_scale), len(pool.target), self.seed, self.oob, pool.multilabel)
+        return _native_config(self.configs[i][2], self.plan(i, pool.sample_scale), self.seed, self.oob, pool.multilabel)
 
 def screen(model, X, y, configs=None, trees=8, seed=None):
     "Fit one encoded, parallel OOB batch per encoder setting and return forest-configuration diagnostics."
-    from .core import _TrainingPool,_pool_indices
     if trees < 1: raise ValueError("trees must be positive")
     sweep = _Sweep(model, X, y, configs, seed, trees, True)
-    task,seed,configs = sweep.task,sweep.seed,sweep.configs
-    for (_,_,params),(_,rows_per_tree,pool_rows,replacement) in zip(configs, sweep.plans):
-        if not replacement and rows_per_tree >= pool_rows: raise ValueError(f"configuration {params} leaves no rows for OOB evaluation")
-    pool_rows = max(plan[2] for plan in sweep.plans)
-    indices = _pool_indices(len(X), pool_rows, seed)
-    grouped = {}
-    for i,key in enumerate(sweep.stat_configs): grouped.setdefault(key, []).append(i)
+    task,configs = sweep.task,sweep.configs
     results = [None]*len(configs)
     batch_seconds = 0.
-    for (ts,sc),group in grouped.items():
-        pool = _TrainingPool(model, X, y, indices, seed, sweep.plans[0][1], dict(target_statistics=ts, stat_components=sc))
-        training = pool.encoder.transform(_take_rows(X, indices))
+    for group,pool,training,_ in sweep.pools():
         native_configs = [sweep.config(i, pool) for i in group]
         oob_rows = min(len(pool.target), 40_000*pool.sample_scale)
         started = perf_counter()
@@ -236,13 +247,13 @@ def screen(model, X, y, configs=None, trees=8, seed=None):
             loss = _oob_loss(task, forest, pool.fit_target, valid, pool.label_weights)
             train_loss = _prediction_loss(task, _predict(task, forest, training), pool.target, pool.label_weights)
             results[i] = ScreenResult(label, changes, loss, train_loss, float(valid.mean()), len(valid), *_tree_means(forest))
-    return ScreenReport(task, trees, pool_rows, batch_seconds, tuple(results))
+    return ScreenReport(task, trees, sweep.pool_rows, batch_seconds, tuple(results))
 
 def _validation_target(y, pool, allow_unseen_classes):
     "Map validation labels to this pool's class IDs. For Brier loss, permitted unseen classes have zero predicted probability."
     from .core import _multilabel_matrix,_target
     classes = pool.classes
-    if pool.multilabel: return _multilabel_matrix(y, None, expected_labels=classes)[1]
+    if pool.multilabel: return _multilabel_matrix(y, expected_labels=classes)[1]
     y = _target(y, regression=classes is None)
     if classes is None: return y
     lookup = {value:index for index,value in enumerate(classes)}
@@ -256,25 +267,17 @@ def validate(model, X_train, y_train, X_valid, y_valid, configs=None, seed=None,
     """Fit one-axis configurations and score each on validation and training data.
 
     `trees` overrides the resolved tree counts. Pass `score_train=False` to skip training predictions and report NaN for training loss."""
-    from .core import _TrainingPool,_pool_indices
     sweep = _Sweep(model, X_train, y_train, configs, seed, trees, False)
-    task,seed,configs = sweep.task,sweep.seed,sweep.configs
+    task,configs = sweep.task,sweep.configs
     if len(X_valid) != len(y_valid): raise ValueError("feature and target row counts must match")
-    grouped = {}
-    for index,(plan,stat) in enumerate(zip(sweep.plans, sweep.stat_configs)): grouped.setdefault((plan[:3], stat), []).append(index)
     results = [None]*len(configs)
     batch_seconds = 0.
-    for ((_,rows_per_tree,pool_rows),(ts,sc)),indices_in_group in grouped.items():
-        started = perf_counter()
-        indices = _pool_indices(len(X_train), pool_rows, seed)
-        pool = _TrainingPool(model, X_train, y_train, indices, seed, rows_per_tree, dict(target_statistics=ts, stat_components=sc))
-        fit_preprocess_seconds = perf_counter()-started
+    for group,pool,training,fit_preprocess_seconds in sweep.pools(score_train):
         valid_target = _validation_target(y_valid, pool, allow_unseen_classes)
-        if score_train: training = pool.encoder.transform(_take_rows(X_train, indices))
         started = perf_counter()
         validation = pool.encoder.transform(X_valid)
         predict_preprocess_seconds = perf_counter()-started
-        for index in indices_in_group:
+        for index in group:
             native_config = sweep.config(index, pool)
             started = perf_counter()
             forest = pool.fit([native_config])[0]
@@ -287,7 +290,7 @@ def validate(model, X_train, y_train, X_valid, y_valid, configs=None, seed=None,
             label,changes,_ = configs[index]
             train_loss = _prediction_loss(task, _predict(task, forest, training), pool.target, pool.label_weights) if score_train else np.nan
             results[index] = ValidationResult(label, changes, validation_loss, train_loss, fit_preprocess_seconds+native_fit_seconds,
-                predict_preprocess_seconds+native_predict_seconds, forest.n_trees, pool_rows, *_tree_means(forest))
+                predict_preprocess_seconds+native_predict_seconds, forest.n_trees, len(pool.target), *_tree_means(forest))
     return ValidationReport(task, batch_seconds, tuple(results))
 
 def _read_csv(path):
@@ -320,15 +323,11 @@ def _display(metric, value):
     else: text = f"{value:.2f}"
     return text,float(text.replace(",", ""))
 
-def _inline(*children):
-    from fastcore.xml import Safe,to_xml
-    return Safe(to_xml(children, indent=False))
-
 def _dataset_cell(row, detail, rowspan):
-    from fastcore.xml import A,Br,Strong,Sub,Td
+    from fastcore.xml import A,Br,Strong,Sub,Td,to_xml
     label = A(row["label"], href=row["url"])
     children = Strong(label),Br(),Sub(f'{int(row["rows"]):,} rows · {row[f"{detail}_detail"]}')
-    return Td(_inline(*children), rowspan=rowspan if rowspan > 1 else None)
+    return Td(to_xml(children), rowspan=rowspan if rowspan > 1 else None)
 
 def mk_table(results, datasets, metrics, detail="benchmark"):
     "Render HTML rows for the requested dataset names in order, bolding every best value after display rounding."
@@ -346,11 +345,11 @@ def mk_table(results, datasets, metrics, detail="benchmark"):
         best = [(max if metric.maximize else min)(value for _,value in col) for metric,col in zip(metrics, columns)]
         for index,(row,display) in enumerate(zip(rows, shown)):
             cells = [_dataset_cell(row, detail, len(rows))] if index == 0 else []
-            model = _inline(Strong(row["model"])) if row["model"].startswith("fastforest") else row["model"]
+            model = to_xml(Strong(row["model"])) if row["model"].startswith("fastforest") else row["model"]
             cells.append(Td(model))
             if row["status"]: cells.append(Td(row["note"], colspan=len(metrics), align="center"))
             for (text,value),winner in zip(display, best):
-                if value == winner: text = _inline(Strong(text))
+                if value == winner: text = to_xml(Strong(text))
                 cells.append(Td(text, align="right"))
             body.append(Tr(*cells))
     return str(to_xml(Table(Thead(Tr(*headers)), Tbody(*body)))).rstrip()

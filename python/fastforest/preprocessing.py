@@ -3,8 +3,6 @@ from dataclasses import dataclass
 import numpy as np
 import pyarrow as pa
 
-from ._core import Encoder as _NativeEncoder
-
 @dataclass(frozen=True)
 class ColumnInfo:
     "Fitted interpretation and encoding metadata for one input column."
@@ -53,6 +51,8 @@ def _take_rows(X, indices):
     if isinstance(X, (pa.Table, pa.RecordBatch, pa.Array, pa.ChunkedArray)): return X.take(pa.array(indices))
     if isinstance(X, (list, tuple)): return [X[i] for i in indices]
     return np.asarray(X)[indices]
+
+def _take_xy(X, y, indices): return _take_rows(X, indices),_take_rows(y, indices)
 
 def _is_nan(value):
     try: return bool(np.isscalar(value) and np.isnan(value))
@@ -109,7 +109,6 @@ class _Column:
     numeric: bool
     cardinality: int
     all_int: bool
-    values: np.ndarray
     median: object
     had_missing: bool
     encoded: list # kind and component of each encoding
@@ -123,34 +122,37 @@ class _Encoder:
         self.allow_new_missing,self.seed,self.stats,self.order = allow_new_missing,seed,stats,order
         self.agreement_sample_rows,self.detrend = agreement_sample_rows,detrend
 
-    def fit_transform(self, X, indices=None, y=None, y_class=None, y_multilabel=None):
-        if indices is not None:
-            X = _take_rows(X, indices)
-        batch,self.input_names = _arrow_batch(X)
-        markers = _markers(self.missing_values, self.input_names)
+    def _set_inputs(self, names):
+        self.input_names = names
+        self.markers = _markers(self.missing_values, names)
+        self.saved_markers = [_saved_scalar(marker) for marker in self.markers]
+
+    def fit_transform(self, X, *, y=None, y_class=None, y_multilabel=None):
+        from ._core import Encoder as _NativeEncoder
+        batch,names = _arrow_batch(X)
+        self._set_inputs(names)
         if self.date_columns is None:
-            detected = _NativeEncoder.detect_dates(batch, [_saved_scalar(marker) for marker in markers], self.seed)
+            detected = _NativeEncoder.detect_dates(batch, self.saved_markers, self.seed)
             self.date_columns = {self.input_names[index]:format for index,format in detected}
         dates,self._direct = _date_columns(self.date_columns, self.input_names)
         order = _column_index(self.order, self.input_names, "order")
         stats = self.stats if self.stats is not None else _STATS_OFF
         agreement_sample_rows = len(X) if self.agreement_sample_rows is None else min(len(X), self.agreement_sample_rows)
-        native,ranked,self.trend = _NativeEncoder.fit(batch, [_saved_scalar(marker) for marker in markers], self.allow_new_missing, dates,
+        native,ranked,self.trend = _NativeEncoder.fit(batch, self.saved_markers, self.allow_new_missing, dates,
             self.seed, y, y_class, y_multilabel, order_column=order, agreement_sample_rows=agreement_sample_rows, detrend=self.detrend, **stats)
-        self._set_native(native, markers)
+        self._set_native(native)
         return np.asarray(ranked)
 
-    def _set_native(self, native, markers):
+    def _set_native(self, native):
         "Attach fitted native state and reconstruct its small Python display metadata."
         self._native = native
         self._dates = tuple(native.date_columns)
         self._bundles = tuple((name,tuple(indices),tuple(members)) for name,indices,members in native.bundle_layout)
         bundled = {index for _,indices,_ in self._bundles for index in indices}
         self._direct = [index for index in self._direct if index not in bundled]
-        logical_markers = [markers[index] for index in self._direct]+[None]*len(self._bundles)+[np.nan]*(16*len(self._dates))
-        self.columns = tuple(
-            _Column(name, marker, numeric, cardinality, all_int, np.asarray(values, dtype=np.float32 if numeric else str), median, had_missing, encoded)
-            for marker,(name,numeric,cardinality,all_int,had_missing,values,median,encoded) in zip(logical_markers, native.columns))
+        logical_markers = [self.markers[index] for index in self._direct]+[None]*len(self._bundles)+[np.nan]*(16*len(self._dates))
+        self.columns = tuple(_Column(name, marker, numeric, cardinality, all_int, median, had_missing, encoded)
+            for marker,(name,numeric,cardinality,all_int,had_missing,median,encoded) in zip(logical_markers, native.columns))
         self.names = tuple(column.name for column in self.columns)
         encoded = [tuple(c.name if kind == "ordered" else f"{c.name}_{kind}{part+1 if part else ''}" for kind,part in c.encoded) for c in self.columns]
         self.encoded_names = tuple(name for names in encoded for name in names)
@@ -166,40 +168,37 @@ class _Encoder:
         names = tuple(native.input_names)
         date_spec = {names[index]:format for index,format in date_columns}
         result = cls(markers, date_columns=date_spec)
-        result.input_names = names
+        result._set_inputs(names)
         _,result._direct = _date_columns(date_spec, names)
-        result._set_native(native, markers)
+        result._set_native(native)
         return result
 
     def transform(self, X):
         batch,_ = _arrow_batch(X, self.input_names)
-        markers = _markers(self.missing_values, self.input_names)
-        return np.asarray(self._native.transform(batch, [_saved_scalar(marker) for marker in markers]))
+        return np.asarray(self._native.transform(batch, self.saved_markers))
 
     def predict(self, model, X, proba=False):
         "Transform and predict in bounded native row blocks."
         batch,_ = _arrow_batch(X, self.input_names)
-        markers = _markers(self.missing_values, self.input_names)
         method = model.predict_proba_encoded if proba else model.predict_encoded
-        return np.asarray(method(self._native, batch, [_saved_scalar(marker) for marker in markers]))
+        return np.asarray(method(self._native, batch, self.saved_markers))
 
     def display(self, X):
         batch,_ = _arrow_batch(X, self.input_names)
         source = _values(batch)
         logical = [source[:,index] for index in self._direct]
-        markers = _markers(self.missing_values, self.input_names)
         for _,indices,members in self._bundles:
             bundled = np.full(len(source), "(none)", dtype=object)
             unknown = np.zeros(len(source), dtype=bool)
             for index,member in reversed(tuple(zip(indices,members))):
                 raw = source[:,index]
-                missing = _missing_mask(raw, markers[index])
+                missing = _missing_mask(raw, self.markers[index])
                 unknown |= missing
                 active = ~missing & (raw == 1)
                 bundled[active] = member
             bundled[(bundled == "(none)") & unknown] = None
             logical.append(bundled)
-        logical.extend(np.asarray(self._native.date_values(batch, [_saved_scalar(marker) for marker in markers])).T)
+        logical.extend(np.asarray(self._native.date_values(batch, self.saved_markers)).T)
         values = np.column_stack(logical)
         result = np.empty(values.shape, dtype=object)
         for col,(column,raw) in enumerate(zip(self.columns, values.T)):

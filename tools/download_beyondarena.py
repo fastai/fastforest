@@ -5,7 +5,7 @@ from pathlib import Path
 from fastcore.parallel import parallel_async
 from fastcore.script import call_parse,is_cli
 
-from fastforest.datasets import beyond_manifest,valid_parquet
+from fastforest.datasets import _task_names,beyond_manifest,valid_parquet
 
 os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
 
@@ -51,9 +51,7 @@ def main(
     "Download and verify BeyondArena dataset payloads independently of benchmarking."
     tasks = beyond_manifest(metadata_csv, include_text=True)
     if task_type is not None: tasks = tasks[tasks.task_type == task_type]
-    if task_names:
-        selected = {name.strip() for name in task_names.split(",") if name.strip()}
-        tasks = tasks[tasks.dataset_name.isin(selected)]
+    if task_names: tasks = tasks[tasks.dataset_name.isin(_task_names(task_names))]
     result = asyncio.run(download_tasks(tasks.to_dict("records"), data_home, workers, timeout))
     if is_cli(): print(result)
     else: return result

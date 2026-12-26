@@ -1,10 +1,10 @@
 from dataclasses import dataclass
-from itertools import combinations
+from itertools import combinations,product
 
 import numpy as np
 import pyarrow as pa,pyarrow.compute as pc
 
-from .preprocessing import _arrow_batch,_column_index,_date_columns,_markers,_missing_mask,_take_rows,_values
+from .preprocessing import _arrow_batch,_column_index,_date_columns,_markers,_missing_mask,_take_rows,_take_xy,_values
 
 def _names(names, feature_names):
     if feature_names is None: return names
@@ -18,29 +18,26 @@ def _data(X, feature_names, model=None):
     batch,names = _arrow_batch(X, model._encoder.input_names if hasattr(model, "_encoder") else None)
     return _values(batch),_names(names, feature_names)
 
-def _indices(features, names):
-    if isinstance(features, (str, int, np.integer)): features = [features]
-    return tuple(_column_index(feature, names, "feature") for feature in features)
+def _feature_items(features): return (features,) if isinstance(features, (str, int, np.integer)) else features
+
+def _indices(features, names): return tuple(_column_index(feature, names, "feature") for feature in _feature_items(features))
 
 def _groups(features, names):
-    if features is None: return list(names),[(i,) for i in range(len(names))]
-    if isinstance(features, dict): labels,items = list(features),list(features.values())
-    else:
-        if isinstance(features, (str, int, np.integer)): features = [features]
-        labels,items = [],features
+    if features is None: return names,[(i,) for i in range(len(names))]
+    named = isinstance(features, dict)
     groups = []
-    for item in items:
+    for item in (features.values() if named else _feature_items(features)):
         idx = _indices(item, names)
         if not idx: raise ValueError("feature groups cannot be empty")
         groups.append(idx)
-        if not isinstance(features, dict): labels.append(" + ".join(names[i] for i in idx))
-    return [str(label) for label in labels],groups
+    labels = tuple(map(str,features)) if named else tuple(" + ".join(names[i] for i in group) for group in groups)
+    return labels,groups
 
 def _sample(X, n_samples, seed, y=None):
     if y is not None and len(X) != len(y): raise ValueError("X and y must contain the same number of rows")
     if n_samples is None or n_samples < 0 or n_samples >= len(X): return (X,y) if y is not None else X
     idx = np.random.default_rng(seed).choice(len(X), n_samples, replace=False)
-    return (_take_rows(X, idx),_take_rows(y, idx)) if y is not None else _take_rows(X, idx)
+    return _take_xy(X, y, idx) if y is not None else _take_rows(X, idx)
 
 def _r2(y, prediction):
     residual = np.square(y-prediction).sum()
@@ -342,7 +339,7 @@ def permutation_importance(model, X, y, features=None, n_repeats=5, n_samples=50
     y,pred = _target_slice(model, y, target, metric)
     labels,groups = _groups(features, names)
     baseline,drops = _permutation_drops(model, X, y, groups, _metric(metric), n_repeats, seed, predict=lambda Z: pred(model, Z))
-    return Importance(tuple(labels), drops.mean(axis=1), drops.std(axis=1), float(baseline), "permutation")
+    return Importance(labels, drops.mean(axis=1), drops.std(axis=1), float(baseline), "permutation")
 
 def prediction_importance(model, X, features=None, n_repeats=5, n_samples=5000, seed=42, feature_names=None, target=None):
     "Measure label-free importance as mean absolute prediction or probability movement under feature permutation."
@@ -358,7 +355,7 @@ def prediction_importance(model, X, features=None, n_repeats=5, n_samples=5000, 
     base = np.asarray(predict(X), dtype=np.float64)
     moves = _permute_groups(X, groups, n_repeats, seed,
         lambda Z: np.abs(np.asarray(predict(Z), dtype=np.float64)-base).mean(axis=0), base.shape[1:])
-    return Importance(tuple(labels), moves.mean(axis=1), moves.std(axis=1), np.nan, "prediction", targets=targets)
+    return Importance(labels, moves.mean(axis=1), moves.std(axis=1), np.nan, "prediction", targets=targets)
 
 def drop_column_importance(model, X_train, y_train, X_valid=None, y_valid=None, features=None, metric="r2", seed=42,
     feature_names=None, n_train_samples=40_000, n_valid_samples=5000, target=None):
@@ -390,7 +387,7 @@ def drop_column_importance(model, X_train, y_train, X_valid=None, y_valid=None, 
         return score(y_valid, pred(fitted, X_valid.select(keep)))
     baseline = without(())
     values = np.asarray([baseline-without(group) for group in groups])
-    return Importance(tuple(labels), values, np.zeros_like(values), float(baseline), "drop-column")
+    return Importance(labels, values, np.zeros_like(values), float(baseline), "drop-column")
 
 def _ice(predict, X, label, indices, grid, active=None):
     values = grid if active is None else (np.equal(indices, i).astype(int) for i in active)
@@ -432,7 +429,7 @@ def partial_dependence(model, X, features, grid_points=20, n_samples=500, seed=4
     if isinstance(features, dict):
         if len(features) != 1: raise ValueError("categorical partial dependence requires one named feature group")
         (label,),(idx,) = _groups(features, names)
-        return _ice(predict, X, label, idx, np.asarray(names)[list(idx)], idx)
+        return _ice(predict, X, label, idx, np.asarray([names[i] for i in idx]), idx)
     idx = _indices(features, names)
     if len(idx) not in (1, 2): raise ValueError("partial dependence requires one or two features")
     grids = tuple(_pdp_grid(encoder, X, i, grid_points) for i in idx)
@@ -458,24 +455,21 @@ def _pearson(a, b):
 def _pairwise_spearman(cols, obs, obs_np, counts):
     n_cols,n_rows = len(cols),len(obs_np)
     correlation = np.full((n_cols, n_cols), np.nan, dtype=np.float64)
-    keys = [obs_np[:,i].tobytes() for i in range(n_cols)]
     groups,self_ranks = {},{}
     for i in range(n_cols):
         if counts[i,i] < 2: continue
         self_ranks[i] = _ranks(cols[i] if counts[i,i] == n_rows else cols[i].filter(obs[i]))
-        groups.setdefault(keys[i], []).append(i)
+        groups.setdefault(obs_np[:,i].tobytes(), []).append(i)
     for idx in groups.values():
         if len(idx) < 2: continue
         with np.errstate(invalid="ignore"): correlation[np.ix_(idx, idx)] = np.clip(np.corrcoef(np.vstack([self_ranks[i] for i in idx])), -1., 1.)
-    for i in range(n_cols):
-        for j in range(i+1, n_cols):
-            if counts[i,j] < 2 or keys[i] == keys[j]: continue
-            if counts[i,j] == counts[i,i]: ra,rb = self_ranks[i],_ranks(cols[j].filter(obs[i]))
-            elif counts[i,j] == counts[j,j]: ra,rb = _ranks(cols[i].filter(obs[j])),self_ranks[j]
-            else:
-                valid = pc.and_(obs[i], obs[j])
-                ra,rb = _ranks(cols[i].filter(valid)),_ranks(cols[j].filter(valid))
-            correlation[i,j] = correlation[j,i] = _pearson(ra, rb)
+    for left,right in combinations(groups.values(), 2):
+        i,j = left[0],right[0]
+        n = counts[i,j]
+        if n < 2: continue
+        valid = pc.and_(obs[i], obs[j])
+        ranks = {k:self_ranks[k] if counts[k,k]==n else _ranks(cols[k].filter(valid)) for k in left+right}
+        for i,j in product(left, right): correlation[i,j] = correlation[j,i] = _pearson(ranks[i], ranks[j])
     np.fill_diagonal(correlation, 1.)
     return correlation
 
@@ -489,7 +483,7 @@ def feature_relations(X, feature_names=None, n_samples=5000, seed=42):
     cols = [col.cast(pa.large_string()) if pa.types.is_string_view(col.type) else col for col in cols]
     obs = [pc.invert(pc.is_null(col, nan_is_null=True)) for col in cols]
     obs_np = np.column_stack([mask.to_numpy(zero_copy_only=False) for mask in obs])
-    counts = obs_np.T.astype(np.int64) @ obs_np.astype(np.int64)
+    counts = np.matmul(obs_np.T, obs_np, dtype=np.int64)
     correlation = _pairwise_spearman(cols, obs, obs_np, counts)
     distance = 1-np.abs(np.nan_to_num(correlation))
     clusters = {i:(i,) for i in range(len(names))}
