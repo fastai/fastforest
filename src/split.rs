@@ -170,7 +170,7 @@ impl<'a, T: Tally> SplitFinder<'a, T> {
     fn sample_thresholds(&mut self, rows: &[u32], cut_col: usize, max_cuts: usize, rng: &mut StdRng) -> (usize, usize) {
         let Self { x, thresholds, .. } = self;
         let source = &x.features[cut_col];
-        let observed = x.cardinality(cut_col).min(source.missing as usize) as u32;
+        let observed = x.observed(cut_col) as u32;
         let start = thresholds.len();
         let (missing, n) = (source.missing, rows.len() as u64);
         for _ in 0..max_cuts {
@@ -180,28 +180,22 @@ impl<'a, T: Tally> SplitFinder<'a, T> {
         }
         let end = thresholds.len();
         thresholds[start..end].sort_unstable();
-        let (mut prev, mut dup) = (u32::MAX, false);
-        for i in start..end {
-            let r = thresholds[i];
-            if r == prev {
-                if !dup && r + 1 < observed {
-                    thresholds.push(r + 1);
-                    dup = true;
-                }
-            } else {
-                if r == 0 && 1 < observed { thresholds[i] = 1; }
-                (prev, dup) = (r, false);
-            }
-        }
-        thresholds[start..].sort_unstable();
-        let (mut write, mut last) = (start, 0u32);
-        for read in start..thresholds.len() {
+        let (mut read, mut write, mut last) = (start, start, 0u32);
+        while read < end {
             let r = thresholds[read];
+            let mut next = read + 1;
+            while next < end && thresholds[next] == r { next += 1; }
             if r > last {
                 thresholds[write] = r;
                 write += 1;
                 last = r;
             }
+            if (r == 0 || next - read > 1) && r + 1 < observed && r + 1 > last {
+                thresholds[write] = r + 1;
+                write += 1;
+                last = r + 1;
+            }
+            read = next;
         }
         thresholds.truncate(write);
         (start, write - start)
@@ -244,7 +238,7 @@ impl<'a, T: Tally> SplitFinder<'a, T> {
             let missing_rank = self.x.features[cut_col].missing;
             if let Some(&DenseFeature { offset, .. }) = self.dense.get(dense).filter(|feature| feature.cut_col == cut_col) {
                 dense += 1;
-                let observed = self.x.cardinality(cut_col).min(missing_rank as usize);
+                let observed = self.x.observed(cut_col);
                 let filled = |rank: usize| (self.tally.bin_count(offset + rank) > 0).then_some((rank as u32, Level::Counted(offset + rank)));
                 let missing = (missing_rank != u32::MAX).then(|| filled(observed)).flatten().map(|(_, level)| level);
                 self.sweep(&mut sides, cut_col, || (0..observed).filter_map(filled), missing, true, best);
@@ -270,7 +264,7 @@ impl<'a, T: Tally> SplitFinder<'a, T> {
         &self, Sides { left, equal }: &mut Sides<T::Side>, cut_col: usize, levels: impl Fn() -> I, missing: Option<Level<'l>>, counted: bool, best: &mut Best) {
         let tally = &self.tally;
         let missing_rank = self.x.features[cut_col].missing;
-        let observed = self.x.cardinality(cut_col).min(missing_rank as usize);
+        let observed = self.x.observed(cut_col);
         let missing_right = missing.map(|_| true);
         let set = |side: &mut T::Side, level| {
             tally.clear(side);

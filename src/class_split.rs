@@ -2,9 +2,9 @@ use ndarray::ArrayView1;
 use rand::RngExt;
 use rand::rngs::StdRng;
 
+use crate::Config;
 use crate::mean_split::{Sums, std_loss};
 use crate::split::{RankedRow, Tally};
-use crate::{Config, MultiLabelSplit};
 
 /// The rows on one side of a cut, with the sum over classes of `mass * ln(mass)` on both sides of it.
 #[derive(Default)]
@@ -148,17 +148,14 @@ pub(crate) struct MultiLabelTally<'a> {
 }
 
 impl<'a> MultiLabelTally<'a> {
-    pub(crate) fn for_split(y: &'a [u8], m: usize, label_weights: Option<&[f32]>, config: &Config) -> Option<Self> {
-        let uniform = match config.multilabel_split {
-            MultiLabelSplit::EntropyUniform => true, MultiLabelSplit::EntropyUnweighted => false, MultiLabelSplit::GaussianNodeStd => return None
-        };
+    pub(crate) fn new(y: &'a [u8], m: usize, label_weights: Option<&[f32]>, config: &Config, uniform: bool) -> Self {
         let (targets, weights) = LabelTargets::new(y, m, label_weights, config);
         let n_log_n = (0..=config.max_node_samples).map(|count| mass_score(count as f64)).collect();
         let cap = config.max_labels.map_or(m, |limit| m.min(limit));
-        Some(Self { targets, cap, uniform, weights, n_log_n, n_rows: 0, packed: false, unit_weights: false, weight_sum: 0.0, totals_all: vec![0; m],
+        Self { targets, cap, uniform, weights, n_log_n, n_rows: 0, packed: false, unit_weights: false, weight_sum: 0.0, totals_all: vec![0; m],
             active: Vec::with_capacity(m), active_totals: Vec::with_capacity(cap), active_weights: Vec::with_capacity(cap), inv_norm: 0.0,
             packed_rows: Vec::with_capacity(config.max_node_samples), gathered: Vec::new(), bin_counts: Vec::new(), packed_bins: Vec::new(), bins: Vec::new(),
-            keyed: if uniform { Vec::new() } else { Vec::with_capacity(m) } })
+            keyed: if uniform { Vec::new() } else { Vec::with_capacity(m) } }
     }
 
     /// Sample `cap` labels without replacement and fill `active_weights` with their per-label scoring weights.

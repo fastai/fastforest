@@ -2,7 +2,7 @@ use arrow_array::RecordBatch;
 use arrow_pyarrow::PyArrowType;
 use ndarray::{Array2, ArrayView2};
 
-use numpy::{IntoPyArray, PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2, ToPyArray};
+use numpy::{IntoPyArray, PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
@@ -91,8 +91,8 @@ fn py_defaults(py: Python<'_>, classification: bool) -> PyResult<Py<PyDict>> {
 /// Encoded feature, intercept, slope and mean target.
 type PyTrend = (usize, f64, f64, f32);
 type PyExplanation<'py> = (Bound<'py, PyArray1<f32>>, f32, Bound<'py, PyArray2<f32>>);
-/// Name, whether numeric, cardinality, whether all integers, whether training had missing values, values, median, and the kind and component of each encoding.
-type PyColumn<'py> = (String, bool, usize, bool, bool, Bound<'py, PyAny>, Bound<'py, PyAny>, Vec<(&'static str, u8)>);
+/// Name, whether numeric, cardinality, whether all integers, whether training had missing values, median, and the kind and component of each encoding.
+type PyColumn<'py> = (String, bool, usize, bool, bool, Bound<'py, PyAny>, Vec<(&'static str, u8)>);
 type PySavedMetadata = (Vec<(u8, String)>, Vec<(usize, String)>, Vec<(String, (u8, String))>);
 type PyLoadedModel = (u8, PyEncoder, Option<PyForest>, Option<PyClassifierForest>, PySavedMetadata, Vec<(u8, String)>);
 
@@ -247,13 +247,11 @@ impl PyEncoder {
     #[getter]
     fn columns<'py>(&self, py: Python<'py>) -> PyResult<Vec<PyColumn<'py>>> {
         self.inner.columns().iter().map(|column| {
-            let (values, median) = if column.is_numeric() {
-                (column.numeric_values().to_pyarray(py).into_any(), column.median_numeric().into_pyobject(py)?)
-            } else { (column.text_values().into_pyobject(py)?, column.median_text().into_pyobject(py)?) };
+            let median = if column.is_numeric() { column.median_numeric().into_pyobject(py)? } else { column.median_text().into_pyobject(py)? };
             let encodings = column.encodings().iter().map(|encoding| match encoding {
                 Encoding::Ordered => ("ordered", 0), Encoding::Statistic(component) => ("stat", *component), Encoding::Counter => ("count", 0)
             }).collect();
-            Ok((column.name().to_owned(), column.is_numeric(), column.cardinality(), column.all_int(), column.had_missing(), values, median, encodings))
+            Ok((column.name().to_owned(), column.is_numeric(), column.cardinality(), column.all_int(), column.had_missing(), median, encodings))
         }).collect()
     }
 
@@ -325,9 +323,6 @@ impl PyForest {
         let contributions = Array2::from_shape_vec((x.nrows(), self.inner.n_features()), contributions).expect("contribution matrix has the wrong size");
         Ok((predictions.into_pyarray(py), bias, contributions.into_pyarray(py)))
     }
-
-    #[getter]
-    fn n_features(&self) -> usize { self.inner.n_features() }
 
     #[getter]
     fn n_trees(&self) -> usize { self.inner.n_trees() }

@@ -199,6 +199,10 @@ impl Forest {
         if self.n_features != encoded_features || self.feature_importances.len() != encoded_features {
             return Err(ForestError::new("saved forest feature dimensions are inconsistent"));
         }
+        if let Some(trend) = self.trend
+            && (trend.feature >= encoded_features || !trend.intercept.is_finite() || !trend.slope.is_finite() || !trend.mean.is_finite()) {
+                return Err(ForestError::new("saved forest contains an invalid trend"));
+            }
         for tree in &self.trees {
             if tree.nodes.is_empty() { return Err(ForestError::new("saved forest contains an empty tree")); }
             for node in &tree.nodes {
@@ -265,7 +269,11 @@ impl Forest {
         let x = x.as_standard_layout();
         let mut predictions = vec![0.0; x.nrows() * self.trees.len()];
         predictions.par_chunks_mut(self.trees.len()).zip(x.as_slice().unwrap().par_chunks_exact(self.n_features)).for_each(|(predictions, row)| {
-            for (prediction, tree) in predictions.iter_mut().zip(&self.trees) { *prediction = tree.predict_by(|col| row[col]); }
+            let trend = self.trend.map(|trend| trend.at(row[trend.feature] as f64));
+            for (prediction, tree) in predictions.iter_mut().zip(&self.trees) {
+                *prediction = tree.predict_by(|col| row[col]);
+                if let Some(offset) = trend { *prediction += offset; }
+            }
         });
         Ok(predictions)
     }
@@ -273,7 +281,8 @@ impl Forest {
     pub fn explain(&self, x: ArrayView2<'_, f32>) -> Result<(Vec<f32>, f32, Vec<f32>), ForestError> {
         validate_prediction_data(x, self.n_features)?;
         let n_trees = self.trees.len() as f32;
-        let bias = self.trees.iter().map(Tree::root_value).sum::<f32>() / n_trees;
+        let mut bias = self.trees.iter().map(Tree::root_value).sum::<f32>() / n_trees;
+        if let Some(trend) = self.trend { bias += trend.mean; }
         if self.n_features == 0 { return Ok((vec![bias; x.nrows()], bias, Vec::new())); }
         let mut predictions = vec![0.0; x.nrows()];
         let mut contributions = vec![0.0; x.nrows() * self.n_features];
@@ -281,6 +290,11 @@ impl Forest {
             for tree in &self.trees { *prediction += tree.explain_by(|col| x[[row_idx, col]], contributions); }
             *prediction /= n_trees;
             contributions.iter_mut().for_each(|value| *value /= n_trees);
+            if let Some(trend) = self.trend {
+                let offset = trend.at(x[[row_idx, trend.feature]] as f64);
+                *prediction += offset;
+                contributions[trend.feature] += offset - trend.mean;
+            }
         });
         Ok((predictions, bias, contributions))
     }
@@ -351,7 +365,7 @@ pub(crate) fn sample_rows(n_rows: usize, config: &Config, rng: &mut StdRng) -> V
         if let Some(max) = config.bootstrap_max { size = size.min(max); }
         size
     });
-    sample_size = sample_size.min(n_rows);
+    if !config.replacement { sample_size = sample_size.min(n_rows); }
     if config.replacement { (0..sample_size).map(|_| u32::try_from(rng.random_range(0..n_rows)).unwrap()).collect() } else {
         rand::seq::index::sample(rng, n_rows, sample_size).into_vec().into_iter().map(|row| u32::try_from(row).unwrap()).collect()
     }

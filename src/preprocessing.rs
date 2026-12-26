@@ -97,11 +97,6 @@ impl Column {
 
     pub fn had_missing(&self) -> bool { self.had_missing }
 
-    /// Sorted unique numeric values, kept only when derived statistics or counts need inference-time lookups.
-    pub fn numeric_values(&self) -> &[f32] { match &self.values { Values::Numeric(values) => values, Values::Text(_) | Values::Categorical(_) => &[] } }
-
-    pub fn text_values(&self) -> &[String] { match &self.values { Values::Numeric(_) => &[], Values::Text(values) | Values::Categorical(values) => values } }
-
     pub fn median_numeric(&self) -> Option<f32> { self.median_numeric }
 
     pub fn median_text(&self) -> Option<&str> { self.median_text.as_deref() }
@@ -242,9 +237,6 @@ fn indicator_bit(value: f32) -> Option<bool> { if value == 0. { Some(false) } el
 fn binary_sample_bits(column: &RawColumn, sample: &[usize]) -> Option<(Vec<u64>, usize)> {
     let text_bit = |value: &Option<String>| indicator_bit(value.as_ref()?.parse().ok()?);
     let check = |bit: &dyn Fn(usize) -> Option<bool>| {
-        let mut seen = [false; 2];
-        for row in 0..column.len() { seen[usize::from(bit(row)?)] = true; }
-        if !seen[0] || !seen[1] { return None; }
         let mut bits = vec![0u64; sample.len().div_ceil(64)];
         let mut count = 0usize;
         for (pos, &row) in sample.iter().enumerate() {
@@ -253,7 +245,9 @@ fn binary_sample_bits(column: &RawColumn, sample: &[usize]) -> Option<(Vec<u64>,
                 count += 1;
             }
         }
-        (count > 0 && count < sample.len()).then_some((bits, count))
+        if count == 0 || count == sample.len() { return None; }
+        if sample.len() < column.len() { for row in 0..column.len() { bit(row)?; } }
+        Some((bits, count))
     };
     match column {
         RawColumn::Numeric(values) => check(&|row| indicator_bit(values[row]?)),
@@ -276,12 +270,15 @@ fn bundle_prefix(names: &[String]) -> String {
 }
 
 /// Combine binary columns with strong sampled evidence of mutual exclusivity. `reserved` columns stay as they are.
-fn automatic_bundles(columns: &[RawColumn], names: &[String], reserved: &[usize], seed: Option<u64>) -> Vec<(InputColumn, String)> {
+fn automatic_bundles<'a>(
+    columns: &[RawColumn], names: &'a [String], reserved: &[usize], extra_names: impl IntoIterator<Item = &'a str>, seed: Option<u64>
+) -> Vec<(InputColumn, String)> {
     let rows = columns[0].len();
     let sample = crate::forest::uniform_sample_indices(rows, rows.min(BUNDLE_SAMPLE_ROWS), seed, 0xb3e7_68d1);
     let sample_len = sample.len();
     let mut candidates: Vec<_> = (0..columns.len()).into_par_iter().filter(|index| !reserved.contains(index))
         .filter_map(|index| binary_sample_bits(&columns[index], &sample).map(|(bits, count)| (index, bits, count))).collect();
+    if candidates.len() < 2 { return Vec::new(); }
     candidates.sort_unstable_by_key(|&(index, _, count)| (std::cmp::Reverse(count), index));
     let mut groups: Vec<(Vec<usize>, Vec<u64>, usize)> = Vec::new();
     for (candidate, (_, bits, count)) in candidates.iter().enumerate() {
@@ -298,7 +295,7 @@ fn automatic_bundles(columns: &[RawColumn], names: &[String], reserved: &[usize]
         } else { groups.push((vec![candidate], bits.clone(), *count)); }
     }
     let log_threshold = MAX_BUNDLE_CHANCE.ln();
-    let mut used: HashSet<_> = names.iter().cloned().collect();
+    let mut used: HashSet<_> = names.iter().map(String::as_str).chain(extra_names).map(str::to_owned).collect();
     let mut bundles = Vec::new();
     for (mut members, _, mut total) in groups {
         while members.len() >= 2 && total * 2 > sample_len {
@@ -375,16 +372,25 @@ fn parse_numeric(values: &[Option<String>], name: &str) -> Result<Option<Vec<Opt
     Ok(Some(parsed))
 }
 
-fn indicator_values(raw: RawColumn, name: &str) -> Result<Vec<Option<f32>>, ForestError> {
-    match raw.into_simple() {
-        RawColumn::Numeric(values) => Ok(values),
-        RawColumn::Text(values) => parse_numeric(&values, name)?.ok_or_else(|| invalid(format!("bundle {name:?} must contain only numeric indicator columns"))),
-        RawColumn::Categorical { .. } | RawColumn::Bundle { .. } => unreachable!(),
+fn raw_numeric(raw: RawColumn, name: &str, non_numeric_err: impl FnOnce() -> ForestError) -> Result<Vec<Option<f32>>, ForestError> {
+    let non_finite = || invalid(format!("column {name:?} contains a non-finite numeric value"));
+    match raw {
+        RawColumn::Numeric(values) => { if values.iter().flatten().any(|value| !value.is_finite()) { return Err(non_finite()); } Ok(values) }
+        RawColumn::Text(values) => parse_numeric(&values, name)?.ok_or_else(non_numeric_err),
+        RawColumn::Categorical { codes, categories } => {
+            let parsed: Vec<_> = categories.iter().map(|v| v.as_deref().map(|s| s.parse::<f32>().ok())).collect();
+            let mut err = Some(non_numeric_err);
+            codes.into_iter().map(|code| match usize::try_from(code).ok().and_then(|i| parsed.get(i)).copied().flatten() {
+                None => Ok(None), Some(None) => Err(err.take().unwrap()()), Some(Some(v)) if !v.is_finite() => Err(non_finite()), Some(Some(v)) => Ok(Some(v))
+            }).collect()
+        }
+        RawColumn::Bundle { .. } => unreachable!(),
     }
 }
 
 fn collapse_bundle(columns: Vec<RawColumn>, categories: Vec<String>, name: &str) -> Result<RawColumn, ForestError> {
-    let indicators: Result<Vec<_>, _> = columns.into_iter().map(|column| indicator_values(column, name)).collect();
+    let indicators: Result<Vec<_>, _> = columns.into_iter()
+        .map(|column| raw_numeric(column, name, || invalid(format!("bundle {name:?} must contain only numeric indicator columns")))).collect();
     let indicators = indicators?;
     let rows = indicators.first().map_or(0, Vec::len);
     let codes: Result<Vec<_>, _> = (0..rows).into_par_iter().map(|row| {
@@ -633,21 +639,10 @@ fn rank_bounds(distinct: &[f32]) -> Vec<f32> {
     distinct.iter().enumerate().map(|(index, value)| if index == 0 { *value } else { distinct[index - 1] }).collect()
 }
 
-fn fit_counter(counts: &[u32]) -> (Vec<u32>, Vec<f32>) {
-    let mut distinct = counts.to_vec();
-    distinct.sort_unstable();
-    distinct.dedup();
-    let floats: Vec<f32> = distinct.iter().map(|&count| count as f32).collect();
-    let bounds = rank_bounds(&floats);
-    let table: Vec<u32> = counts.iter().map(|count| distinct.partition_point(|level| level < count) as u32).collect();
-    (table, bounds)
-}
-
 fn fit_float_ranks(values: &[f32]) -> (Vec<u32>, Vec<f32>) {
     let distinct = distinct_floats(values.to_vec());
-    let bounds = rank_bounds(&distinct);
     let table = values.iter().map(|value| distinct.binary_search_by(|candidate| candidate.total_cmp(value)).unwrap() as u32).collect();
-    (table, bounds)
+    (table, distinct)
 }
 
 /// The rows in the order of their `codes`, and where each code's rows start.
@@ -696,9 +691,9 @@ fn stat_agrees(codes: &FitCodes, y: &[f32], levels: usize, floor: u32, early: &[
 }
 
 fn rank_agreement(predicted: &[f32], observed: &[f32], weights: &[f64], minimum: f32) -> bool {
-    let (predicted, predicted_bounds) = fit_float_ranks(predicted);
-    let (observed, observed_bounds) = fit_float_ranks(observed);
-    if predicted_bounds.len() < 2 || observed_bounds.len() < 2 { return false; }
+    let (predicted, predicted_distinct) = fit_float_ranks(predicted);
+    let (observed, observed_distinct) = fit_float_ranks(observed);
+    if predicted_distinct.len() < 2 || observed_distinct.len() < 2 { return false; }
     let weight = weights.iter().sum::<f64>();
     let mean_predicted = predicted.iter().zip(weights).map(|(&rank, &weight)| rank as f64 * weight).sum::<f64>() / weight;
     let mean_observed = observed.iter().zip(weights).map(|(&rank, &weight)| rank as f64 * weight).sum::<f64>() / weight;
@@ -745,11 +740,12 @@ impl ClassProfiles {
         Self { cells, totals, pooled, scales, k }
     }
 
-    fn profile(&self, level: usize, class: usize) -> f64 {
-        (self.cells[level * self.k + class] as f64 / self.totals[level] as f64 - self.pooled[class]) * self.scales[class]
-    }
+    fn profile(&self, row: &[u32], inv_total: f64, class: usize) -> f64 { (row[class] as f64 * inv_total - self.pooled[class]) * self.scales[class] }
 
-    fn dot(&self, level: usize, axis: &[f64]) -> f64 { (0..self.k).map(|class| self.profile(level, class) * axis[class]).sum() }
+    fn dot(&self, level: usize, axis: &[f64]) -> f64 {
+        let (row, inv_total) = (&self.cells[level * self.k..(level + 1) * self.k], 1.0 / self.totals[level] as f64);
+        (0..self.k).map(|class| self.profile(row, inv_total, class) * axis[class]).sum()
+    }
 
     fn project(&self, floor: u32, axis: &[f64]) -> Vec<f32> {
         (0..self.totals.len()).map(|level| if self.totals[level] < floor { 0.0 } else { self.dot(level, axis) as f32 }).collect()
@@ -761,6 +757,7 @@ impl ClassProfiles {
             StatTarget::Classes { .. } => {
                 let (mut sums, mut sumsqs) = (vec![0f64; levels], vec![0f64; levels]);
                 for level in 0..levels {
+                    if self.totals[level] < floor { continue; }
                     for class in 0..self.k {
                         let count = self.cells[level * self.k + class] as f64;
                         sums[level] += count * axis[class];
@@ -804,36 +801,43 @@ impl ClassProfiles {
         for level in 0..self.totals.len() {
             if self.totals[level] == 0 { continue; }
             let weight = self.totals[level] as f64;
-            for class in 0..k {
-                let rate = self.profile(level, class);
-                diag[class] += weight * rate * rate;
+            let (row, inv_total) = (&self.cells[level * k..(level + 1) * k], 1.0 / weight);
+            for (class, slot) in diag.iter_mut().enumerate() {
+                let rate = self.profile(row, inv_total, class);
+                *slot += weight * rate * rate;
             }
         }
+        let trace: f64 = diag.iter().sum();
+        if trace == 0.0 { return Vec::new(); }
+        let floor = 1e-12 * trace;
         let mut starts: Vec<usize> = (0..k).collect();
         starts.sort_by(|&a, &b| diag[b].total_cmp(&diag[a]).then(a.cmp(&b)));
-        let mut axes: Vec<Vec<f64>> = Vec::new();
-        for component in 0..components {
+        let (mut axes, mut next) = (Vec::new(), vec![0f64; k]);
+        'starts: for &start in &starts {
+            if axes.len() == components || diag[start] == 0.0 { break; }
             let mut axis = vec![0f64; k];
-            axis[starts[component]] = 1.0;
+            axis[start] = 1.0;
+            let start_norm = deflate(&mut axis, &axes);
+            if start_norm <= 1e-12 { continue; }
+            for value in &mut axis { *value /= start_norm; }
             for _ in 0..3 {
-                let mut next = vec![0f64; k];
+                next.fill(0.0);
                 for level in 0..self.totals.len() {
                     if self.totals[level] == 0 { continue; }
-                    let score = self.totals[level] as f64 * self.dot(level, &axis);
-                    for class in 0..k { next[class] += score * self.profile(level, class); }
+                    let weight = self.totals[level] as f64;
+                    let (row, inv_total) = (&self.cells[level * k..(level + 1) * k], 1.0 / weight);
+                    let score = weight * (0..k).map(|class| self.profile(row, inv_total, class) * axis[class]).sum::<f64>();
+                    for (class, slot) in next.iter_mut().enumerate() { *slot += score * self.profile(row, inv_total, class); }
                 }
-                for previous in &axes {
-                    let overlap: f64 = next.iter().zip(previous).map(|(next, previous)| next * previous).sum();
-                    for (next, &previous) in next.iter_mut().zip(previous) { *next -= overlap * previous; }
-                }
-                let norm = next.iter().map(|value| value * value).sum::<f64>().sqrt();
-                if norm == 0.0 { return axes; }
+                let raw_norm = next.iter().map(|value| value * value).sum::<f64>().sqrt();
+                let norm = deflate(&mut next, &axes);
+                if norm <= (1e-12 * raw_norm).max(floor) { continue 'starts; }
                 for value in &mut next { *value /= norm; }
-                axis = next;
+                std::mem::swap(&mut axis, &mut next);
             }
             // Orient by the highest-index nonzero coordinate, not the largest: magnitude ties resolve by
             // rounding noise, and the k=2 axis must come out increasing in the positive rate.
-            let orient = axis.iter().rposition(|&value| value != 0.0).unwrap_or(0);
+            let orient = axis.iter().rposition(|&value| value.abs() > 1e-12).unwrap_or(0);
             if axis[orient] < 0.0 { for value in &mut axis { *value = -*value; } }
             axes.push(axis);
         }
@@ -841,9 +845,18 @@ impl ClassProfiles {
     }
 }
 
+fn deflate(vec: &mut [f64], basis: &[Vec<f64>]) -> f64 {
+    for _ in 0..2 {
+        for axis in basis {
+            let overlap: f64 = vec.iter().zip(axis).map(|(v, a)| v * a).sum();
+            for (v, &a) in vec.iter_mut().zip(axis) { *v -= overlap * a; }
+        }
+    }
+    vec.iter().map(|v| v * v).sum::<f64>().sqrt()
+}
+
 fn class_agrees(
     codes: &FitCodes, target: StatTarget<'_>, levels: usize, floor: u32, early: &[usize], later: &[usize], components: usize, minimum: f32) -> Vec<bool> {
-    if minimum == 0.0 { return vec![true; components]; }
     if early.is_empty() || later.is_empty() { return vec![false; components]; }
     let union = ClassProfiles::fit(codes, target, levels, early.iter().chain(later).copied());
     let axes = union.axes(components);
@@ -963,9 +976,11 @@ fn class_stats(
     let profiles = ClassProfiles::fit(codes, target, counts.len(), 0..codes.len());
     let axes = profiles.axes(components);
     let values: Vec<Vec<f32>> = axes.iter().map(|axis| profiles.project(floor, axis)).collect();
-    let passing = match agreement {
-        None => axes.iter().map(|axis| profiles.reliability(codes, target, floor, axis, reliability_sample) >= options.min_stat_agreement).collect(),
-        Some((early, later, gate_floor)) => class_agrees(codes, target, counts.len(), gate_floor, early, later, axes.len(), options.min_stat_agreement),
+    let passing = if options.min_stat_agreement == 0.0 { vec![true; axes.len()] } else {
+        match agreement {
+            None => axes.iter().map(|axis| profiles.reliability(codes, target, floor, axis, reliability_sample) >= options.min_stat_agreement).collect(),
+            Some((early, later, gate_floor)) => class_agrees(codes, target, counts.len(), gate_floor, early, later, axes.len(), options.min_stat_agreement),
+        }
     };
     let priors = vec![0.0; axes.len()];
     (values, priors, passing)
@@ -995,14 +1010,15 @@ fn derived_features(
     let mut encodings = Vec::new();
     for (component, (component_values, &pass)) in values.iter().zip(&passing).enumerate() {
         if !pass { continue; }
-        let (table, bounds) = fit_float_ranks(component_values);
-        if bounds.len() > 1 {
-            encodings.push(FittedEncoding { kind: Encoding::Statistic(component as u8), bounds, codes: codes.projected(table) });
+        let (table, distinct) = fit_float_ranks(component_values);
+        if distinct.len() > 1 {
+            encodings.push(FittedEncoding { kind: Encoding::Statistic(component as u8), bounds: rank_bounds(&distinct), codes: codes.projected(table) });
         }
     }
     if options.frequency {
-        let (table, bounds) = fit_counter(&counts);
-        encodings.push(FittedEncoding { kind: Encoding::Counter, bounds, codes: codes.projected(table) });
+        let floats: Vec<f32> = counts.iter().map(|&count| count as f32).collect();
+        let (table, distinct) = fit_float_ranks(&floats);
+        encodings.push(FittedEncoding { kind: Encoding::Counter, bounds: rank_bounds(&distinct), codes: codes.projected(table) });
     }
     if !encodings.is_empty() {
         fitted.encodings.extend(encodings);
@@ -1013,8 +1029,7 @@ fn derived_features(
 fn fit_date_part(base: DateBase, part: u8, name: String) -> FittedColumn {
     if base.distinct.is_empty() { return empty_fitted_column(name); }
     let values: Vec<f32> = base.distinct.iter().map(|&value| date_value(value, part)).collect();
-    let (mut table, _) = fit_float_ranks(&values);
-    let unique = distinct_floats(values);
+    let (mut table, unique) = fit_float_ranks(&values);
     let mut counts = vec![0; unique.len()];
     for &code in base.codes.iter() { if let Some(&rank) = table.get(code as usize) { counts[rank as usize] += 1; } }
     if counts.iter().sum::<usize>() < base.codes.len() { table.push(unique.len() as u32); }
@@ -1091,27 +1106,28 @@ impl Encoder {
             Some(y)
         } else { None };
         let names: Vec<_> = batch.schema().fields().iter().map(|field| field.name().clone()).collect();
+        let rows = batch.num_rows();
+        if rows == 0 || names.is_empty() { return Err(invalid("X must contain at least one row")); }
+        if batch.num_columns() != markers.len() { return Err(invalid("missing_values must have one value per column")); }
         if order_column.is_some_and(|index| index >= names.len()) { return Err(invalid("order column is out of range")); }
         let date_parts = date_layout(&names, &date_columns)?;
+        if let Some(target) = &target {
+            match target {
+                StatTarget::Regression(y) => { if y.len() != rows { return Err(invalid("target length must match the training rows")); } }
+                StatTarget::Classes { codes, k } => {
+                    if codes.len() != rows { return Err(invalid("target length must match the training rows")); }
+                    if *k == 0 || codes.iter().any(|&c| c as usize >= *k) { return Err(invalid("targets contain a class outside 0..n_classes")); }
+                }
+                StatTarget::MultiLabel { labels, m, weights } => {
+                    if *m == 0 || rows.checked_mul(*m) != Some(labels.len()) { return Err(invalid("target length must match the training rows")); }
+                    if let Some(weights) = weights { crate::classification::validate_label_weights(weights, *m)?; }
+                }
+            }
+        }
         let date_indices: Vec<_> = date_columns.iter().map(|(index, _)| *index).collect();
         let columns = arrow_columns(batch, markers, &date_indices)?;
-        let rows = validate_rows(&columns, &names)?;
-        if let Some(target) = &target {
-            let length = match target {
-                StatTarget::Regression(y) => y.len(),
-                StatTarget::Classes { codes, .. } => codes.len(),
-                StatTarget::MultiLabel { labels, m, weights } => {
-                    if *m == 0 || labels.len() % m != 0 { return Err(invalid("target length must match the training rows")); }
-                    if let Some(w) = weights && (w.len() != *m || w.iter().any(|&v| !v.is_finite() || v < 0.0)) {
-                        return Err(invalid("label_weights must have one finite non-negative value per label"));
-                    }
-                    labels.len() / m
-                }
-            };
-            if length != rows { return Err(invalid("target length must match the training rows")); }
-        }
         let reserved: Vec<_> = date_indices.into_iter().chain(order_column).collect();
-        let bundles = automatic_bundles(&columns, &names, &reserved, seed);
+        let bundles = automatic_bundles(&columns, &names, &reserved, date_parts.iter().map(|(_, name)| name.as_str()), seed);
         let (input_columns, logical_names) = input_layout(&names, bundles, date_parts)?;
         // A date's last part is its elapsed seconds.
         let order = order_column.map(|index| input_columns.iter().rposition(|source| source.indices() == [index]).unwrap());
@@ -1121,10 +1137,11 @@ impl Encoder {
             columns.into_par_iter().zip(logical_names).map(|(column, name)| fit_arranged(column, name, natural_sort)).collect::<Result<Vec<_>, _>>()?;
         let stat_target = target.as_ref().filter(|_| stats.target_statistics);
         let order_codes = order.filter(|_| stat_target.is_some() || detrend).map(|position| fitted[position].order()).transpose()?;
-        let eras = order_codes.filter(|_| stat_target.is_some()).map(|codes| ordered_eras(codes.base_and_table().0, agreement_sample_rows, seed));
+        let era_rows = if agreement_sample_rows > 0 { agreement_sample_rows } else { rows };
+        let eras = order_codes.filter(|_| stat_target.is_some()).map(|codes| ordered_eras(codes.base_and_table().0, era_rows, seed));
         let mut trend = detrend_y.and_then(|y| trend_fit(&fitted[order.unwrap()].column, order_codes.unwrap(), 0, y));
         if stat_target.is_some() || stats.frequency {
-            let sample_limit = if agreement_sample_rows > 0 { agreement_sample_rows.min(MAX_RELIABILITY_SAMPLE) } else { MAX_RELIABILITY_SAMPLE };
+            let sample_limit = era_rows.min(MAX_RELIABILITY_SAMPLE);
             let reliability_sample = (eras.is_none() && rows > sample_limit && matches!(stat_target, Some(StatTarget::MultiLabel { .. })))
                 .then(|| crate::forest::uniform_sample_indices(rows, sample_limit, seed, 0x51a7_0003));
             fitted.par_iter_mut().for_each(|fitted| derived_features(fitted, stat_target, eras.as_ref(), reliability_sample.as_deref(), stats));
@@ -1154,31 +1171,37 @@ impl Encoder {
 
     pub fn transform_arrow(&self, batch: &RecordBatch, markers: &[SavedValue]) -> Result<Array2<f32>, ForestError> {
         let schema = batch.schema();
-        let names: Vec<_> = schema.fields().iter().map(|field| field.name().as_str()).collect();
-        if names != self.input_names.iter().map(String::as_str).collect::<Vec<_>>() { return Err(invalid("prediction columns must match training columns")); }
-        let direct_numeric = markers.iter().all(|marker| marker.kind == 5 && marker.value.is_empty())
-            && self.input_columns.iter().all(|source| matches!(source, InputColumn::Direct(_)))
-            && self.columns.iter().all(|column| column.is_numeric() && !column.had_missing())
-            && batch.columns().iter().all(|array| is_number(array.data_type()));
+        if schema.fields().len() != self.input_names.len() || schema.fields().iter().zip(&self.input_names).any(|(field, name)| field.name() != name) {
+            return Err(invalid("prediction columns must match training columns"));
+        }
+        if batch.num_columns() != markers.len() { return Err(invalid("missing_values must have one value per column")); }
+        if batch.num_rows() == 0 { return Err(invalid("X must contain at least one row")); }
+        let direct_numeric = self.input_columns.len() == batch.num_columns() && markers.iter().all(|marker| marker.kind == 5 && marker.value.is_empty())
+            && self.input_columns.iter().enumerate().all(|(i, source)| matches!(source, InputColumn::Direct(idx) if *idx == i))
+            && self.columns.iter().all(Column::is_numeric) && batch.columns().iter().all(|array| is_number(array.data_type()));
         if direct_numeric {
             let encoded_cols = self.n_features();
+            if encoded_cols == 0 { return Ok(Array2::zeros((batch.num_rows(), 0))); }
             let arrays = batch.columns().iter().map(|array| cast(array, &DataType::Float32)).collect::<Result<Vec<_>, _>>()
                 .map_err(|error| invalid(format!("could not read Arrow column: {error}")))?;
             let arrays: Vec<_> = arrays.iter().map(|array| array.as_primitive::<Float32Type>()).collect();
             let mut data = vec![0.0; batch.num_rows() * encoded_cols];
-            data.par_chunks_mut(encoded_cols.max(1)).enumerate().try_for_each(|(row, output)| {
+            data.par_chunks_mut(encoded_cols).enumerate().try_for_each(|(row, output)| {
                 let mut encoded = 0;
                 for (array, column) in arrays.iter().zip(&self.columns) {
-                    let value = match (!array.is_null(row)).then(|| array.value(row)) {
+                    if column.encodings.is_empty() { continue; }
+                    let (value, code) = match (!array.is_null(row)).then(|| array.value(row)) {
                         Some(value) if !value.is_finite() => { return Err(invalid(format!("column {:?} contains a non-finite numeric value", column.name))); }
-                        Some(value) => value,
-                        None if self.allow_new_missing => f32::NAN,
+                        Some(value) => {
+                            let Values::Numeric(unique) = &column.values else { unreachable!() };
+                            let code = column.stats.is_some().then(|| unique.binary_search_by(|candidate| candidate.total_cmp(&value)).ok()).flatten();
+                            (value, code)
+                        }
+                        None if column.had_missing || self.allow_new_missing => (f32::NAN, column.had_missing.then_some(column.cardinality())),
                         None => {
                             return Err(invalid(format!("column {:?} has a missing value at row {row}, but had none during training", column.name)));
                         }
                     };
-                    let Values::Numeric(unique) = &column.values else { unreachable!() };
-                    let code = column.stats.is_some().then(|| unique.binary_search_by(|candidate| candidate.total_cmp(&value)).ok()).flatten();
                     for encoding in &column.encodings {
                         output[encoded] = match encoding {
                             Encoding::Ordered => value, Encoding::Statistic(component) => column.stats.as_ref().unwrap().statistic(code, *component as usize),
@@ -1200,10 +1223,16 @@ impl Encoder {
             return Err(invalid("saved preprocessing schema dimensions are invalid"));
         }
         for source in &self.input_columns {
-            if let InputColumn::Bundle { indices, categories } = source
-                && (indices.len() < 2 || indices.len() != categories.len() || indices.iter().any(|&index| index >= self.input_names.len())) {
-                    return Err(invalid("saved automatic bundle is invalid"));
+            match source {
+                InputColumn::Direct(index) | InputColumn::DatePart { index, .. } if *index >= self.input_names.len() => {
+                    return Err(invalid("saved input column index is out of range"));
                 }
+                InputColumn::DatePart { part, .. } if *part as usize >= DATE_PARTS.len() => { return Err(invalid("saved date part index is out of range")); }
+                InputColumn::Bundle { indices, categories }
+                    if indices.len() < 2 || indices.len() != categories.len() || indices.iter().any(|&index| index >= self.input_names.len()) =>
+                { return Err(invalid("saved automatic bundle is invalid")); }
+                _ => {}
+            }
         }
         for column in &self.columns {
             let values_ok = match &column.values {
@@ -1294,21 +1323,6 @@ impl Encoder {
     pub fn n_features(&self) -> usize { self.columns.iter().map(|column| column.encodings.len()).sum() }
 }
 
-fn numeric_input(raw: RawColumn, fitted: &Column) -> Result<Vec<Option<f32>>, ForestError> {
-    match raw.into_simple() {
-        RawColumn::Numeric(values) => {
-            if values.iter().flatten().any(|value| !value.is_finite()) {
-                return Err(invalid(format!("column {:?} contains a non-finite numeric value", fitted.name)));
-            }
-            Ok(values)
-        }
-        RawColumn::Text(values) => {
-            parse_numeric(&values, &fitted.name)?.ok_or_else(|| invalid(format!("column {:?} was numeric during training", fitted.name)))
-        }
-        RawColumn::Categorical { .. } | RawColumn::Bundle { .. } => unreachable!(),
-    }
-}
-
 fn text_input(raw: RawColumn) -> Vec<Option<String>> {
     match raw.into_simple() {
         RawColumn::Text(values) => values,
@@ -1327,7 +1341,7 @@ fn transform_column(raw: RawColumn, fitted: &Column, allow_new_missing: bool, na
     let missing_code = fitted.had_missing.then(|| fitted.cardinality());
     let (ordered, codes): (Vec<f32>, Vec<Option<usize>>) = match &fitted.values {
         Values::Numeric(unique) => {
-            let values = numeric_input(raw, fitted)?;
+            let values = raw_numeric(raw, &fitted.name, || invalid(format!("column {:?} was numeric during training", fitted.name)))?;
             // Only statistics read a number's code, which takes a search to find.
             let codes = if fitted.stats.is_none() { Vec::new() } else {
                 values.iter().map(|value| value.map_or(missing_code, |value| unique.binary_search_by(|candidate| candidate.total_cmp(&value)).ok())).collect()

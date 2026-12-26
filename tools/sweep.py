@@ -1,12 +1,10 @@
 import traceback
 from pathlib import Path
 
-import numpy as np
 from fastcore.script import call_parse
-from sklearn.model_selection import train_test_split
 
-from fastforest.bench import _load_prepared,_spawn
-from fastforest.datasets import Dataset,_rows,split_indices
+from fastforest.bench import _load_prepared,_split_prepared,_spawn
+from fastforest.datasets import Dataset
 from fastforest import FastForest,FastForestClassifier
 from fastforest.tools import _max_features,forest_params,forest_suite,screen,sweep_rows,validate,write_csv
 
@@ -36,18 +34,14 @@ def _setup(task, levels):
 
 def _worker(send, dataset, data_home, max_rows, seed, screen_trees, levels):
     try:
-        dataset,X,y,missing,task = _load_prepared(dataset, data_home)
-        if max_rows is not None and max_rows < len(X):
-            selected,_ = train_test_split(np.arange(len(X)), train_size=max_rows, random_state=seed,
-                stratify=y if task == "classification" else None)
-            X,y = _rows(X, selected),_rows(y, selected)
-        train_idx,valid_idx,split = split_indices(dataset, X, y if task == "classification" else None)
-        X_train,X_valid,y_train,y_valid = _rows(X, train_idx),_rows(X, valid_idx),_rows(y, train_idx),_rows(y, valid_idx)
+        prepared = _load_prepared(dataset, data_home)
+        dataset,_,_,missing,task = prepared
+        X_train,y_train,X_valid,y_valid,split,rows,features = _split_prepared(prepared, max_rows, seed, split_seed=42)
         cls,model_args,levels = _setup(task, levels)
         model = cls(**model_args, missing_values=missing, seed=seed)
         suite = forest_suite(model, levels, multilabel=task == "multilabel")
-        meta = dict(dataset=dataset, source_group=dataset, rows=len(X), features=X.shape[1], train_rows=len(train_idx),
-            validation_rows=len(valid_idx), validation_split=split)
+        meta = dict(dataset=dataset, source_group=dataset, rows=rows, features=features, train_rows=len(X_train),
+            validation_rows=len(X_valid), validation_split=split)
         send.send(("ready", (meta,suite)))
         send.send(("screen", screen(model, X_train, y_train, suite, screen_trees, seed)))
         send.send(("validation", validate(model, X_train, y_train, X_valid, y_valid, suite, seed)))
@@ -99,22 +93,12 @@ def main(
     if min(load_timeout, screen_timeout, validation_timeout, screen_trees) < 1: raise ValueError("trees and timeouts must be positive")
     root = Path(__file__).parents[1]
     if data_home is None: data_home = root/".data"
-    levels = {
-        "min_node_size":_values(min_node_size, int, "min_node_size"),
-        "bootstrap_fraction":_values(bootstrap_fraction, float, "bootstrap_fraction", True),
-        "bootstrap_max":_values(bootstrap_max, int, "bootstrap_max", True),
-        "replacement":_values(replacement, _boolean, "replacement", True),
-        "max_node_samples":_values(max_node_samples, int, "max_node_samples"),
-        "max_cuts":_values(max_cuts, int, "max_cuts", True),
-        "split_prior_rows":_values(split_prior_rows, float, "split_prior_rows"),
-        "class_weight_power":_values(class_weight_power, float, "class_weight_power"),
-        "max_labels":_values(max_labels, int, "max_labels", True),
-        "multilabel_split":_values(multilabel_split, str, "multilabel_split"),
-        "stat_components":_values(stat_components, int, "stat_components"),
-        "cutoff_divisor":_values(cutoff_divisor, float, "cutoff_divisor"),
-        "random_splitter":_values(random_splitter, _boolean, "random_splitter"),
-        "max_features":_values(max_features, _max_features, "max_features"),
-    }
+    parsers = dict(min_node_size=int, bootstrap_fraction=float, bootstrap_max=int, replacement=_boolean, max_node_samples=int,
+        max_cuts=int, split_prior_rows=float, class_weight_power=float, max_labels=int, multilabel_split=str, stat_components=int,
+        cutoff_divisor=float, random_splitter=_boolean, max_features=_max_features)
+    nullable = {"bootstrap_fraction", "bootstrap_max", "replacement", "max_cuts", "max_labels"}
+    args = locals()
+    levels = {name:_values(args[name], parse, name, name in nullable) for name,parse in parsers.items()}
     meta,screen_report,validation_report = _run(str(dataset), data_home, max_rows, seed, screen_trees,
         load_timeout, screen_timeout, validation_timeout, levels)
     metadata,suite = meta

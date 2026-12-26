@@ -10,7 +10,14 @@ use crate::prediction::{PredictionTree, add_block, predict_outputs, row_block_si
 use crate::projection::TrainingData;
 use crate::split::{SplitFinder, Tally};
 use crate::tree::{TreeNode, grow_tree, native_leaf, native_nodes, structure, training_leaf};
-use crate::{Config, Encoder, ForestError};
+use crate::{Config, Encoder, ForestError, MultiLabelSplit};
+
+pub(crate) fn validate_label_weights(weights: &[f32], n_labels: usize) -> Result<(), ForestError> {
+    if weights.len() != n_labels { return Err(ForestError::new(format!("expected {n_labels} label weights, got {}", weights.len()))); }
+    if weights.iter().any(|&w| !w.is_finite() || w < 0.0) { return Err(ForestError::new("label_weights must be finite and non-negative")); }
+    if !weights.iter().any(|&w| w > 0.0) { return Err(ForestError::new("label_weights must contain at least one positive weight")); }
+    Ok(())
+}
 
 /// Each leaf's value is its position in `probabilities`, which holds `n_classes` numbers per leaf.
 #[derive(Clone, Debug, PartialEq)]
@@ -129,19 +136,12 @@ impl ClassifierForest {
         tracking: Option<&[usize]>) -> Result<Vec<Self>, ForestError> {
         let n_labels = y.ncols();
         if n_labels == 0 { return Err(ForestError::new("multi-label classification requires at least one label")); }
-        if let Some(weights) = label_weights {
-            if weights.len() != n_labels { return Err(ForestError::new(format!("expected {n_labels} label weights, got {}", weights.len()))); }
-            if weights.iter().any(|&w| !w.is_finite() || w < 0.0) { return Err(ForestError::new("label_weights must be finite and non-negative")); }
-            if !weights.iter().any(|&w| w > 0.0) { return Err(ForestError::new("label_weights must contain at least one positive weight")); }
-        }
+        if let Some(weights) = label_weights { validate_label_weights(weights, n_labels)?; }
         let y = y.as_standard_layout();
         let y_slice = y.as_slice().unwrap();
         if y_slice.iter().any(|&value| value > 1) { return Err(ForestError::new("multi-label targets must be 0 or 1")); }
         let n_rows = y.nrows();
-        let has_varying = n_rows > 1 && (0..n_labels).any(|label| {
-            let first = y_slice[label];
-            (1..n_rows).any(|row| y_slice[row * n_labels + label] != first)
-        });
+        let has_varying = n_rows > 1 && y_slice[n_labels..].chunks_exact(n_labels).any(|row| row != &y_slice[..n_labels]);
         if !has_varying { return Err(ForestError::new("multi-label classification requires at least one non-constant label")); }
         let fits =
             fit_trees(x, encoder, n_rows, OutputLayout { leaf_outputs: n_labels, sample_scale: 1 }, configs, oob_rows, tracking, |x, rows, config, rng| {
@@ -150,11 +150,15 @@ impl ClassifierForest {
                         for (prob, &val) in leaf.iter_mut().zip(&y_slice[row as usize * n_labels..(row as usize + 1) * n_labels]) { *prob += val as f32; }
                     }
                 };
-                if let Some(tally) = MultiLabelTally::for_split(y_slice, n_labels, label_weights, config) {
-                    grow_class_tree(x, rows, n_labels, SplitFinder::new(x, config, tally), rng, accumulate)
-                } else {
-                    let tally = ProjectionTally::new(y_slice, n_labels, label_weights, config);
-                    grow_class_tree(x, rows, n_labels, SplitFinder::new(x, config, tally), rng, accumulate)
+                match config.multilabel_split {
+                    MultiLabelSplit::EntropyUniform | MultiLabelSplit::EntropyUnweighted => {
+                        let tally = MultiLabelTally::new(y_slice, n_labels, label_weights, config, config.multilabel_split == MultiLabelSplit::EntropyUniform);
+                        grow_class_tree(x, rows, n_labels, SplitFinder::new(x, config, tally), rng, accumulate)
+                    }
+                    MultiLabelSplit::GaussianNodeStd => {
+                        let tally = ProjectionTally::new(y_slice, n_labels, label_weights, config);
+                        grow_class_tree(x, rows, n_labels, SplitFinder::new(x, config, tally), rng, accumulate)
+                    }
                 }
             })?;
         Ok(fits.into_iter().map(|FittedTrees { trees, importances, oob }| Self { trees, n_features: importances.len(), n_classes: n_labels, multilabel: true,

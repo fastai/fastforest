@@ -20,5 +20,7 @@ impl TrainingData<'_> {
 
     pub(crate) fn cardinality(&self, feature: usize) -> usize { self.features[feature].cutoffs.len() }
 
+    pub(crate) fn observed(&self, feature: usize) -> usize { self.cardinality(feature).min(self.features[feature].missing as usize) }
+
     pub(crate) fn cutoff(&self, feature: usize, rank: u32) -> f32 { self.features[feature].cutoffs[rank as usize] }
 }
