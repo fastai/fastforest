@@ -42,7 +42,7 @@ def _md_table(headers, rows):
 @dataclass(frozen=True)
 class ScreenResult:
     label: str
-    changes: dict
+    params: dict
     oob_loss: float
     train_loss: float
     coverage: float
@@ -73,7 +73,7 @@ class ScreenReport:
 @dataclass(frozen=True)
 class ValidationResult:
     label: str
-    changes: dict
+    params: dict
     validation_loss: float
     train_loss: float
     fit_seconds: float
@@ -102,14 +102,14 @@ class ValidationReport:
             str(r.trees), _num(r.nodes_mean), _num(r.leaves_mean), _num(r.depth_mean)] for r in self.results)
         return _md_table(("config", "validation loss", "train loss", "fit (s)", "predict (s)", "trees", "nodes", "leaves", "depth"), rows)
 
-def sweep_rows(suite, screened, validated, meta):
+def sweep_rows(screened, validated, meta):
     "Join each fitted configuration to its measured screen and validation results."
     def metrics(prefix, result):
-        return {f"{prefix}_{k}":v for k,v in vars(result).items() if k not in ("label","changes")}
+        return {f"{prefix}_{k}":v for k,v in vars(result).items() if k not in ("label","params")}
     base = dict(meta, task=screened.task, loss="mse" if screened.task == "regression" else "brier",
         screen_trees=screened.trees)
-    return [dict(base, label=label, **metrics("screen", s), **metrics("full", v), **params)
-        for (label,_,params),s,v in zip(suite,screened.results,validated.results,strict=True)]
+    return [dict(base, label=v.label, **metrics("screen", s), **metrics("full", v), **v.params)
+        for s,v in zip(screened.results,validated.results,strict=True)]
 
 FOREST_PARAMS = ("min_node_size", "bootstrap_fraction", "bootstrap_max", "replacement", "max_node_samples",
     "max_cuts", "cutoff_divisor", "random_splitter", "max_features")
@@ -136,19 +136,18 @@ def standard_levels(model, multilabel=False):
         for name in forest_params(model, multilabel=multilabel)}
 
 def _trial(base, name, value):
-    changes = {name:value}
     if value is None or isinstance(value, bool): text = str(value).lower()
     else: text = f"{value:g}" if isinstance(value, float) else str(value)
-    return f"{name}={text}", changes, base|changes
+    return f"{name}={text}", base|{name:value}
 
 def forest_suite(model, levels=None, multilabel=False):
-    "Return one-axis forest configurations; every level list starts with its shared baseline."
+    "Return one-axis `(label, params)` pairs; every level list starts with its shared baseline."
     standard = standard_levels(model, multilabel=multilabel)
     base = {name:values[0] for name,values in standard.items()}
     if levels is None: levels = standard
     unknown = set(levels)-set(base)
     if unknown: raise ValueError(f"unknown forest parameters: {sorted(unknown)}")
-    result = [("defaults", {}, base)]
+    result = [("defaults", base)]
     for name,default in base.items():
         values = tuple(dict.fromkeys(levels.get(name, (default,))))
         if not values: raise ValueError(f"{name} must contain at least its baseline")
@@ -165,9 +164,9 @@ def _multilabel_brier(prediction, target, weights):
     w = np.asarray(weights, dtype=np.float64)
     return float(np.mean(sq @ (w/w.sum())))
 
-def _prediction_loss(task, prediction, target, weights):
-    if task == "regression": return float(np.mean(np.square(prediction-target, dtype=np.float64)))
-    if target.ndim == 2: return _multilabel_brier(prediction, target, weights)
+def _prediction_loss(pool, prediction, target):
+    if pool.classes is None: return float(np.mean(np.square(prediction-target, dtype=np.float64)))
+    if pool.multilabel: return _multilabel_brier(prediction, target, pool.label_weights)
     losses = np.square(prediction).sum(axis=1)+1
     known = target < prediction.shape[1]
     losses[known] -= 2*prediction[np.arange(len(target))[known],target[known]]
@@ -176,10 +175,10 @@ def _prediction_loss(task, prediction, target, weights):
 def _tree_means(forest):
     return np.asarray(forest.tree_structures).mean(axis=0).tolist()
 
-def _oob_loss(task, forest, target, valid, weights):
-    expected = target[np.asarray(forest.oob_indices)[valid]]
-    predicted = forest.oob_prediction if task == "regression" else forest.oob_decision_function
-    return _prediction_loss(task, np.asarray(predicted)[valid], expected, weights)
+def _oob_loss(pool, forest, valid):
+    expected = pool.target[np.asarray(forest.oob_indices)[valid]]
+    predicted = forest.oob_prediction if pool.classes is None else forest.oob_decision_function
+    return _prediction_loss(pool, np.asarray(predicted)[valid], expected)
 
 class _Sweep:
     def __init__(self, model, X, y, configs, seed, trees, oob):
@@ -200,7 +199,7 @@ class _Sweep:
         self.pool_rows = max(plan[2] for plan in plans)
         self.groups = {}
         for i,(_,sample,rows,replacement) in enumerate(plans):
-            params = self.configs[i][2]
+            params = self.configs[i][1]
             if oob:
                 if not replacement and sample >= rows: raise ValueError(f"configuration {params} leaves no rows for OOB evaluation")
                 sample,rows = plans[0][1],self.pool_rows
@@ -221,12 +220,12 @@ class _Sweep:
 
     def plan(self, i, scale):
         from .core import _fit_plan
-        params = self.configs[i][2]
+        params = self.configs[i][1]
         return _fit_plan(self.rows, self.trees, params["bootstrap_fraction"], params["bootstrap_max"], params["replacement"], self.oob, scale, self.classifier)
 
     def config(self, i, pool):
         from .core import _native_config
-        return _native_config(self.configs[i][2], self.plan(i, pool.sample_scale), self.seed, self.oob, pool.multilabel)
+        return _native_config(self.configs[i][1], self.plan(i, pool.sample_scale), self.seed, self.oob, pool.multilabel)
 
 def screen(model, X, y, configs=None, trees=8, seed=None):
     "Fit one encoded, parallel OOB batch per encoder setting and return forest-configuration diagnostics."
@@ -237,16 +236,14 @@ def screen(model, X, y, configs=None, trees=8, seed=None):
     batch_seconds = 0.
     for group,pool,training,_ in sweep.pools():
         native_configs = [sweep.config(i, pool) for i in group]
-        oob_rows = min(len(pool.target), 40_000*pool.sample_scale)
         started = perf_counter()
-        forests = pool.fit(native_configs, oob_rows=oob_rows)
+        forests = pool.fit(native_configs, oob_rows=pool.tracking_rows)
         batch_seconds += perf_counter()-started
         for i,forest in zip(group, forests):
-            label,changes,_ = configs[i]
             valid = np.asarray(forest.oob_counts) > 0
-            loss = _oob_loss(task, forest, pool.fit_target, valid, pool.label_weights)
-            train_loss = _prediction_loss(task, _predict(task, forest, training), pool.target, pool.label_weights)
-            results[i] = ScreenResult(label, changes, loss, train_loss, float(valid.mean()), len(valid), *_tree_means(forest))
+            loss = _oob_loss(pool, forest, valid)
+            train_loss = _prediction_loss(pool, _predict(task, forest, training), pool.target)
+            results[i] = ScreenResult(*configs[i], loss, train_loss, float(valid.mean()), len(valid), *_tree_means(forest))
     return ScreenReport(task, trees, sweep.pool_rows, batch_seconds, tuple(results))
 
 def _validation_target(y, pool, allow_unseen_classes):
@@ -286,10 +283,9 @@ def validate(model, X_train, y_train, X_valid, y_valid, configs=None, seed=None,
             started = perf_counter()
             prediction = _predict(task, forest, validation)
             native_predict_seconds = perf_counter()-started
-            validation_loss = _prediction_loss(task, prediction, valid_target, pool.label_weights)
-            label,changes,_ = configs[index]
-            train_loss = _prediction_loss(task, _predict(task, forest, training), pool.target, pool.label_weights) if score_train else np.nan
-            results[index] = ValidationResult(label, changes, validation_loss, train_loss, fit_preprocess_seconds+native_fit_seconds,
+            validation_loss = _prediction_loss(pool, prediction, valid_target)
+            train_loss = _prediction_loss(pool, _predict(task, forest, training), pool.target) if score_train else np.nan
+            results[index] = ValidationResult(*configs[index], validation_loss, train_loss, fit_preprocess_seconds+native_fit_seconds,
                 predict_preprocess_seconds+native_predict_seconds, forest.n_trees, len(pool.target), *_tree_means(forest))
     return ValidationReport(task, batch_seconds, tuple(results))
 

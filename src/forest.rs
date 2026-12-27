@@ -105,17 +105,14 @@ impl Config {
     }
 }
 
-pub fn resolve_replacement(n_rows: usize, replacement: Option<bool>, classification: bool) -> bool {
-    replacement.unwrap_or(n_rows < if classification { 40_000 } else { 10_000 })
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct FitPlan { pub n_trees: usize, pub rows_per_tree: usize, pub pool_rows: usize }
+pub struct FitPlan { pub n_trees: usize, pub rows_per_tree: usize, pub pool_rows: usize, pub replacement: bool }
 
 #[allow(clippy::too_many_arguments)]
 pub fn plan_fit(
-    n_rows: usize, n_trees: Option<usize>, bootstrap_fraction: Option<f32>, bootstrap_max: Option<usize>, replacement: bool, oob: bool, output_dimensions: usize
-) -> Result<FitPlan, ForestError> {
+    n_rows: usize, n_trees: Option<usize>, bootstrap_fraction: Option<f32>, bootstrap_max: Option<usize>, replacement: Option<bool>, oob: bool,
+    output_dimensions: usize, classification: bool) -> Result<FitPlan, ForestError> {
+    let replacement = replacement.unwrap_or(n_rows < if classification { 40_000 } else { 10_000 });
     if n_rows == 0 { return Err(ForestError::new("X must contain at least one row")); }
     if n_trees == Some(0) { return Err(ForestError::new("n_trees must be greater than zero")); }
     if output_dimensions == 0 { return Err(ForestError::new("output_dimensions must be greater than zero")); }
@@ -127,7 +124,7 @@ pub fn plan_fit(
     if let Some(max) = bootstrap_max { rows_per_tree = rows_per_tree.min(max.saturating_mul(output_dimensions)); }
     let n_trees = n_trees.unwrap_or_else(|| 2_000_000_usize.div_ceil(rows_per_tree).clamp(32, 64));
     let pool_rows = n_rows.min(n_trees.saturating_mul(rows_per_tree).saturating_mul(63).div_ceil(100));
-    Ok(FitPlan { n_trees, rows_per_tree, pool_rows })
+    Ok(FitPlan { n_trees, rows_per_tree, pool_rows, replacement })
 }
 
 pub fn uniform_sample_indices(n_rows: usize, sample_rows: usize, seed: Option<u64>, stream: u64) -> Vec<usize> {
@@ -216,27 +213,40 @@ impl Forest {
     }
 
     /// Fit to `x`, the ranks `encoder` produced from its training rows. With OOB enabled, `tracking` names the rows to evaluate.
-    pub fn fit(x: ArrayView2<'_, u32>, encoder: &Encoder, y: ArrayView1<'_, f32>, config: &Config, tracking: Option<&[usize]>) -> Result<Self, ForestError> {
-        Ok(Self::fit_batch(x, encoder, y, from_ref(config), None, tracking)?.remove(0))
-    }
+    pub fn fit(
+        x: ArrayView2<'_, u32>, encoder: &Encoder, y: ArrayView1<'_, f32>, config: &Config, tracking: Option<&[usize]>, trend: Option<(Trend, &[f32])>
+    ) -> Result<Self, ForestError> { Ok(Self::fit_batch(x, encoder, y, from_ref(config), None, tracking, trend)?.remove(0)) }
 
     /// Fit one forest per configuration. With OOB enabled, each evaluates the rows in `tracking`, or else samples at most `oob_rows` of them.
     pub fn fit_batch(
-        x: ArrayView2<'_, u32>, encoder: &Encoder, y: ArrayView1<'_, f32>, configs: &[Config], oob_rows: Option<usize>, tracking: Option<&[usize]>
-    ) -> Result<Vec<Self>, ForestError> {
+        x: ArrayView2<'_, u32>, encoder: &Encoder, y: ArrayView1<'_, f32>, configs: &[Config], oob_rows: Option<usize>, tracking: Option<&[usize]>,
+        trend: Option<(Trend, &[f32])>) -> Result<Vec<Self>, ForestError> {
         if y.iter().any(|v| !v.is_finite()) { return Err(ForestError::new("targets must all be finite")); }
-        let fits = fit_trees(x, encoder, y.len(), OutputLayout { leaf_outputs: 1, sample_scale: 1 }, configs, oob_rows, tracking, |x, rows, config, rng| {
-            let mut finder = SplitFinder::new(x, config, MeanTally::new(y, config.split_prior_rows));
-            let (nodes, gains) = grow_tree(x, rows, |rows, value| {
-                let branch = finder.find(rows, rng);
-                *value = if branch.is_some() { finder.tally.mean() } else { rows.iter().map(|&row| y[row as usize]).sum::<f32>() / rows.len() as f32 };
-                branch
-            });
-            (Tree { nodes }, gains)
-        })?;
-        Ok(fits.into_iter()
-            .map(|FittedTrees { trees, importances, oob }| Self { trees, n_features: importances.len(), feature_importances: importances, trend: None, oob })
-            .collect())
+        let residual = match trend {
+            Some((t, values)) => {
+                if values.len() != y.len() { return Err(ForestError::new("trend length must match the training rows")); }
+                if t.feature >= encoder.n_features() || !t.intercept.is_finite() || !t.slope.is_finite() || !t.mean.is_finite()
+                    || values.iter().any(|v| !v.is_finite()) { return Err(ForestError::new("trend contains an invalid value")); }
+                Some(ndarray::Array1::from_iter(y.iter().zip(values).map(|(target, base)| target - base)))
+            }
+            None => None,
+        };
+        let fit_y = residual.as_ref().map_or(y, |r| r.view());
+        let fits =
+            fit_trees(x, encoder, fit_y.len(), OutputLayout { leaf_outputs: 1, sample_scale: 1 }, configs, oob_rows, tracking, |x, rows, config, rng| {
+                let mut finder = SplitFinder::new(x, config, MeanTally::new(fit_y, config.split_prior_rows));
+                let (nodes, gains) = grow_tree(x, rows, |rows, value| {
+                    let branch = finder.find(rows, rng);
+                    *value = if branch.is_some() { finder.tally.mean() } else { rows.iter().map(|&row| fit_y[row as usize]).sum::<f32>() / rows.len() as f32 };
+                    branch
+                });
+                (Tree { nodes }, gains)
+            })?;
+        let trend_meta = trend.map(|(t, _)| t);
+        Ok(fits.into_iter().map(|FittedTrees { trees, importances, mut oob }| {
+            if let (Some(oob), Some((_, values))) = (&mut oob, trend) { for (pred, &row) in oob.values.iter_mut().zip(&oob.indices) { *pred += values[row]; } }
+            Self { trees, n_features: importances.len(), feature_importances: importances, trend: trend_meta, oob }
+        }).collect())
     }
 
     pub fn combined(&self, other: &Self) -> Result<Self, ForestError> {

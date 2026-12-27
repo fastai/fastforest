@@ -48,12 +48,13 @@ class FitResult(dict):
         return [(key, self[key]) for key in _headline if key in self]
 
     def split_frame(self, encoded=False):
-        "Return split-gain and depth diagnostics by logical or encoded feature."
+        "Return feature importances and any available split counts by depth."
         prefix = "encoded_" if encoded else ""
-        names,counts = self[f"{prefix}feature_names"],np.asarray(self[f"{prefix}split_diagnostics"])
-        result = pd.DataFrame(dict(feature=names, importance=self[f"{prefix}feature_importances"], splits=counts[:,0], equality=counts[:,1],
-            depth_0_3=counts[:,2], depth_4_7=counts[:,3], depth_8_plus=counts[:,0]-counts[:,2]-counts[:,3]))
-        return result.sort_values("splits", ascending=False, ignore_index=True)
+        result = pd.DataFrame(dict(feature=self[f"{prefix}feature_names"], importance=self[f"{prefix}feature_importances"]))
+        if (counts := self.get(f"{prefix}split_diagnostics")) is not None:
+            result["splits"],result["equality"],result["depth_0_3"],result["depth_4_7"] = np.asarray(counts).T
+            result["depth_8_plus"] = result.splits-result.depth_0_3-result.depth_4_7
+        return result.sort_values("splits" if counts is not None else "importance", ascending=False, ignore_index=True)
 
     def _row(self):
         row = dict(dataset=str(self.dataset), task=self.task, model=self.model)
@@ -74,6 +75,8 @@ class FitResult(dict):
         return label + ", ".join(show(k, v) for k,v in pairs) + tail
 
 # %% #8da89cf9
+_run_key = ["dataset", "model", "seed"]
+
 class FitResults(list):
     "Several `FitResult`s, displayed as one table and optionally persisted as a resumable run."
     def __getitem__(self, key):
@@ -111,15 +114,12 @@ class FitResults(list):
     def save_run(self, path):
         "Upsert these rows into a resumable full-precision comparison CSV."
         path = Path(path)
+        if not self: return path
         path.parent.mkdir(parents=True, exist_ok=True)
         fresh = self.frame()
-        if path.exists():
-            current = pd.read_csv(path)
-            cols = ("dataset", "model", "seed") if "seed" in fresh and "seed" in current else ("dataset", "model")
-            keys = set(zip(*(fresh[c] for c in cols)))
-            current = current[[key not in keys for key in zip(*(current[c] for c in cols))]]
-            fresh = pd.concat([current,fresh], ignore_index=True)
-        fresh.to_csv(path, index=False)
+        frames = [pd.read_csv(path), fresh] if path.exists() else [fresh]
+        cols = _run_key if all("seed" in f for f in frames) else _run_key[:2]
+        pd.concat(frames, ignore_index=True).drop_duplicates(cols, keep="last").to_csv(path, index=False)
         return path
 
 # %% #d6cf5997
@@ -248,7 +248,6 @@ def _forest_stats(model, task):
             diagnostics = np.column_stack((splits.sum(axis=1), equality.sum(axis=1), splits[:,:4].sum(axis=1), splits[:,4:8].sum(axis=1)))
             stats["encoded_split_diagnostics"] = diagnostics
             stats["split_diagnostics"] = model._encoder.aggregate(diagnostics.T).T
-        else: stats["split_diagnostics"] = np.zeros((len(model.feature_importances_), 4), dtype=np.int64)
     return stats
 
 # %% #0510aaf0
@@ -263,7 +262,7 @@ def fit_score(name, task, X_train, y_train, X_test, y_test, missing_values, rf_t
     start = time.perf_counter()
     model = make_model(name, task, X_train, missing_values, seed, rf_trees, ff_kwargs)
     model.fit(X_train, y_train)
-    result = FitResult(fit=time.perf_counter()-start, model=name, dataset=dataset, task=task)
+    result = FitResult(seed=seed, fit=time.perf_counter()-start, model=name, dataset=dataset, task=task)
     if name in _forests: result.update(_forest_stats(model, task))
     if name == "HistGBM": result["iterations"] = model.n_iter_ if hasattr(model, "n_iter_") else model[-1].n_iter_
     start = time.perf_counter()
@@ -506,10 +505,10 @@ def _benchmark(dataset, timeout, runs, retry_timeouts, db_path):
         cached = None if retry_timeouts else _cached_timeout(key, timeout, db_path)
         if cached is not None:
             run_id,prev_timeout = cached
-            results.append(FitResult(status="timeout", run_id=run_id, cached_timeout=prev_timeout, model=label, dataset=dataset, task=task))
+            results.append(FitResult(seed=kwargs["seed"], status="timeout", run_id=run_id, cached_timeout=prev_timeout, model=label, dataset=dataset, task=task))
             continue
         result = call_timed(fit_dataset, model, dataset, timeout=timeout, **kwargs)
-        if result is None: result = FitResult(status="timeout", dataset=dataset, task=task)
+        if result is None: result = FitResult(seed=kwargs["seed"], status="timeout", dataset=dataset, task=task)
         result.model = label
         record_result(result, cfg, db_path=db_path, timeout=timeout, model_version=ver)
         results.append(result)
@@ -561,11 +560,8 @@ def benchmark_configs(
                     result.model = label
                     batch.append(result)
             else:
-                extra = kwargs if seed == 42 else {**kwargs, "seed": seed}
-                runs = ((model, label, dict(ff_kwargs=ff_kw, **extra)) for label,ff_kw in merged)
+                runs = ((model, label, dict(ff_kwargs=ff_kw, seed=seed, **kwargs)) for label,ff_kw in merged)
                 batch = _benchmark(ds, timeout, runs, retry_timeouts, db_path)
-            if len(seed_list) > 1:
-                for result in batch: result["seed"] = seed
             collected.extend(batch)
     return collected
 
@@ -573,7 +569,7 @@ def benchmark_datasets(
     datasets, # Iterable of `Dataset` members or string ids
     models=None, # Model names; defaults depend on each dataset's task
     output=None, # Resumable full-precision CSV, saved after each dataset
-    resume=False, # Skip dataset/model pairs already present in `output`
+    resume=False, # Skip dataset/model/seed combinations already present in `output`
     *,
     timeout=60, # Seconds allowed per model, including loading
     retry_timeouts=False, # Re-run combinations that previously timed out at >= timeout
@@ -585,14 +581,14 @@ def benchmark_datasets(
     if models is not None:
         models = tuple(models)
         _check_models(models, any(dataset_task(ds) == "multilabel" for ds in datasets))
+    seed = kwargs.setdefault("seed", 42)
     completed = set()
     if resume and output and Path(output).exists():
-        previous = pd.read_csv(output, usecols=["dataset", "model"])
-        completed = set(zip(previous.dataset,previous.model))
+        completed = pd.read_csv(output, usecols=_run_key, index_col=_run_key).index
     collected = FitResults()
     for dataset in datasets:
         selected = models if models is not None else _default_models(dataset)
-        pending = [(m,m,kwargs) for m in selected if (str(dataset),m) not in completed]
+        pending = [(m,m,kwargs) for m in selected if (str(dataset),m,seed) not in completed]
         if not pending: continue
         results = _benchmark(dataset, timeout, pending, retry_timeouts, db_path)
         collected.extend(results)
@@ -767,7 +763,7 @@ def compare(
     save:bool=False,               # Update the README benchmark result CSVs
     results_dir:str="tools/results", # README benchmark CSV directory written by `save`
     output:str=None,               # Resumable CSV collecting this run's full-precision results
-    resume:bool=False,             # Skip dataset/model combinations already present in output
+    resume:bool=False,             # Skip dataset/model/seed combinations already present in output
     force:bool=False,              # Allow save with a non-default model configuration
 ):
     "Compare accuracy and timing on canonical dataset splits."

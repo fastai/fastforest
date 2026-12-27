@@ -3,7 +3,7 @@ from pathlib import Path
 
 import numpy as np,pandas as pd,pyarrow as pa,pytest
 
-from fastforest import FastForest,FastForestClassifier,feature_dependence,feature_relations,load,sklearn_preprocessor
+from fastforest import FastForest,FastForestClassifier,drop_column_importance,feature_dependence,feature_relations,load,sklearn_preprocessor
 from fastforest.auto import AutoForest,AutoForestClassifier
 from fastforest.preprocessing import _Encoder
 from fastforest.tools import forest_suite,screen,validate
@@ -20,7 +20,7 @@ def test_signed_zero_and_new_missing_preprocessing(tmp_path):
     assert np.isfinite(permissive.predict(missing)).all()
     numeric_permissive = FastForest(n_trees=2, seed=42, allow_new_missing=True).fit(X, X[:,0])
     assert np.isfinite(numeric_permissive.predict(pd.DataFrame({"x0":[np.nan]}))).all() # the all-numeric fast path accepts new missing too
-    config = [("defaults", {}, permissive.get_params())]
+    config = [("defaults", permissive.get_params())]
     assert np.isfinite(validate(permissive, train, X[:,0], missing, X[:2,0], config).results[0].validation_loss)
     permissive.save(tmp_path/"permissive.ffm")
     restored = load(tmp_path/"permissive.ffm")
@@ -81,7 +81,8 @@ def test_fit_predict_oob_story(tmp_path):
     importance = model.feature_importance(X, y, n_repeats=2, n_samples=None)
     assert importance.sorted().names[0] == "x0"
     assert model.feature_importance(X, method="prediction", n_repeats=2, n_samples=100).sorted().names[0] == "x0"
-    assert model.drop_column_importance(X, y, features=["x0"]).values[0] > 0
+    dropped = model.drop_column_importance(X, y, features=["x0"], seed=model.seed)
+    assert dropped.values[0] > 0 and dropped.baseline == importance.baseline
 
     pdp = model.partial_dependence(X, "x0", grid_points=8, n_samples=100)
     assert pdp.average.shape == (8,) and pdp.individual.shape == (100, 8)
@@ -127,12 +128,12 @@ def test_fit_predict_oob_story(tmp_path):
     stat_model = FastForest(n_trees=20, seed=42, missing_values={0:"NA"}, target_statistics=True, frequency=True,
         min_rows_per_level=1, min_stat_agreement=0).fit(mixed_frame, mixed_y)
     assert stat_model.column_info_[2].encoded_features == ("x2", "x2_stat", "x2_count")
-    assert stat_model.column_info_[3].encoded_features == ("x3", "x3_stat", "x3_count")
+    assert stat_model.column_info_[3].encoded_features == ("x3", "x3_stat") # balanced column omits constant _count
     stat_model.save(tmp_path/"statistics.ffm")
     restored_stats = load(tmp_path/"statistics.ffm")
     assert restored_stats._encoder.encoded_names == stat_model._encoder.encoded_names
     assert np.array_equal(restored_stats.predict(mixed_frame[:20]), stat_model.predict(mixed_frame[:20]))
-    repeated_continuous = pd.DataFrame({"continuous":np.tile([.1,.2,.3,.4,.5,.6], 50)})
+    repeated_continuous = pd.DataFrame({"continuous":np.repeat([.1,.2,.3,.4,.5,.6], [40,45,50,55,55,55])})
     continuous_model = FastForest(n_trees=4, seed=42, target_statistics=True, frequency=True,
         min_rows_per_level=1, min_stat_agreement=0).fit(repeated_continuous, np.arange(300.))
     assert continuous_model.column_info_[0].encoded_features == ("continuous", "continuous_stat", "continuous_count")
@@ -219,6 +220,7 @@ def test_fit_predict_oob_story(tmp_path):
     restored.predict_file(tmp_path/"mixed.csv", tmp_path/"mixed-predictions.csv", batch_size=7)
     assert np.allclose(pd.read_csv(tmp_path/"mixed-predictions.csv").prediction, mixed_model.predict(mixed_frame.iloc[:25]))
     mixed_explanation = mixed_model.explain(novel)
+    assert mixed_explanation.values[0,0] == 10.5
     assert mixed_explanation.values[0,1] == "unseen" and isinstance(mixed_explanation.values[0,3], int)
     assert np.allclose(mixed_explanation.prediction,
         mixed_explanation.bias+mixed_explanation.contributions.sum(axis=1), atol=1e-4)
@@ -247,7 +249,7 @@ def test_fit_predict_oob_story(tmp_path):
     assert dated_model.feature_names_in_[-4:] == ("eventHour", "eventMinute", "eventSecond", "eventElapsed")
     assert len(dated_model.feature_names_in_) == 17 and np.isfinite(dated_model.predict(dated.iloc[:4])).all()
     dated_derived = FastForest(n_trees=4, seed=42, target_statistics=True, frequency=True,
-        min_rows_per_level=1, min_stat_agreement=0).fit(dated, dated_y)
+        min_rows_per_level=1, min_stat_agreement=0).fit(dated.iloc[1:], dated_y.iloc[1:])
     assert {"eventMonth_stat", "eventMonth_count"}.issubset(dated_derived._encoder.encoded_names)
     assert dated_derived.get_params()["target_statistics"] is True
     displayed = dated_model._encoder.display(dated.iloc[:1])
@@ -270,6 +272,8 @@ def test_fit_predict_oob_story(tmp_path):
         "dayDate":["13/01/2024","29/02/2024","31/12/2024","16/08/2025"]*20, "signal":np.arange(80)})
     compact_model = FastForest(n_trees=4, seed=42).fit(compact, compact.signal)
     assert compact_model.date_columns_ == {"compactDate":"%Y%m%d", "dayDate":"%d/%m/%Y"}
+    assert set(compact_model.partial_dependence(compact, "compactDate", grid_points=3).grids[0]) <= set(compact.compactDate)
+    FastForest(n_trees=2, date_columns=dated_model.date_columns_).fit(dated.assign(eventDate=""), dated_y).save(tmp_path/"empty-date.ffm")
 
 def test_bounded_pool_defaults_story(tmp_path):
     rng = np.random.default_rng(42)
@@ -283,7 +287,7 @@ def test_bounded_pool_defaults_story(tmp_path):
     assert fixed.get_params()["max_features"] == "sqrt"
 
     custom = forest_suite(model, dict(min_node_size=iter([16, 4, 16, 4, 8])))
-    assert [params['min_node_size'] for _,_,params in custom] == [16, 4, 8]
+    assert [params['min_node_size'] for _,params in custom] == [16, 4, 8]
     suite = forest_suite(FastForest(seed=42))
     report = screen(FastForest(seed=42), X[:600], y[:600], suite, trees=8)
     assert report.task == "regression" and report.trees == 8 and len(report.results) == len(suite)
@@ -301,7 +305,7 @@ def test_bounded_pool_defaults_story(tmp_path):
     assert all(result.fit_seconds > 0 and result.predict_seconds > 0 for result in calibrated.results)
 
     classifier = FastForestClassifier(n_trees=2, seed=42)
-    classification_suite = [("defaults", {}, classifier.get_params())]
+    classification_suite = [("defaults", classifier.get_params())]
     with pytest.raises(ValueError, match="unseen class.*new"):
         validate(classifier, X[:20], np.where(y[:20] > 0,"high","low"), X[20:22], ["high","new"], classification_suite)
     unseen = validate(classifier, X[:20], np.where(y[:20] > 0,"high","low"), X[20:22], ["high","new"],
@@ -420,7 +424,9 @@ def test_multiclass_prediction_oob_and_analysis_story(tmp_path):
     assert bundled.column_info_[-1].kind == "lexical" and bundled.column_info_[-1].cardinality == 4
     assert bundled.feature_importances_.shape == (3,) and np.mean(bundled.predict(grouped_X) == grouped_y) > .99
     assert bundled._encoder.display(grouped_X[:3])[:,-1].tolist() == ["x2", "x3", "x4"]
-    assert bundled.drop_column_importance(grouped_X, grouped_y).values.shape == (3,)
+    str_bundle = pd.DataFrame({f"s_{i}":np.where(category == i, "1", "0") for i in range(3)})
+    assert FastForest(n_trees=4, seed=42).fit(str_bundle, category.astype(np.float32))._encoder.display(str_bundle.iloc[:3])[:,0].tolist() == ["s_0", "s_1", "s_2"]
+    assert drop_column_importance(bundled, grouped_X, grouped_y).names == bundled.feature_names_in_
     assert bundled.partial_dependence(grouped_X, "x", target="red", n_samples=60).grids[0].tolist() == ["(none)", "x2", "x3", "x4"]
     bundled_regression = FastForest(n_trees=8, seed=42).fit(grouped_X, category.astype(np.float32))
     assert bundled_regression.partial_dependence(grouped_X, "x").grids[0].tolist() == ["(none)", "x2", "x3", "x4"]
@@ -538,11 +544,11 @@ def test_multilabel_classification_and_bundle_safety_story(tmp_path):
     auto_ml = AutoForestClassifier(autogrow=True, tree_batch_size=8, max_trees=16, min_improvement=.99, seed=42,
         label_weights={"primary":5.}).fit(X, Y)
     assert auto_ml.multilabel_ and auto_ml.n_trees_ == 8 and auto_ml.predict_proba(X[:4]).shape == (4, 5)
-    suite = [("defaults", {}, weighted.get_params())]
+    suite = [("defaults", weighted.get_params())]
     ml_screen = screen(weighted, X, Y, suite, trees=4)
     assert ml_screen.task == "multilabel" and np.isfinite(ml_screen.results[0].oob_loss)
     with pytest.raises(ValueError, match="single-target classification"):
-        screen(weighted, X, Y, [("cwp", {}, weighted.get_params() | {"class_weight_power": .25})], trees=2)
+        screen(weighted, X, Y, [("cwp", weighted.get_params() | {"class_weight_power": .25})], trees=2)
     assert np.isfinite(validate(weighted, X[:450], Y[:450], X[450:], Y[450:], suite, trees=4).results[0].validation_loss)
 
     # Sampled evidence bundling prevents rare flags from hijacking a 100%-active one-hot group.

@@ -340,6 +340,8 @@ impl Tally for MultiLabelTally<'_> {
 }
 
 /// Fill row-major `labels.len() x dim` matrix `proj` with 2-pass MGS orthonormal Gaussian columns scaled by `sqrt(rows_a / dim) * label_scales`.
+///
+/// Targets fixed tree-count, latency, or `.ffm`-size budgets and small-sample, wide-feature, correlated multi-label datasets (such as `birds`) with more active labels than `max_labels`. Equal-fit-time runs usually favor `entropy_unweighted`.
 fn fill_gaussian_projection(proj: &mut Vec<f32>, labels: &[usize], label_scales: &[f32], dim: usize, rng: &mut StdRng) {
     let rows_a = labels.len();
     proj.resize(rows_a * dim, 0.0);

@@ -1,9 +1,10 @@
 import traceback
 from pathlib import Path
 
+from fastcore.basics import str2bool
 from fastcore.script import call_parse
 
-from fastforest.bench import _load_prepared,_split_prepared,_spawn
+from fastforest.bench import _apply_order,_load_prepared,_split_prepared,_spawn
 from fastforest.datasets import Dataset
 from fastforest import FastForest,FastForestClassifier
 from fastforest.tools import _max_features,forest_params,forest_suite,screen,sweep_rows,validate,write_csv
@@ -15,13 +16,8 @@ def _values(raw, parse, name, none=False):
         if token.lower() == "default": return "default"
         if none and token.lower() in ("none", "null"): return None
         try: return parse(token)
-        except ValueError as error: raise ValueError(f"invalid {name} value {token!r}") from error
+        except (ValueError, TypeError) as error: raise ValueError(f"invalid {name} value {token!r}") from error
     return tuple(convert(token) for token in tokens)
-
-def _boolean(token):
-    if token.lower() in ("true", "1", "yes"): return True
-    if token.lower() in ("false", "0", "no"): return False
-    raise ValueError
 
 def _setup(task, levels):
     cls = FastForestClassifier if task in ("classification", "multilabel") else FastForest
@@ -38,11 +34,11 @@ def _worker(send, dataset, data_home, max_rows, seed, screen_trees, levels):
         dataset,_,_,missing,task = prepared
         X_train,y_train,X_valid,y_valid,split,rows,features = _split_prepared(prepared, max_rows, seed, split_seed=42)
         cls,model_args,levels = _setup(task, levels)
-        model = cls(**model_args, missing_values=missing, seed=seed)
+        model = cls(**_apply_order(dataset, model_args), missing_values=missing, seed=seed)
         suite = forest_suite(model, levels, multilabel=task == "multilabel")
         meta = dict(dataset=dataset, source_group=dataset, rows=rows, features=features, train_rows=len(X_train),
             validation_rows=len(X_valid), validation_split=split)
-        send.send(("ready", (meta,suite)))
+        send.send(("ready", meta))
         send.send(("screen", screen(model, X_train, y_train, suite, screen_trees, seed)))
         send.send(("validation", validate(model, X_train, y_train, X_valid, y_valid, suite, seed)))
     except BaseException: send.send(("error", traceback.format_exc()))
@@ -93,16 +89,15 @@ def main(
     if min(load_timeout, screen_timeout, validation_timeout, screen_trees) < 1: raise ValueError("trees and timeouts must be positive")
     root = Path(__file__).parents[1]
     if data_home is None: data_home = root/".data"
-    parsers = dict(min_node_size=int, bootstrap_fraction=float, bootstrap_max=int, replacement=_boolean, max_node_samples=int,
+    parsers = dict(min_node_size=int, bootstrap_fraction=float, bootstrap_max=int, replacement=str2bool, max_node_samples=int,
         max_cuts=int, split_prior_rows=float, class_weight_power=float, max_labels=int, multilabel_split=str, stat_components=int,
-        cutoff_divisor=float, random_splitter=_boolean, max_features=_max_features)
+        cutoff_divisor=float, random_splitter=str2bool, max_features=_max_features)
     nullable = {"bootstrap_fraction", "bootstrap_max", "replacement", "max_cuts", "max_labels"}
     args = locals()
     levels = {name:_values(args[name], parse, name, name in nullable) for name,parse in parsers.items()}
     meta,screen_report,validation_report = _run(str(dataset), data_home, max_rows, seed, screen_trees,
         load_timeout, screen_timeout, validation_timeout, levels)
-    metadata,suite = meta
-    rows = sweep_rows(suite, screen_report, validation_report, metadata)
+    rows = sweep_rows(screen_report, validation_report, meta)
     for screened,validated in zip(screen_report.results, validation_report.results):
         print(f"{screened.label:<32} oob={screened.oob_loss:.6g} screen-train={screened.train_loss:.6g} "
             f"valid={validated.validation_loss:.6g} full-train={validated.train_loss:.6g} fit={validated.fit_seconds:.3f}s "

@@ -18,11 +18,11 @@ fn numeric_batch(rows: usize, cols: usize) -> RecordBatch {
     RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays).unwrap()
 }
 
-fn encoded(batch: &RecordBatch) -> (Encoder, ndarray::Array2<u32>, ndarray::Array2<f32>, Vec<SavedValue>) {
-    let markers = (0..batch.num_columns()).map(|_| SavedValue { kind: 5, value: String::new() }).collect::<Vec<_>>();
-    let (encoder, ranked, _) = Encoder::fit_arrow(batch, &markers, false, vec![], Some(42), &EncoderOptions::default(), StatContext::default()).unwrap();
-    let native = encoder.transform_arrow(batch, &markers).unwrap();
-    (encoder, ranked, native, markers)
+fn encoded(batch: &RecordBatch) -> (Encoder, ndarray::Array2<u32>, ndarray::Array2<f32>) {
+    let markers = vec![SavedValue::Text(String::new()); batch.num_columns()];
+    let (encoder, ranked, _) = Encoder::fit_arrow(batch, &markers, false, Some(vec![]), Some(42), &EncoderOptions::default(), StatContext::default()).unwrap();
+    let native = encoder.transform_arrow(batch).unwrap();
+    (encoder, ranked, native)
 }
 
 fn same_floats(left: &[f32], right: &[f32]) -> bool { left.iter().zip(right).all(|(a, b)| a.to_bits() == b.to_bits()) }
@@ -30,10 +30,10 @@ fn same_floats(left: &[f32], right: &[f32]) -> bool { left.iter().zip(right).all
 #[test]
 fn regression_and_classification_behaviour_story() {
     let batch = numeric_batch(240, 5);
-    let (encoder, x, native, _) = encoded(&batch);
+    let (encoder, x, native) = encoded(&batch);
     let y = Array1::from_iter((0..x.nrows()).map(|row| 4. * native[[row, 0]] - 2. * native[[row, 1]] + native[[row, 4]]));
     let config = Config { n_trees: 24, min_node_size: 8, max_node_samples: 80, seed: Some(42), oob: true, ..Config::default() };
-    let fit = |config: &Config| Forest::fit(x.view(), &encoder, y.view(), config, None).unwrap();
+    let fit = |config: &Config| Forest::fit(x.view(), &encoder, y.view(), config, None, None).unwrap();
     let forest = fit(&config);
     let predictions = forest.predict(native.view()).unwrap();
     let baseline = y.iter().sum::<f32>() / y.len() as f32;
@@ -54,13 +54,13 @@ fn regression_and_classification_behaviour_story() {
 
     let configs = [Config { n_trees: 8, ..config.clone() }, Config { n_trees: 8, min_node_size: 16, ..config.clone() }];
     let standalone = configs.iter().map(|config| fit(config)).collect::<Vec<_>>();
-    let batched = Forest::fit_batch(x.view(), &encoder, y.view(), &configs, None, None).unwrap();
+    let batched = Forest::fit_batch(x.view(), &encoder, y.view(), &configs, None, None, None).unwrap();
     for (standalone, batched) in standalone.iter().zip(&batched) {
         assert!(same_floats(&standalone.predict(native.view()).unwrap(), &batched.predict(native.view()).unwrap()));
         assert_eq!(standalone.oob_counts(), batched.oob_counts());
         assert!(same_floats(standalone.oob_prediction().unwrap(), batched.oob_prediction().unwrap()));
     }
-    let reversed = Forest::fit_batch(x.view(), &encoder, y.view(), &[configs[1].clone(), configs[0].clone()], None, None).unwrap();
+    let reversed = Forest::fit_batch(x.view(), &encoder, y.view(), &[configs[1].clone(), configs[0].clone()], None, None, None).unwrap();
     assert!(same_floats(&batched[0].predict(native.view()).unwrap(), &reversed[1].predict(native.view()).unwrap()));
 
     let classes = Array1::from_iter((0..x.nrows()).map(|row| ((x[[row, 0]] + 2 * x[[row, 1]]) % 3) as u32));
@@ -81,20 +81,23 @@ fn regression_and_classification_behaviour_story() {
     let categorical = RecordBatch::try_new(
         Arc::new(Schema::new(vec![Field::new("category", DataType::Float32, false)])),
         vec![Arc::new(Float32Array::from_iter_values((0..120).map(|row| (row % 4) as f32))) as ArrayRef]).unwrap();
-    let (encoder, categorical_x, native, _) = encoded(&categorical);
+    let (encoder, categorical_x, native) = encoded(&categorical);
     let categorical_y = Array1::from_iter((0..120).map(|row| if row % 4 == 2 { 10. } else { 0. }));
     let config = Config { n_trees: 1, bootstrap_fraction: Some(1.), bootstrap_max: None, max_node_samples: 120, min_node_size: 2,
         max_features: MaxFeatures::Fraction(1.), seed: Some(42), ..Config::default() };
-    let equality = Forest::fit(categorical_x.view(), &encoder, categorical_y.view(), &config, None).unwrap();
+    let equality = Forest::fit(categorical_x.view(), &encoder, categorical_y.view(), &config, None, None).unwrap();
     assert_eq!(equality.predict(native.view()).unwrap(), categorical_y.to_vec());
     assert_eq!(equality.tree_structures(), vec![(3, 2, 1)]);
 
-    assert_eq!(plan_fit(1_000_000, Some(20), None, Some(20_000), false, false, 1).unwrap(), FitPlan { n_trees: 20, rows_per_tree: 20_000, pool_rows: 252_000 });
-    assert_eq!(plan_fit(1_000_000, None, None, Some(40_000), false, false, 1).unwrap().n_trees, 50);
-    assert_eq!(plan_fit(1_000_000, None, None, Some(240_000), false, false, 1).unwrap().n_trees, 32);
-    assert_eq!(plan_fit(10_000, None, None, Some(40_000), false, false, 1).unwrap().n_trees, 64);
+    assert_eq!(
+        plan_fit(1_000_000, Some(20), None, Some(20_000), Some(false), false, 1, false).unwrap(),
+        FitPlan { n_trees: 20, rows_per_tree: 20_000, pool_rows: 252_000, replacement: false }
+    );
+    assert_eq!(plan_fit(1_000_000, None, None, Some(40_000), None, false, 1, false).unwrap().n_trees, 50);
+    assert_eq!(plan_fit(1_000_000, None, None, Some(240_000), None, false, 1, false).unwrap().n_trees, 32);
+    assert_eq!(plan_fit(10_000, None, None, Some(40_000), None, false, 1, false).unwrap().n_trees, 64);
 
-    let (encoder, x, native, _) = encoded(&batch);
+    let (encoder, x, native) = encoded(&batch);
     let mut ml_y = Array2::<u8>::zeros((x.nrows(), 4));
     for row in 0..x.nrows() {
         ml_y[[row, 0]] = u8::from(native[[row, 0]] > 0.5);
@@ -173,7 +176,7 @@ fn regression_and_classification_behaviour_story() {
         .collect();
     let rare_schema = Arc::new(Schema::new(vec![Field::new("x0", DataType::Float32, false), Field::new("x1", DataType::Float32, false)]));
     let rare_batch = RecordBatch::try_new(rare_schema, rare_cols).unwrap();
-    let (rare_enc, rare_x, rare_native, _) = encoded(&rare_batch);
+    let (rare_enc, rare_x, rare_native) = encoded(&rare_batch);
     let mut rare_y = Array2::<u8>::zeros((rare_n, 2));
     for i in 0..12 {
         rare_y[[i * 317, 0]] = 1;
@@ -196,16 +199,16 @@ fn regression_and_classification_behaviour_story() {
     let cut_batch = RecordBatch::try_new(
         Arc::new(Schema::new(vec![Field::new("x0", DataType::Float32, false), Field::new("x1", DataType::Float32, false)])),
         vec![Arc::new(cut_x0) as ArrayRef, Arc::new(cut_x1) as ArrayRef]).unwrap();
-    let (cut_enc, cut_x, cut_native, _) = encoded(&cut_batch);
+    let (cut_enc, cut_x, cut_native) = encoded(&cut_batch);
     let cut_y = Array1::from_iter((0..cut_n).map(|row| 3.0 * cut_native[[row, 0]] - 2.0 * cut_native[[row, 1]]));
     let cut_cfg = Config { n_trees: 16, max_node_samples: 100, seed: Some(42), ..Config::default() };
     for max_cuts in [Some(15), None] {
-        let cut_fit = Forest::fit(cut_x.view(), &cut_enc, cut_y.view(), &Config { max_cuts, ..cut_cfg }, None).unwrap();
+        let cut_fit = Forest::fit(cut_x.view(), &cut_enc, cut_y.view(), &Config { max_cuts, ..cut_cfg }, None, None).unwrap();
         let cut_pred = cut_fit.predict(cut_native.view()).unwrap();
         let cut_mse = cut_pred.iter().zip(&cut_y).map(|(p, t)| (p - t).powi(2)).sum::<f32>() / cut_n as f32;
         assert!(cut_mse < 0.05);
     }
-    assert!(Forest::fit(cut_x.view(), &cut_enc, cut_y.view(), &Config { max_cuts: Some(0), ..cut_cfg }, None).is_err());
+    assert!(Forest::fit(cut_x.view(), &cut_enc, cut_y.view(), &Config { max_cuts: Some(0), ..cut_cfg }, None, None).is_err());
 
     // Default max_features is CappedSqrt(0.9 / 0.6), exact through 180 features and sublinear above.
     assert_eq!(Config::default().max_features, MaxFeatures::CappedSqrt(0.9));
@@ -213,38 +216,42 @@ fn regression_and_classification_behaviour_story() {
     for frac in [0.6_f32, 0.9] { assert!((1..=180).all(|p| MaxFeatures::CappedSqrt(frac).resolve(p) == MaxFeatures::Fraction(frac).resolve(p))); }
     assert_eq!(MaxFeatures::CappedSqrt(0.6).resolve(500), 180);
     assert_eq!(MaxFeatures::CappedSqrt(0.9).resolve(500), 270);
-    assert!(Forest::fit(cut_x.view(), &cut_enc, cut_y.view(), &Config { max_features: MaxFeatures::CappedSqrt(0.0), ..cut_cfg }, None).is_err());
+    assert!(Forest::fit(cut_x.view(), &cut_enc, cut_y.view(), &Config { max_features: MaxFeatures::CappedSqrt(0.0), ..cut_cfg }, None, None).is_err());
 
     // bootstrap_fraction > 1 with replacement=true draws > n_rows (not clamped to n_rows).
-    let (s_enc, s_x, _, _) = encoded(&numeric_batch(12, 2));
+    let (s_enc, s_x, _) = encoded(&numeric_batch(12, 2));
     let s_y = Array1::from_iter((0..12).map(|r| r as f32));
     let over = Forest::fit(
         s_x.view(), &s_enc, s_y.view(),
         &Config { n_trees: 1, min_node_size: 20, bootstrap_fraction: Some(2.0), bootstrap_max: None, replacement: true, seed: Some(42), ..Config::default() },
-        None).unwrap();
+        None, None).unwrap();
     assert!(over.tree_structures()[0].2 > 0);
 
-    // Detrended predict_trees/explain, agreement_sample_rows=0, direct_numeric parity, and bundle/date name clash.
+    // Detrended predict_trees/explain/OOB, agreement_sample_rows=0, transform_arrow parity, and bundle/date name clash.
     let fcol = |v: Vec<Option<f32>>| Arc::new(Float32Array::from(v)) as ArrayRef;
     let ord_schema = Arc::new(Schema::new(["time", "lvl", "const"].map(|n| Field::new(n, DataType::Float32, true)).to_vec()));
     let ord_batch = RecordBatch::try_new(ord_schema.clone(), vec![
         fcol((0..120).map(|r| Some((r / 12) as f32)).collect()), fcol((0..120).map(|r| (r % 10 != 0).then_some((r % 6) as f32)).collect()),
         fcol(vec![Some(1.0); 120]),
     ]).unwrap();
-    let ord_markers = vec![SavedValue { kind: 5, value: String::new() }; 3];
+    let ord_markers = vec![SavedValue::Text(String::new()); 3];
     let ord_y: Vec<f32> = (0..120).map(|r| 3.0 * (r / 12) as f32 + if r % 10 == 0 { 8.0 } else { (r % 6) as f32 }).collect();
     let ord_opts = EncoderOptions { target_statistics: true, min_rows_per_level: 1, min_stat_agreement: 0.8, frequency: true, ..EncoderOptions::default() };
     let (ord_enc, ord_x, trend) = Encoder::fit_arrow(
-        &ord_batch, &ord_markers, false, vec![], Some(42), &ord_opts,
+        &ord_batch, &ord_markers, false, Some(vec![]), Some(42), &ord_opts,
         StatContext { target: Some(StatTarget::Regression(&ord_y)), order_column: Some(0), detrend: true, ..StatContext::default() }).unwrap();
     assert!(ord_enc.columns()[1].encodings().iter().any(|e| matches!(e, Encoding::Statistic(0))));
     let (trend, trend_vals) = trend.unwrap();
-    let resid = Array1::from_iter(ord_y.iter().zip(&trend_vals).map(|(y, t)| y - t));
-    let mut detrended = Forest::fit(ord_x.view(), &ord_enc, resid.view(), &Config { n_trees: 8, seed: Some(42), ..Config::default() }, None).unwrap();
-    detrended.trend = Some(trend);
+    let ord_y_arr = Array1::from_vec(ord_y);
+    let detrended = Forest::fit(
+        ord_x.view(), &ord_enc, ord_y_arr.view(), &Config { n_trees: 8, seed: Some(42), oob: true, ..Config::default() }, None, Some((trend, &trend_vals)))
+    .unwrap();
+    let oob_mse: f32 = detrended.oob_prediction().unwrap().iter().zip(detrended.oob_counts().unwrap()).zip(detrended.oob_indices().unwrap())
+        .filter(|((_, c), _)| **c > 0).map(|((p, _), &r)| (p - ord_y_arr[r]).powi(2)).sum::<f32>() / 120.0;
+    assert!(oob_mse < 5.0);
     let probe =
         RecordBatch::try_new(ord_schema, vec![fcol(vec![Some(25.0), Some(5.0)]), fcol(vec![None, Some(2.0)]), fcol(vec![None, Some(f32::NAN)])]).unwrap();
-    let mut probe_x = ord_enc.transform_arrow(&probe, &ord_markers).unwrap();
+    let mut probe_x = ord_enc.transform_arrow(&probe).unwrap();
     let lvl_col = ord_enc.columns()[0].encodings().len();
     assert!(probe_x[[0, lvl_col]].is_nan() && (probe_x[[0, lvl_col + 2]] - 12.0).abs() < 1e-5);
     probe_x[[1, 0]] = f32::NAN;
@@ -263,6 +270,7 @@ fn regression_and_classification_behaviour_story() {
         fcol((0..40).map(|r| Some(f32::from(u8::from(r % 2 == 0)))).collect()), fcol((0..40).map(|r| Some(f32::from(u8::from(r % 2 == 1)))).collect()),
     ]).unwrap();
     let (clash_enc, _, _) =
-        Encoder::fit_arrow(&clash, &ord_markers, false, vec![(0, "%Y-%m-%d".into())], Some(1), &EncoderOptions::default(), StatContext::default()).unwrap();
+        Encoder::fit_arrow(&clash, &ord_markers, false, Some(vec![(0, "%Y-%m-%d".into())]), Some(1), &EncoderOptions::default(), StatContext::default())
+            .unwrap();
     assert_eq!(clash_enc.bundle_layout()[0].0, "bundle_1");
 }

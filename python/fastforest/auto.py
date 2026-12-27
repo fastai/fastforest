@@ -18,10 +18,10 @@ _MIN_TRACKING_ROWS = 500
 def _seed(value):
     return int(np.random.default_rng().integers(0, 2**63)) if value is None else int(value)
 
-def _loss(task, forest, target, weights):
+def _loss(pool, forest):
     valid = np.asarray(forest.oob_counts) > 0
     if not valid.any(): raise RuntimeError("the forest produced no OOB predictions")
-    return _oob_loss(task, forest, target, valid, weights)
+    return _oob_loss(pool, forest, valid)
 
 def _improvement(baseline, loss): return (baseline-loss)/baseline if baseline else 0.
 
@@ -47,7 +47,7 @@ class _Auto:
             max_features=self.max_features, target_statistics=self.target_statistics)
 
     def get_params(self):
-        params = super().get_params()
+        params = super().get_params() | self._requested
         params.pop("n_trees"),params.pop("oob")
         return params | dict(autogrow=self.autogrow, tree_batch_size=self.tree_batch_size, min_improvement=self.min_improvement,
             keep_last_batch=self.keep_last_batch, max_trees=self.max_trees)
@@ -59,7 +59,7 @@ class _Auto:
         rows = min(len(X), 50_000)
         indices = np.sort(_sample_indices(len(X), rows, self.seed_, 6)) if rows < len(X) else None
         encoder = _TrainingPool(self, *_take_xy(X, y, indices), self.seed_, rows).encoder
-        return any(kind == "stat" for column in encoder.columns for kind,_ in column.encoded)
+        return encoder.has_statistics
 
     def _size_samples(self, X, y, sample_scale):
         for name,value in self._requested.items(): setattr(self, name, value)
@@ -84,17 +84,17 @@ class _Auto:
             max_node_samples=[v for v in node_levels if v > self.max_node_samples],
             max_features=[v for v in _FEATURE_LEVELS if v > feature_base] if isinstance(feature_base, float) else [])
         params = super().get_params()
-        configs = [("defaults", {}, params)]
+        configs = [("defaults", params)]
         if not row_sizing: params = params | {"target_statistics":False}
-        for name,values in levels.items(): configs.extend(_trial(params, name, value) for value in values)
+        probes = [(name,value) for name,values in levels.items() for value in values]
+        configs.extend(_trial(params, *probe) for probe in probes)
         tracking = np.sort(_sample_indices(len(X), tracking_rows, self.seed_, 5))
         rest = np.delete(np.arange(len(X)), tracking)
         report = validate(self, *_take_xy(X, y, rest), *_take_xy(X, y, tracking),
             configs, seed=self.seed_, trees=8, allow_unseen_classes=True, score_train=False)
         baseline = report.results[0].validation_loss
         losses = {name:{} for name in levels}
-        for result in report.results[1:]:
-            (name,value), = result.changes.items()
+        for (name,value),result in zip(probes, report.results[1:]):
             losses[name][value] = result.validation_loss
         stats_losses = losses.pop("target_statistics")
         if stats_candidate:
@@ -117,18 +117,16 @@ class _Auto:
         self.tree_history_ = ()
         return self._fit(X, y, None, self.seed_)
 
-    def _grow(self, fit, target, sample_scale, label_weights):
-        task = "classification" if isinstance(self, FastForestClassifier) else "regression"
+    def _grow(self, fit, pool):
         rng = np.random.default_rng(self.seed_)
-        tracking_rows = min(len(target),40_000*sample_scale)
-        tracking = np.asarray(_sample_indices(len(target), tracking_rows, self.seed_, 4))
+        tracking = np.asarray(_sample_indices(len(pool.target), pool.tracking_rows, self.seed_, 4))
         def fit_batch(): return fit(int(rng.integers(0,2**63)), tracking)
         forest = fit_batch()
-        loss = _loss(task, forest, target, label_weights)
+        loss = _loss(pool, forest)
         self.tree_history_ = [dict(trees=self.tree_batch_size, loss=loss, improvement=None, accepted=True)]
         while loss > 0 and forest.n_trees+self.tree_batch_size<=self.max_trees:
             combined = forest.combined(fit_batch())
-            new_loss = _loss(task, combined, target, label_weights)
+            new_loss = _loss(pool, combined)
             improvement = _improvement(loss, new_loss)
             accepted = improvement>=self.min_improvement
             self.tree_history_.append(dict(trees=combined.n_trees, loss=new_loss, improvement=improvement, accepted=accepted))

@@ -21,9 +21,7 @@ pub(crate) fn validate_label_weights(weights: &[f32], n_labels: usize) -> Result
 
 /// Each leaf's value is its position in `probabilities`, which holds `n_classes` numbers per leaf.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct ClassTree<C = f32> {
-    pub(crate) nodes: Vec<TreeNode<C, u32>>, pub(crate) probabilities: Vec<f32>, pub(crate) leaf_rows: Vec<u32>, pub(crate) n_classes: usize
-}
+pub(crate) struct ClassTree<C = f32> { pub(crate) nodes: Vec<TreeNode<C, u32>>, pub(crate) probabilities: Vec<f32>, pub(crate) n_classes: usize }
 
 impl<C> ClassTree<C> {
     fn add_leaf(&self, leaf: u32, output: &mut [f32]) {
@@ -41,7 +39,7 @@ impl TrainingTree for ClassTree<u32> {
     type Native = ClassTree;
     fn add_prediction(&self, x: TrainingData<'_>, row: usize, output: &mut [f32]) { self.add_leaf(training_leaf(&self.nodes, x, row), output) }
     fn into_native(self, x: TrainingData<'_>) -> ClassTree {
-        ClassTree { nodes: native_nodes(self.nodes, x), probabilities: self.probabilities, leaf_rows: self.leaf_rows, n_classes: self.n_classes }
+        ClassTree { nodes: native_nodes(self.nodes, x), probabilities: self.probabilities, n_classes: self.n_classes }
     }
 }
 
@@ -49,13 +47,11 @@ fn grow_class_tree<T: Tally>(
     x: TrainingData<'_>, rows: &mut [u32], n_classes: usize, mut finder: SplitFinder<'_, T>, rng: &mut StdRng, accumulate: impl Fn(&[u32], &mut [f32])
 ) -> (ClassTree<u32>, Vec<f32>) {
     let mut probabilities = Vec::new();
-    let mut leaf_rows = Vec::new();
     let (nodes, gains) = grow_tree(x, rows, |rows, leaf| {
         let branch = finder.find(rows, rng);
         if branch.is_none() {
             let start = probabilities.len();
-            *leaf = u32::try_from(leaf_rows.len()).expect("tree has too many leaves");
-            leaf_rows.push(u32::try_from(rows.len()).expect("leaf has too many rows"));
+            *leaf = u32::try_from(start / n_classes).expect("tree has too many leaves");
             probabilities.resize(start + n_classes, 0.0);
             accumulate(rows, &mut probabilities[start..]);
             let scale = 1.0 / rows.len() as f32;
@@ -63,7 +59,7 @@ fn grow_class_tree<T: Tally>(
         }
         branch
     });
-    (ClassTree { nodes, probabilities, leaf_rows, n_classes }, gains)
+    (ClassTree { nodes, probabilities, n_classes }, gains)
 }
 
 #[derive(Clone, Debug)]
@@ -87,7 +83,6 @@ impl ClassifierForest {
                 return Err(ForestError::new("saved classifier tree dimensions are invalid"));
             }
             let leaves = tree.probabilities.len() / self.n_classes;
-            if tree.leaf_rows.len() != leaves || tree.leaf_rows.contains(&0) { return Err(ForestError::new("saved classifier leaf row counts are invalid")); }
             if tree.probabilities.iter().any(|value| !value.is_finite()) { return Err(ForestError::new("saved classifier contains a non-finite value")); }
             for node in &tree.nodes {
                 if !node.cut_val.is_finite() || node.is_leaf() && node.value as usize >= leaves
