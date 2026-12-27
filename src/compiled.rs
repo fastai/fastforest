@@ -4,11 +4,12 @@ use std::process::Command;
 
 use tempfile::{NamedTempFile, tempdir};
 
-use crate::{ForestError, SavedModel};
+use crate::{ForestError, ModelRef};
 
 fn escaped_path(path: &Path) -> String { format!("{:?}", path.to_string_lossy()) }
 
-pub fn compile_model(model: &SavedModel, output: impl AsRef<Path>) -> Result<(), ForestError> {
+pub fn compile_model<'a>(model: impl Into<ModelRef<'a>>, output: impl AsRef<Path>) -> Result<(), ForestError> {
+    let model = model.into();
     model.validate()?;
     let directory = tempdir().map_err(|error| ForestError::new(format!("could not create build directory: {error}")))?;
     let model_path = directory.path().join("model.ffm");

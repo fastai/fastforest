@@ -5,7 +5,7 @@ from pathlib import Path
 from fastcore.parallel import parallel_async
 from fastcore.script import call_parse,is_cli
 
-from fastforest.datasets import _task_names,beyond_manifest,valid_parquet
+from fastforest.datasets import _select_tasks,beyond_manifest,valid_parquet
 
 os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
 
@@ -44,16 +44,14 @@ def main(
     metadata_csv:str="meta/meta_benchmark/beyondarena_metadata.csv", # Cached upstream task metadata
     data_home:str=".data/meta_benchmark", # Download cache
     task_type:str=None, # Optional random, grouped, or temporal selection
-    task_names:str=None, # Optional comma-separated dataset names
+    task_names:str=None, # Optional comma-separated dataset names or IDs
     workers:int=4, # Concurrent container downloads
     timeout:int=300, # Maximum seconds per container
 ):
     "Download and verify BeyondArena dataset payloads independently of benchmarking."
     tasks = beyond_manifest(metadata_csv, include_text=True)
     if task_type is not None: tasks = tasks[tasks.task_type == task_type]
-    if task_names: tasks = tasks[tasks.dataset_name.isin(_task_names(task_names))]
+    tasks = _select_tasks(tasks, task_names)
     result = asyncio.run(download_tasks(tasks.to_dict("records"), data_home, workers, timeout))
     if is_cli(): print(result)
     else: return result
-
-if __name__ == "__main__": main()

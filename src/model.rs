@@ -1,4 +1,6 @@
+use std::cmp::Ordering;
 use std::fs::File;
+use std::hash::{Hash, Hasher};
 use std::io::{Read, Write};
 use std::path::Path;
 
@@ -9,307 +11,162 @@ use crate::forest::Tree;
 use crate::tree::{EQUALITY_BIT, FEATURE_MASK, MISSING_RIGHT_BIT, TreeNode};
 use crate::{ClassifierForest, Encoder, Forest, ForestError, Trend};
 
-const MAGIC: &[u8; 8] = b"FFM\0\x0b\0\0\0";
+const MAGIC: &[u8; 8] = b"FFM\0\x0c\0\0\0";
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub struct SavedValue { pub kind: u8, pub value: String }
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum SavedValue { Null, Bool(bool), Int(i64), Float(f64), Text(String) }
+
+#[derive(PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum SavedKey<'a> { Null, Bool(bool), Int(i64), Float(u64), Text(&'a str) }
 
 impl SavedValue {
-    pub fn validate(&self) -> Result<(), ForestError> {
-        if self.kind > 5 { return Err(ForestError::new("saved model contains an unknown scalar type")); }
-        match self.kind {
-            2 if self.value != "0" && self.value != "1" => Err(ForestError::new("saved model contains an invalid boolean")),
-            3 => self.value.parse::<i64>().map(|_| ()).map_err(|_| ForestError::new("saved model contains an invalid integer")),
-            4 => self.value.parse::<f64>().map(|_| ()).map_err(|_| ForestError::new("saved model contains an invalid float")), _ => Ok(())
+    fn key(&self) -> SavedKey<'_> {
+        match self {
+            Self::Null => SavedKey::Null,
+            Self::Bool(v) => SavedKey::Bool(*v),
+            Self::Int(v) => SavedKey::Int(*v),
+            Self::Float(v) if v.is_nan() => SavedKey::Float(u64::MAX),
+            Self::Float(v) => {
+                let b = (if *v == 0.0 { 0.0 } else { *v }).to_bits();
+                SavedKey::Float(b ^ if b >> 63 != 0 { u64::MAX } else { 1 << 63 })
+            }
+            Self::Text(v) => SavedKey::Text(v),
         }
     }
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct ModelMetadata { pub markers: Vec<SavedValue>, pub date_columns: Vec<(usize, String)>, pub parameters: Vec<(String, SavedValue)> }
+impl Ord for SavedValue { fn cmp(&self, other: &Self) -> Ordering { self.key().cmp(&other.key()) } }
+impl PartialOrd for SavedValue { fn partial_cmp(&self, other: &Self) -> Option<Ordering> { Some(self.cmp(other)) } }
+impl PartialEq for SavedValue { fn eq(&self, other: &Self) -> bool { self.key() == other.key() } }
+impl Eq for SavedValue {}
+impl Hash for SavedValue { fn hash<H: Hasher>(&self, state: &mut H) { self.key().hash(state) } }
 
 #[derive(Clone, Debug)]
 pub enum SavedModel {
-    Regression { encoder: Encoder, forest: Forest, metadata: ModelMetadata },
-    Classification { encoder: Encoder, forest: ClassifierForest, metadata: ModelMetadata, classes: Vec<SavedValue> },
+    Regression { encoder: Encoder, forest: Forest, parameters: Vec<(String, SavedValue)> },
+    Classification { encoder: Encoder, forest: ClassifierForest, parameters: Vec<(String, SavedValue)>, classes: Vec<SavedValue> },
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum ModelRef<'a> {
+    Regression { encoder: &'a Encoder, forest: &'a Forest, parameters: &'a [(String, SavedValue)] },
+    Classification { encoder: &'a Encoder, forest: &'a ClassifierForest, parameters: &'a [(String, SavedValue)], classes: &'a [SavedValue] },
+}
+
+impl<'a> From<&'a SavedModel> for ModelRef<'a> { fn from(model: &'a SavedModel) -> Self { model.as_ref() } }
+
+#[derive(Serialize, Deserialize)]
+struct SavedTrees { tags: Vec<u8>, feats: Vec<u32>, cuts: Vec<f32> }
+
+#[derive(Serialize, Deserialize)]
+enum SavedPayload<C = Vec<SavedValue>> {
+    Regression { trend: Option<Trend>, values: Vec<f32> }, Classification { multilabel: bool, classes: C, gaps: Vec<u64>, values: Vec<f32> }
 }
 
 #[derive(Serialize, Deserialize)]
-enum SavedTask { Regression { trend: Option<Trend> }, Classification { n_classes: usize, multilabel: bool, classes: Vec<SavedValue> } }
-
-#[derive(Serialize, Deserialize)]
-struct Header { writer_version: String, encoder: Encoder, metadata: ModelMetadata, n_trees: usize, feature_importances: Vec<f32>, task: SavedTask }
-
-#[derive(Default)]
-struct Bits(Vec<u8>, usize);
-
-impl Bits {
-    fn push(&mut self, v: bool) {
-        if self.1 & 7 == 0 { self.0.push(0); }
-        if v { *self.0.last_mut().unwrap() |= 1 << (self.1 & 7); }
-        self.1 += 1;
-    }
+struct SavedFile<W = String, E = Encoder, P = Vec<(String, SavedValue)>, I = Vec<f32>, C = Vec<SavedValue>> {
+    #[allow(dead_code)] writer_version: W, encoder: E, parameters: P, n_trees: usize, feature_importances: I, trees: SavedTrees, payload: SavedPayload<C>
 }
 
-fn bit_at(bytes: &[u8], i: usize) -> bool { (bytes[i >> 3] >> (i & 7)) & 1 != 0 }
-fn feat_width(n_features: usize) -> usize { if n_features <= 256 { 1 } else if n_features <= 65_536 { 2 } else { 4 } }
-fn write_count(out: &mut Vec<u8>, n: u32) {
-    let v = n - 1;
-    if v < 255 { out.push(v as u8); } else {
-        out.push(255);
-        out.extend_from_slice(&v.to_le_bytes());
-    }
-}
+fn malformed() -> ForestError { ForestError::new("truncated or malformed FastForest model") }
 
-struct Reader<'a>(&'a [u8]);
-
-impl<'a> Reader<'a> {
-    fn err() -> ForestError { ForestError::new("truncated or malformed FastForest model") }
-    fn take(&mut self, n: usize) -> Result<&'a [u8], ForestError> {
-        let (head, tail) = self.0.split_at_checked(n).ok_or_else(Self::err)?;
-        self.0 = tail;
-        Ok(head)
-    }
-    fn count(&mut self) -> Result<u32, ForestError> {
-        let v = match self.take(1)?[0] { 255 => u32::from_le_bytes(self.take(4)?.try_into().unwrap()), b => u32::from(b) };
-        v.checked_add(1).ok_or_else(Self::err)
-    }
-}
-
-fn encode_trees<'a, P: Copy + 'a>(
-    trees: impl IntoIterator<Item = &'a [TreeNode<f32, P>]>, n_features: usize, out: &mut Vec<u8>, mut on_node: impl FnMut(&TreeNode<f32, P>)) {
-    let (mut is_leaf, mut eq, mut mr) = (Bits::default(), Bits::default(), Bits::default());
-    let (mut feats, mut cuts, mut work, width) = (Vec::new(), Vec::new(), Vec::new(), feat_width(n_features));
-    for nodes in trees {
+fn encode_trees<'a, P: Copy + 'a>(trees: impl IntoIterator<Item = &'a [TreeNode<f32, P>]>, mut on_node: impl FnMut(usize, &TreeNode<f32, P>)) -> SavedTrees {
+    let (mut tags, mut feats, mut cuts, mut work) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for (tree_idx, nodes) in trees.into_iter().enumerate() {
         work.push(0usize);
         while let Some(idx) = work.pop() {
             let node = &nodes[idx];
-            on_node(node);
-            is_leaf.push(node.is_leaf());
-            if !node.is_leaf() {
-                feats.extend_from_slice(&(node.feature() as u32).to_le_bytes()[..width]);
-                eq.push(node.equality());
-                mr.push(node.missing_right());
-                cuts.extend_from_slice(&node.cut_val.to_le_bytes());
-                work.extend([node.child as usize + 1, node.child as usize]);
-            }
+            on_node(tree_idx, node);
+            if node.is_leaf() { tags.push(0); continue; }
+            tags.push(1 | u8::from(node.equality()) << 1 | u8::from(node.missing_right()) << 2);
+            feats.push(node.feature() as u32);
+            cuts.push(node.cut_val);
+            work.extend([node.child as usize + 1, node.child as usize]);
         }
     }
-    for part in [&is_leaf.0, &feats, &eq.0, &mr.0, &cuts] { out.extend_from_slice(part); }
+    SavedTrees { tags, feats, cuts }
 }
 
 fn decode_trees<P: Default>(
-    r: &mut Reader<'_>, n_trees: usize, n_features: usize, mut on_node: impl FnMut(&mut P, bool, u32, &mut Reader<'_>) -> Result<(), ForestError>
+    saved: SavedTrees, n_trees: usize, n_features: usize, mut on_node: impl FnMut(bool, u32) -> Result<P, ForestError>
 ) -> Result<Vec<Vec<TreeNode<f32, P>>>, ForestError> {
     if n_trees == 0 { return Err(ForestError::new("saved forest contains no trees")); }
-    let (max_bits, mut bit_pos, mut total_internal) = (r.0.len().saturating_mul(8), 0usize, 0usize);
-    let (mut trees, mut work) = (Vec::with_capacity(n_trees.min(r.0.len())), Vec::new());
+    let (mut tags, mut feats, mut cuts) = (saved.tags.into_iter(), saved.feats.into_iter(), saved.cuts.into_iter());
+    let (mut trees, mut work) = (Vec::with_capacity(n_trees.min(tags.len())), Vec::new());
     for _ in 0..n_trees {
-        let mut nodes = vec![TreeNode::new()];
+        let (mut nodes, mut leaf_idx) = (vec![TreeNode::new()], 0u32);
         work.push(0usize);
         while let Some(idx) = work.pop() {
-            if bit_pos >= max_bits { return Err(Reader::err()); }
-            let leaf = bit_at(r.0, bit_pos);
-            bit_pos += 1;
-            if !leaf {
-                let left = u32::try_from(nodes.len()).map_err(|_| Reader::err())?;
-                (nodes[idx].child, nodes[idx].cut_col) = (left, 0);
+            let tag = tags.next().ok_or_else(malformed)?;
+            if tag == 0 {
+                nodes[idx].value = on_node(true, leaf_idx)?;
+                leaf_idx += 1;
+            } else if tag & 1 != 0 && tag <= 7 {
+                let feat = feats.next().ok_or_else(malformed)?;
+                let cut_val = cuts.next().ok_or_else(malformed)?;
+                if feat as usize >= n_features || feat >= FEATURE_MASK { return Err(malformed()); }
+                let left = u32::try_from(nodes.len()).map_err(|_| malformed())?;
+                let flags = (if tag & 2 != 0 { EQUALITY_BIT } else { 0 }) | (if tag & 4 != 0 { MISSING_RIGHT_BIT } else { 0 });
+                nodes[idx] = TreeNode { cut_val, value: on_node(false, 0)?, child: left, cut_col: feat | flags };
                 nodes.extend([TreeNode::new(), TreeNode::new()]);
                 work.extend([left as usize + 1, left as usize]);
-                total_internal += 1;
-            }
+            } else { return Err(malformed()); }
         }
         trees.push(nodes);
     }
-    r.take(bit_pos.div_ceil(8))?;
-    let width = feat_width(n_features);
-    let feats = r.take(total_internal.checked_mul(width).ok_or_else(Reader::err)?)?;
-    let (eq, mr) = (r.take(total_internal.div_ceil(8))?, r.take(total_internal.div_ceil(8))?);
-    let cuts = r.take(total_internal.checked_mul(4).ok_or_else(Reader::err)?)?;
-    let mut k = 0usize;
-    for nodes in &mut trees {
-        let mut leaf_idx = 0u32;
-        work.push(0usize);
-        while let Some(idx) = work.pop() {
-            let node = &mut nodes[idx];
-            let leaf = node.is_leaf();
-            on_node(&mut node.value, leaf, leaf_idx, r)?;
-            if leaf { leaf_idx += 1; continue; }
-            let mut raw = [0u8; 4];
-            raw[..width].copy_from_slice(&feats[k * width..(k + 1) * width]);
-            let feat = u32::from_le_bytes(raw);
-            if feat as usize >= n_features || feat >= FEATURE_MASK { return Err(Reader::err()); }
-            let flags = (if bit_at(eq, k) { EQUALITY_BIT } else { 0 }) | (if bit_at(mr, k) { MISSING_RIGHT_BIT } else { 0 });
-            node.cut_col = feat | flags;
-            node.cut_val = f32::from_le_bytes(cuts[4 * k..4 * k + 4].try_into().unwrap());
-            work.extend([node.child as usize + 1, node.child as usize]);
-            k += 1;
-        }
-    }
+    if tags.next().is_some() || feats.next().is_some() || cuts.next().is_some() { return Err(malformed()); }
     Ok(trees)
 }
 
-fn encode_class_leaves(trees: &[ClassTree], n_classes: usize, multilabel: bool, out: &mut Vec<u8>) {
-    let total_leaves: usize = trees.iter().map(|t| t.leaf_rows.len()).sum();
-    for &n in trees.iter().flat_map(|t| &t.leaf_rows) { write_count(out, n); }
-    let stored_cols = if multilabel { n_classes } else { n_classes - 1 };
-    let mut nz_mask = vec![0u8; total_leaves.saturating_mul(stored_cols).div_ceil(8)];
-    let mut nz_vals = vec![Vec::new(); stored_cols];
-    for (g, (p, &n)) in trees.iter().flat_map(|t| t.probabilities.chunks_exact(n_classes).zip(&t.leaf_rows)).enumerate() {
-        let nf = n as f64;
-        for (col, vals) in nz_vals.iter_mut().enumerate() {
-            let val = p[col];
-            if val == 0.0 { continue; }
-            let k = (val as f64 * nf).round().clamp(0.0, nf) as u32;
-            if k == 0 { continue; }
-            let bit = col * total_leaves + g;
-            nz_mask[bit >> 3] |= 1 << (bit & 7);
-            write_count(vals, k);
-        }
-    }
-    out.extend_from_slice(&nz_mask);
-    for vals in nz_vals { out.extend_from_slice(&vals); }
-}
-
-fn decode_tree_col(tree: &mut ClassTree, col: usize, nz_mask: &[u8], bit_idx: &mut usize, rem: &mut [u32], r: &mut Reader<'_>) -> Result<(), ForestError> {
-    let (mut l, n_leaves, n_classes) = (0usize, tree.leaf_rows.len(), tree.n_classes);
-    while l < n_leaves {
-        if *bit_idx & 7 == 0 && l + 8 <= n_leaves && nz_mask[*bit_idx >> 3] == 0 { (l, *bit_idx) = (l + 8, *bit_idx + 8); continue; }
-        if bit_at(nz_mask, *bit_idx) {
-            let (n, k) = (tree.leaf_rows[l], r.count()?);
-            if k > n { return Err(Reader::err()); }
-            tree.probabilities[l * n_classes + col] = k as f32 * (1.0 / n as f32);
-            if let Some(left) = rem.get_mut(l) { *left = left.checked_sub(k).ok_or_else(Reader::err)?; }
-        }
-        (l, *bit_idx) = (l + 1, *bit_idx + 1);
-    }
-    Ok(())
-}
-
-fn decode_class_trees(r: &mut Reader<'_>, nodes_list: Vec<Vec<TreeNode<f32, u32>>>, n_classes: usize, multilabel: bool) -> Result<Vec<ClassTree>, ForestError> {
-    if n_classes < if multilabel { 1 } else { 2 } { return Err(ForestError::new("saved classifier dimensions are invalid")); }
-    let stored_cols = if multilabel { n_classes } else { n_classes - 1 };
-    let total_leaves: usize = nodes_list.iter().map(|n| n.len().div_ceil(2)).sum();
-    let mask_len = total_leaves.checked_mul(stored_cols).ok_or_else(Reader::err)?.div_ceil(8);
-    if mask_len > r.0.len() { return Err(Reader::err()); }
-    let mut trees: Vec<_> = nodes_list.into_iter().map(|nodes| {
-        let n_leaves = nodes.len().div_ceil(2);
-        let leaf_rows: Vec<u32> = (0..n_leaves).map(|_| r.count()).collect::<Result<_, _>>()?;
-        let probabilities = vec![0.0_f32; n_leaves.checked_mul(n_classes).ok_or_else(Reader::err)?];
-        Ok(ClassTree { nodes, probabilities, leaf_rows, n_classes })
-    }).collect::<Result<_, ForestError>>()?;
-    let nz_mask = r.take(mask_len)?;
-    let mut rem: Vec<u32> = if multilabel { Vec::new() } else { trees.iter().flat_map(|t| t.leaf_rows.iter().copied()).collect() };
-    let mut bit_idx = 0usize;
-    for col in 0..stored_cols {
-        let mut offset = 0usize;
-        for tree in &mut trees {
-            let slice = if multilabel { &mut [][..] } else { &mut rem[offset..offset + tree.leaf_rows.len()] };
-            decode_tree_col(tree, col, nz_mask, &mut bit_idx, slice, r)?;
-            offset += tree.leaf_rows.len();
-        }
-    }
-    for ((p, &n), left) in trees.iter_mut().flat_map(|t| t.probabilities.chunks_exact_mut(n_classes).zip(&t.leaf_rows)).zip(rem) {
-        p[n_classes - 1] = left as f32 * (1.0 / n as f32);
-    }
-    Ok(trees)
-}
-
-impl SavedModel {
-    pub fn regression(encoder: Encoder, forest: Forest, metadata: ModelMetadata) -> Self { Self::Regression { encoder, forest, metadata } }
-
-    pub fn classification(encoder: Encoder, forest: ClassifierForest, metadata: ModelMetadata, classes: Vec<SavedValue>) -> Self {
-        Self::Classification { encoder, forest, metadata, classes }
-    }
-
+impl<'a> ModelRef<'a> {
     pub fn validate(&self) -> Result<(), ForestError> {
-        let (encoder, metadata) = match self {
-            Self::Regression { encoder, forest, metadata } => {
-                encoder.validate_loaded()?;
-                forest.validate_loaded(encoder.n_features())?;
-                (encoder, metadata)
-            }
-            Self::Classification { encoder, forest, metadata, classes } => {
+        match self {
+            Self::Regression { encoder, forest, .. } => { encoder.validate_loaded()?; forest.validate_loaded(encoder.n_features()) }
+            Self::Classification { encoder, forest, classes, .. } => {
                 encoder.validate_loaded()?;
                 forest.validate_loaded(encoder.n_features())?;
                 if classes.len() != forest.n_classes() { return Err(ForestError::new("saved classifier class dimensions are inconsistent")); }
-                classes.iter().try_for_each(SavedValue::validate)?;
-                (encoder, metadata)
+                Ok(())
             }
-        };
-        if metadata.markers.len() != encoder.input_names().len() { return Err(ForestError::new("saved missing-value metadata has the wrong length")); }
-        metadata.markers.iter().try_for_each(SavedValue::validate)
+        }
     }
 
     pub fn to_bytes(&self) -> Result<Vec<u8>, ForestError> {
         self.validate()?;
-        let n_features = self.encoder().n_features();
-        let (n_trees, feature_importances, task) = match self {
-            Self::Regression { forest, .. } => (forest.n_trees(), forest.feature_importances().to_vec(), SavedTask::Regression { trend: forest.trend }),
-            Self::Classification { forest, classes, .. } => (forest.n_trees(), forest.feature_importances().to_vec(),
-                SavedTask::Classification { n_classes: forest.n_classes(), multilabel: forest.is_multilabel(), classes: classes.clone() })
-        };
-        let header = Header { writer_version: env!("CARGO_PKG_VERSION").to_owned(), encoder: self.encoder().clone(), metadata: self.metadata().clone(), n_trees,
-            feature_importances, task };
-        let mut raw = bincode::serde::encode_to_vec(&header, bincode::config::standard())
-            .map_err(|error| ForestError::new(format!("could not encode model: {error}")))?;
-        match self {
+        let (n_trees, feature_importances, trees, payload) = match self {
             Self::Regression { forest, .. } => {
                 let mut values = Vec::new();
-                encode_trees(forest.trees().iter().map(|t| t.nodes.as_slice()), n_features, &mut raw, |n| values.extend_from_slice(&n.value.to_le_bytes()));
-                raw.extend_from_slice(&values);
+                let trees = encode_trees(forest.trees().iter().map(|t| t.nodes.as_slice()), |_, n| values.push(n.value));
+                (forest.n_trees(), forest.feature_importances(), trees, SavedPayload::Regression { trend: forest.trend, values })
             }
-            Self::Classification { forest, .. } => {
-                let trees = forest.trees();
-                encode_trees(trees.iter().map(|t| t.nodes.as_slice()), n_features, &mut raw, |_| {});
-                encode_class_leaves(trees, forest.n_classes(), forest.is_multilabel(), &mut raw);
+            Self::Classification { forest, classes, .. } => {
+                let (src, n_classes) = (forest.trees(), forest.n_classes());
+                let (mut gaps, mut values, mut gap) = (Vec::new(), Vec::new(), 0u64);
+                let trees = encode_trees(src.iter().map(|t| t.nodes.as_slice()), |ti, n| {
+                    if !n.is_leaf() { return; }
+                    let start = n.value as usize * n_classes;
+                    for &p in &src[ti].probabilities[start..start + n_classes] {
+                        if p != 0.0 {
+                            gaps.push(gap);
+                            values.push(p);
+                            gap = 0;
+                        } else { gap += 1; }
+                    }
+                });
+                let payload = SavedPayload::Classification { multilabel: forest.is_multilabel(), classes: *classes, gaps, values };
+                (forest.n_trees(), forest.feature_importances(), trees, payload)
             }
-        }
+        };
+        let file = SavedFile { writer_version: env!("CARGO_PKG_VERSION"), encoder: self.encoder(), parameters: self.parameters(), n_trees, feature_importances,
+            trees, payload };
+        let raw =
+            bincode::serde::encode_to_vec(&file, bincode::config::standard()).map_err(|error| ForestError::new(format!("could not encode model: {error}")))?;
         let compressed = fbz::compress(&raw, fbz::EncodeFormat::Bzip2, fbz::EncodeOptions { level: Some(1), ..fbz::EncodeOptions::default() })
             .map_err(|error| ForestError::new(format!("could not compress model: {error}")))?;
         let mut bytes = Vec::with_capacity(MAGIC.len() + compressed.len());
         bytes.extend_from_slice(MAGIC);
         bytes.extend_from_slice(&compressed);
         Ok(bytes)
-    }
-
-    pub fn from_bytes(bytes: &[u8]) -> Result<Self, ForestError> {
-        if !bytes.starts_with(MAGIC) { return Err(ForestError::new("unsupported or malformed FastForest model")); }
-        let raw = fbz::decompress(&bytes[MAGIC.len()..], fbz::DecodeOptions::default())
-            .map_err(|error| ForestError::new(format!("could not decompress model: {error}")))?;
-        let (header, used): (Header, usize) = bincode::serde::decode_from_slice(&raw, bincode::config::standard())
-            .map_err(|error| ForestError::new(format!("could not decode model: {error}")))?;
-        let (n_features, mut reader) = (header.encoder.n_features(), Reader(&raw[used..]));
-        let model = match header.task {
-            SavedTask::Regression { trend } => {
-                let trees = decode_trees::<f32>(&mut reader, header.n_trees, n_features, |v, _, _, r| {
-                    *v = f32::from_le_bytes(r.take(4)?.try_into().unwrap());
-                    Ok(())
-                })?;
-                let forest = Forest::from_loaded(trees.into_iter().map(|nodes| Tree { nodes }).collect(), n_features, header.feature_importances, trend);
-                Self::Regression { encoder: header.encoder, forest, metadata: header.metadata }
-            }
-            SavedTask::Classification { n_classes, multilabel, classes } => {
-                let nodes_list = decode_trees::<u32>(&mut reader, header.n_trees, n_features, |v, leaf, idx, _| {
-                    if leaf { *v = idx; }
-                    Ok(())
-                })?;
-                let trees = decode_class_trees(&mut reader, nodes_list, n_classes, multilabel)?;
-                let forest = ClassifierForest::from_loaded(trees, n_features, n_classes, multilabel, header.feature_importances);
-                Self::Classification { encoder: header.encoder, forest, metadata: header.metadata, classes }
-            }
-        };
-        if !reader.0.is_empty() { return Err(ForestError::new("saved model contains trailing data")); }
-        model.validate()?;
-        Ok(model)
-    }
-
-    pub fn load(path: impl AsRef<Path>) -> Result<Self, ForestError> {
-        let path = path.as_ref();
-        let mut file = File::open(path).map_err(|error| ForestError::new(format!("could not open {:?}: {error}", path)))?;
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes).map_err(|error| ForestError::new(format!("could not read {:?}: {error}", path)))?;
-        Self::from_bytes(&bytes)
     }
 
     pub fn save(&self, path: impl AsRef<Path>) -> Result<(), ForestError> {
@@ -328,7 +185,86 @@ impl SavedModel {
         Ok(())
     }
 
-    pub fn encoder(&self) -> &Encoder { match self { Self::Regression { encoder, .. } | Self::Classification { encoder, .. } => encoder } }
+    pub fn encoder(&self) -> &'a Encoder { match self { Self::Regression { encoder, .. } | Self::Classification { encoder, .. } => encoder } }
 
-    pub fn metadata(&self) -> &ModelMetadata { match self { Self::Regression { metadata, .. } | Self::Classification { metadata, .. } => metadata } }
+    pub fn parameters(&self) -> &'a [(String, SavedValue)] {
+        match self { Self::Regression { parameters, .. } | Self::Classification { parameters, .. } => parameters }
+    }
+}
+
+impl SavedModel {
+    pub fn regression(encoder: Encoder, forest: Forest, parameters: Vec<(String, SavedValue)>) -> Self { Self::Regression { encoder, forest, parameters } }
+
+    pub fn classification(encoder: Encoder, forest: ClassifierForest, parameters: Vec<(String, SavedValue)>, classes: Vec<SavedValue>) -> Self {
+        Self::Classification { encoder, forest, parameters, classes }
+    }
+
+    pub fn as_ref(&self) -> ModelRef<'_> {
+        match self {
+            Self::Regression { encoder, forest, parameters } => ModelRef::Regression { encoder, forest, parameters },
+            Self::Classification { encoder, forest, parameters, classes } => ModelRef::Classification { encoder, forest, parameters, classes },
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), ForestError> { self.as_ref().validate() }
+
+    pub fn to_bytes(&self) -> Result<Vec<u8>, ForestError> { self.as_ref().to_bytes() }
+
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, ForestError> {
+        if !bytes.starts_with(MAGIC) { return Err(ForestError::new("unsupported or malformed FastForest model")); }
+        let raw = fbz::decompress(&bytes[MAGIC.len()..], fbz::DecodeOptions::default())
+            .map_err(|error| ForestError::new(format!("could not decompress model: {error}")))?;
+        let (file, used): (SavedFile, usize) = bincode::serde::decode_from_slice(&raw, bincode::config::standard())
+            .map_err(|error| ForestError::new(format!("could not decode model: {error}")))?;
+        if used != raw.len() { return Err(ForestError::new("saved model contains trailing data")); }
+        let n_features = file.encoder.n_features();
+        let model = match file.payload {
+            SavedPayload::Regression { trend, values } => {
+                let mut vals = values.into_iter();
+                let trees = decode_trees::<f32>(file.trees, file.n_trees, n_features, |_, _| vals.next().ok_or_else(malformed))?;
+                if vals.next().is_some() { return Err(malformed()); }
+                let forest = Forest::from_loaded(trees.into_iter().map(|nodes| Tree { nodes }).collect(), n_features, file.feature_importances, trend);
+                Self::Regression { encoder: file.encoder, forest, parameters: file.parameters }
+            }
+            SavedPayload::Classification { multilabel, classes, gaps, values } => {
+                let n_classes = classes.len();
+                if n_classes < if multilabel { 1 } else { 2 } { return Err(ForestError::new("saved classifier dimensions are invalid")); }
+                if gaps.len() != values.len() { return Err(malformed()); }
+                let nodes_list = decode_trees::<u32>(file.trees, file.n_trees, n_features, |leaf, idx| Ok(if leaf { idx } else { 0 }))?;
+                let mut trees: Vec<_> = nodes_list.into_iter().map(|nodes| {
+                    let len = nodes.len().div_ceil(2).checked_mul(n_classes).ok_or_else(malformed)?;
+                    Ok(ClassTree { nodes, probabilities: vec![0.0_f32; len], n_classes })
+                }).collect::<Result<_, ForestError>>()?;
+                let (mut t, mut off) = (0usize, 0usize);
+                for (gap, val) in gaps.into_iter().zip(values) {
+                    off = usize::try_from(gap).ok().and_then(|g| off.checked_add(g)).ok_or_else(malformed)?;
+                    while t < trees.len() && off >= trees[t].probabilities.len() {
+                        off -= trees[t].probabilities.len();
+                        t += 1;
+                    }
+                    if t >= trees.len() { return Err(malformed()); }
+                    trees[t].probabilities[off] = val;
+                    off += 1;
+                }
+                let forest = ClassifierForest::from_loaded(trees, n_features, n_classes, multilabel, file.feature_importances);
+                Self::Classification { encoder: file.encoder, forest, parameters: file.parameters, classes }
+            }
+        };
+        model.validate()?;
+        Ok(model)
+    }
+
+    pub fn load(path: impl AsRef<Path>) -> Result<Self, ForestError> {
+        let path = path.as_ref();
+        let mut file = File::open(path).map_err(|error| ForestError::new(format!("could not open {:?}: {error}", path)))?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).map_err(|error| ForestError::new(format!("could not read {:?}: {error}", path)))?;
+        Self::from_bytes(&bytes)
+    }
+
+    pub fn save(&self, path: impl AsRef<Path>) -> Result<(), ForestError> { self.as_ref().save(path) }
+
+    pub fn encoder(&self) -> &Encoder { self.as_ref().encoder() }
+
+    pub fn parameters(&self) -> &[(String, SavedValue)] { self.as_ref().parameters() }
 }

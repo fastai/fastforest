@@ -92,7 +92,10 @@ def beyond_manifest(path, include_text=False):
     tasks["collection"] = "beyondarena"
     return tasks
 
-def _task_names(spec): return {name for name in map(str.strip, spec.split(",")) if name}
+def _select_tasks(tasks, spec):
+    if not spec: return tasks
+    names = {name for name in map(str.strip, spec.split(",")) if name}
+    return tasks[tasks.dataset_name.isin(names) | tasks.dataset.isin(names)]
 
 def _zip_member(archive, suffix):
     "Find a zip member by its case-insensitive filename suffix."
@@ -301,21 +304,16 @@ def split_indices(
         if max_rows < 2: raise ValueError("max_rows must be at least 2")
         idx,_ = train_test_split(idx, train_size=max_rows, random_state=seed, stratify=y)
         if y is not None: y = np.asarray(y)[idx]
-        if dataset in _orders: X = X.iloc[idx]
-    if dataset == Dataset.walmart:
-        dates = pd.to_datetime(X.Date)
-        cutoff = np.sort(dates.unique())[-12]
-        return idx[dates < cutoff],idx[dates >= cutoff],"final 12 weeks"
-    if dataset == Dataset.rossmann:
-        dates = pd.to_datetime(X.Date)
-        cutoff = dates.max()-pd.Timedelta(weeks=6)
-        return idx[dates < cutoff],idx[dates >= cutoff],"final 6 weeks"
-    if dataset == Dataset.ashrae:
-        test = np.asarray(X.timestamp >= "2016-12-01 00:00:00")
-        return idx[~test],idx[test],"December 2016"
-    if dataset == Dataset.sf_police:
-        dates = pd.to_datetime(X.Dates)
-        cutoff = dates.quantile(.9)
-        return idx[dates < cutoff],idx[dates >= cutoff],"final 10%"
+    if column := order_column(dataset):
+        dates = X[column]
+        if len(idx) < n: dates = dates.iloc[idx]
+        if dataset == Dataset.ashrae:
+            test = np.asarray(dates >= "2016-12-01 00:00:00")
+            return idx[~test],idx[test],"December 2016"
+        dates = pd.to_datetime(dates)
+        if dataset == Dataset.walmart: cutoff,split = np.sort(dates.unique())[-12],"final 12 weeks"
+        elif dataset == Dataset.rossmann: cutoff,split = dates.max()-pd.Timedelta(weeks=6),"final 6 weeks"
+        else: cutoff,split = dates.quantile(.9),"final 10%"
+        return idx[dates < cutoff],idx[dates >= cutoff],split
     train,test = train_test_split(idx, test_size=.2, random_state=seed if split_seed is None else split_seed, stratify=y)
     return train,test,"one 80/20 split"

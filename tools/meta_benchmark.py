@@ -5,9 +5,8 @@ from pathlib import Path
 import numpy as np,pandas as pd
 from fastcore.script import call_parse
 
-from fastforest import FastForest,FastForestClassifier
-from fastforest.bench import _call_timed
-from fastforest.datasets import _read_amlb,_task_names,amlb_slug,beyond_manifest,valid_parquet
+from fastforest.bench import _call_timed,_make_forest
+from fastforest.datasets import _read_amlb,_select_tasks,amlb_slug,beyond_manifest,valid_parquet
 from fastforest.tools import _max_features,_replacement,forest_params,forest_suite,screen,sweep_rows,validate
 
 def amlb_manifest(path, data_home):
@@ -15,6 +14,7 @@ def amlb_manifest(path, data_home):
     tasks = pd.read_csv(path)
     tasks["data_path"] = tasks.name.map(amlb_slug)
     tasks["dataset"] = "amlb_"+tasks.data_path
+    tasks["dataset_name"] = tasks.name
     tasks["source_group"] = tasks.dataset
     tasks["collection"] = "amlb"
     available = tasks.data_path.map(lambda name: valid_parquet(Path(data_home)/"amlb"/name/"data.pq"))
@@ -74,20 +74,18 @@ def _joint_suite(model, count, seed, dataset):
         selected = rng.choice(names, size=max(0,int(rng.integers(2,6))-len(changes)), replace=False)
         changes.update({name:alternatives[name][rng.integers(len(alternatives[name]))] for name in selected})
         params = {name:changes.get(name, base[name]) for name in forest_params(model)}
-        result.append((f"joint_{len(result)+1:02d}", changes, params))
+        result.append((f"joint_{len(result)+1:02d}", params))
     if count > len(paired): raise ValueError(f"joint_configs cannot exceed {len(paired)}")
     return result
 
 def _worker(task, data_home, screen_trees, seed, suite_kind, joint_configs, model_params, ordered):
     X,y,train_idx,valid_idx,dates,validation_split = _load_task(task, data_home, seed)
     X_train,X_valid,y_train,y_valid = X.iloc[train_idx],X.iloc[valid_idx],y.iloc[train_idx],y.iloc[valid_idx]
-    classification = task["task"] == "classification"
-    cls = FastForestClassifier if classification else FastForest
-    defaults = {name:value for name,value in model_params.items() if value is not None and
-        name != ("split_prior_rows" if classification else "class_weight_power")}
+    defaults = {name:value for name,value in model_params.items() if value is not None}
     order = task.get("time_on") if ordered else None
     if ordered and (task.get("task_type") != "temporal" or not isinstance(order,str)): raise ValueError("ordered mode requires a temporal task with time_on")
-    model = cls(seed=seed, date_columns=dates, allow_new_missing=True, order=order, **defaults)
+    defaults.update(date_columns=dates, allow_new_missing=True, order=order)
+    model = _make_forest("FastForest", task["task"], None, seed, defaults)
     if suite_kind == "marginal": suite = forest_suite(model)
     elif suite_kind == "joint": suite = _joint_suite(model, joint_configs, seed, task["dataset"])
     else: suite = forest_suite(model, {})
@@ -95,7 +93,7 @@ def _worker(task, data_home, screen_trees, seed, suite_kind, joint_configs, mode
     validated = validate(model, X_train, y_train, X_valid, y_valid, suite, seed, allow_unseen_classes=True)
     metadata = dict(task, rows=len(X), features=X.shape[1], train_rows=len(train_idx), validation_rows=len(valid_idx),
         validation_split=validation_split, ordered=ordered, order_column=order)
-    return sweep_rows(suite, screened, validated, metadata)
+    return sweep_rows(screened, validated, metadata)
 
 def run_task(task, data_home, screen_trees, seed, timeout, suite_kind="marginal", joint_configs=20, model_params=None, ordered=False):
     args = (task, data_home, screen_trees, seed, suite_kind, joint_configs, model_params or {}, ordered)
@@ -141,9 +139,6 @@ def compare_order(task, data_home=".data/meta_benchmark", screen_trees=8, seed=4
         baseline["full_validation_loss"], ordered["full_validation_loss"], baseline["full_fit_seconds"], ordered["full_fit_seconds"],
         baseline["train_rows"], baseline["validation_rows"], ordered["order_column"])
 
-def _combined(frames, output):
-    if frames: pd.concat([frames[k] for k in sorted(frames)], ignore_index=True).to_csv(output, index=False)
-
 def _write_slow(path, datasets):
     path.parent.mkdir(parents=True, exist_ok=True)
     pd.DataFrame({"dataset":sorted(datasets)}).to_csv(path, index=False)
@@ -163,7 +158,7 @@ def main(
     limit:int=None,                              # Optional number of pending tasks to run
     include_text:bool=False,                     # Include datasets containing semantic text
     include_slow:bool=False,                     # Retry datasets recorded as slow
-    task_names:str=None,                         # Optional comma-separated dataset names
+    task_names:str=None,                         # Optional comma-separated dataset names or IDs
     replacement:str="adaptive",                 # Baseline sampling: adaptive, true, or false
     min_node_size:int=None,                      # Baseline minimum node size; model default when omitted
     split_prior_rows:float=None,                 # Regression split-score prior rows; model default when omitted
@@ -186,11 +181,10 @@ def main(
     tasks = beyond_manifest(root/metadata_csv, include_text)
     if ordered: tasks = tasks[tasks.task_type == "temporal"]
     else: tasks = pd.concat([tasks, amlb_manifest(root/amlb_csv, data_home)], ignore_index=True)
-    if task_names: tasks = tasks[tasks.dataset.isin(_task_names(task_names))]
+    tasks = _select_tasks(tasks, task_names)
     tasks.to_csv(output/"manifest.csv", index=False)
     slow = set(pd.read_csv(slow_path).dataset) if slow_path.exists() else set()
-    frames = {p.stem:pd.read_csv(p) for p in results_dir.glob("*.csv")}
-    done = frames.keys()
+    done = {p.stem for p in results_dir.glob("*.csv")}
     pending = tasks[~tasks.dataset.isin(done if include_slow else done|slow)].iloc[:limit].to_dict("records")
     failures = []
     print(f"{len(tasks)} tasks · {len(pending)} pending · {len(slow)} slow", flush=True)
@@ -199,11 +193,9 @@ def main(
         print(f"[{number}/{len(pending)}] {name} ({task['task']}, {int(task['rows'])}×{int(task['features'])})", flush=True)
         try:
             result = run_task(task, data_home, screen_trees, seed, task_timeout, suite_kind, joint_configs, model_params, ordered)
-            frame = pd.DataFrame(result)
-            frame.to_csv(results_dir/f"{name}.csv", index=False)
-            frames[name] = frame
-            _combined(frames, output/"all.csv")
-            print(f"  complete · {len(frames)} datasets in combined output", flush=True)
+            pd.DataFrame(result).to_csv(results_dir/f"{name}.csv", index=False)
+            done.add(name)
+            print(f"  complete · {len(done)} datasets on disk", flush=True)
         except Exception as error:
             failures.append(dict(dataset=name, error=str(error)))
             if isinstance(error,TimeoutError):
@@ -211,5 +203,5 @@ def main(
                 _write_slow(slow_path, slow)
             print(f"  failed · {error}", flush=True)
     pd.DataFrame(failures, columns=["dataset","error"]).to_csv(output/"failures.csv", index=False)
-    if len(failures) == len(pending): _combined(frames, output/"all.csv")
-    print(f"finished · {len(frames)} complete · {len(failures)} failed", flush=True)
+    if done: pd.concat([pd.read_csv(results_dir/f"{name}.csv") for name in sorted(done)], ignore_index=True).to_csv(output/"all.csv", index=False)
+    print(f"finished · {len(done)} complete · {len(failures)} failed", flush=True)

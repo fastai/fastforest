@@ -21,8 +21,9 @@ struct FitCommand {
     #[arg(long)] class_weight_power: Option<f32>, #[arg(long)] max_labels: Option<String>, #[arg(long)] multilabel_split: Option<String>,
     #[arg(long = "label-weights", value_delimiter = ',')] label_weights: Vec<String>, #[arg(long)] cutoff_divisor: Option<f32>, #[arg(long)] seed: Option<u64>,
     #[arg(long)] oob: bool, #[arg(long)] random_splitter: bool, #[arg(long)] max_features: Option<String>, #[arg(long)] allow_new_missing: bool,
-    #[arg(long = "missing-value")] missing_values: Vec<String>, #[arg(long = "date-column")] date_columns: Vec<String>, #[arg(long)] order: Option<String>,
-    #[arg(long)] detrend: bool
+    #[arg(long = "missing-value")] missing_values: Vec<String>,
+    #[arg(long = "date-column", value_name = "COLUMN=FORMAT|none", help = "Date column format, or 'none' to disable auto-detection")] date_columns: Vec<String>,
+    #[arg(long)] order: Option<String>, #[arg(long)] detrend: bool
 }
 
 #[derive(Debug, Parser)]
@@ -66,6 +67,17 @@ fn parse_assignment(value: &str, option: &str) -> Result<(String, String), Fores
     Ok((name.to_owned(), value.to_owned()))
 }
 
+fn parse_date_columns(values: &[String]) -> Result<Option<Vec<(String, String)>>, ForestError> {
+    if values.is_empty() { return Ok(None); }
+    if values.iter().any(|v| v.eq_ignore_ascii_case("none")) {
+        if !values.iter().all(|v| v.eq_ignore_ascii_case("none")) {
+            return Err(ForestError::new("date-column 'none' cannot be combined with explicit columns"));
+        }
+        return Ok(Some(Vec::new()));
+    }
+    values.iter().map(|v| parse_assignment(v, "date-column")).collect::<Result<Vec<_>, _>>().map(Some)
+}
+
 fn parse_label_weight(value: &str) -> Result<(String, f32), ForestError> {
     let (name, raw) = parse_assignment(value, "label-weights")?;
     let weight = raw.parse::<f32>().map_err(|_| ForestError::new("label_weights must be finite and non-negative"))?;
@@ -90,8 +102,8 @@ fn parse_command<C, I, T>(args: I) -> Result<Option<C>, ForestError> where C: Pa
 
 fn fit_options(command: FitCommand) -> Result<(PathBuf, PathBuf, FileFitOptions), ForestError> {
     let missing_values = command.missing_values.iter()
-        .map(|value| parse_assignment(value, "missing-value").map(|(name, value)| (name, SavedValue { kind: 5, value }))).collect::<Result<_, _>>()?;
-    let date_columns = command.date_columns.iter().map(|value| parse_assignment(value, "date-column")).collect::<Result<_, _>>()?;
+        .map(|value| parse_assignment(value, "missing-value").map(|(name, value)| (name, SavedValue::Text(value)))).collect::<Result<_, _>>()?;
+    let date_columns = parse_date_columns(&command.date_columns)?;
     let label_weights = command.label_weights.iter().map(|value| parse_label_weight(value)).collect::<Result<_, _>>()?;
     let task = match command.task {
         TaskArg::Regression => Task::Regression, TaskArg::Classification => Task::Classification, TaskArg::MultiLabel => Task::MultiLabel

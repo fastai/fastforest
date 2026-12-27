@@ -3,12 +3,9 @@ import numpy as np,pyarrow as pa
 from ._core import Forest as _Forest
 from ._core import ClassifierForest as _ClassifierForest
 from ._core import _defaults as _native_defaults
-from ._core import _fit_plan,_sample_indices
-from ._core import _load_model,_save_classification,_save_regression
-from ._core import _predict_classification_file,_predict_regression_file
-from ._core import _compile_classification,_compile_regression
+from ._core import _fit_plan,_load_model,_sample_indices
 from ._core import __version__
-from .preprocessing import ColumnInfo,_Encoder,_saved_scalar,_take_rows,_take_xy
+from .preprocessing import ColumnInfo,_Encoder,_take_rows,_take_xy
 from .sklearn import sklearn_hist_preprocessor,sklearn_preprocessor
 
 _REG_DEFAULTS,_CLASS_DEFAULTS = _native_defaults(False),_native_defaults(True)
@@ -123,7 +120,7 @@ class _TrainingPool:
             self.classes,self.target = _class_vector(y)
             self.sample_scale = len(self.classes)-1
             self.encoded = self.encoder.fit_transform(X, y_class=(self.target, len(self.classes)))
-        self.fit_target = self.target if self.encoder.trend is None else self.target-self.encoder.trend[1]
+        self.tracking_rows = min(len(self.target), 40_000*self.sample_scale)
 
     def fit(self, configs, *, oob_rows=None, tracking=None):
         "Fit one native forest per configuration."
@@ -133,7 +130,7 @@ class _TrainingPool:
                 label_weights=self.label_weights, oob_rows=oob_rows, tracking=tracking)
         if self.classes is not None:
             return _ClassifierForest.fit(self.encoded, self.target, len(self.classes), native, configs, oob_rows=oob_rows, tracking=tracking)
-        return _Forest.fit(self.encoded, self.fit_target, native, configs, oob_rows=oob_rows, tracking=tracking, trend=None if trend is None else trend[0])
+        return _Forest.fit(self.encoded, self.target, native, configs, oob_rows=oob_rows, tracking=tracking, trend=trend)
 
 def _original_indices(pool_indices, local_indices):
     "Map fitted-pool rows back to the caller's original row positions."
@@ -141,33 +138,19 @@ def _original_indices(pool_indices, local_indices):
     local_indices = np.asarray(local_indices)
     return local_indices if pool_indices is None else pool_indices[local_indices]
 
-def _loaded_scalar(value):
-    kind,value = value
-    if kind == 0: return None
-    if kind == 1: return np.nan
-    if kind == 2: return value == "1"
-    if kind == 3: return int(value)
-    if kind == 4: return float(value)
-    if kind == 5: return value
-    raise ValueError("saved model contains an unknown scalar type")
-
-def _saved_metadata(model):
-    dates = list(model._encoder._dates)
+def _saved_parameters(model):
     excluded = {"missing_values", "date_columns", "label_weights"}
-    params = [(name,_saved_scalar(value)) for name,value in _ForestFacade.get_params(model).items() if name not in excluded]
-    return model._encoder.saved_markers,dates,params
+    return [(name,value) for name,value in _ForestFacade.get_params(model).items() if name not in excluded]
 
 def load(path):
     "Load a portable `.ffm` regression or classification model."
-    task,encoder,regression,classifier,metadata,classes = _load_model(str(path))
-    markers,dates,params = metadata
-    markers = [_loaded_scalar(value) for value in markers]
-    params = {name:_loaded_scalar(value) for name,value in params}
-    adapted = _Encoder.from_native(encoder, markers, dates)
-    params.update(missing_values=markers, date_columns=adapted.date_columns.copy() or None)
+    task,encoder,regression,classifier,params,classes = _load_model(str(path))
+    params = dict(params)
+    adapted = _Encoder.from_native(encoder)
+    params.update(missing_values=adapted.markers, date_columns=adapted.date_columns.copy() or None)
     if task == 0: return _finish_regression(FastForest(**params), adapted, regression, None)
     model = FastForestClassifier(**params)
-    model.classes_ = np.asarray([_loaded_scalar(value) for value in classes])
+    model.classes_ = np.asarray(classes)
     model.n_classes_ = len(model.classes_)
     return _finish_classifier(model, adapted, classifier, None, None)
 
@@ -211,8 +194,6 @@ def _finish_regression(model, encoder, native, pool_indices):
     "Attach native regression results to a fitted public estimator."
     _finish_common(model, encoder, native, pool_indices)
     model.oob_prediction_ = native.oob_prediction
-    if model.oob_prediction_ is not None and encoder.trend is not None:
-        model.oob_prediction_ = model.oob_prediction_ + encoder.trend[1][native.oob_indices]
     return model
 
 def _finish_classifier(model, encoder, native, pool_indices, target):
@@ -234,7 +215,7 @@ def _finish_classifier(model, encoder, native, pool_indices, target):
     return model
 
 class _ForestFacade:
-    _analysis_metric = None
+    _analysis_metric = "r2"
 
     def _init_params(self, params):
         self._param_names = tuple(k for k in params if k != "self")
@@ -256,9 +237,9 @@ class _ForestFacade:
         pool = _TrainingPool(self, *_take_xy(X, y, indices), seed, resolved[1])
         if pool.sample_scale != estimate: resolved = plan(pool.sample_scale)
         def fit_batch(seed, tracking=None):
-            config = _native_config(self.get_params(), resolved, seed, self.oob, pool.multilabel)
+            config = _native_config(_ForestFacade.get_params(self), resolved, seed, self.oob, pool.multilabel)
             return pool.fit([config], tracking=tracking)[0]
-        native = grow(fit_batch, pool.target, pool.sample_scale, pool.label_weights) if grow else fit_batch(seed)
+        native = grow(fit_batch, pool) if grow else fit_batch(seed)
         if not classifier: return _finish_regression(self, pool.encoder, native, indices)
         self.classes_,self.n_classes_ = pool.classes,len(pool.classes)
         return _finish_classifier(self, pool.encoder, native, indices, pool.target)
@@ -270,34 +251,38 @@ class _ForestFacade:
         values = np.asarray(self.feature_importances_)
         return Importance(names, values, np.zeros_like(values), np.nan, "split-gain")
 
-    def _importance_defaults(self, kwargs, *, metric=True):
-        if self._model is None: raise RuntimeError(f"{type(self).__name__} must be fitted before importance analysis")
-        kwargs.setdefault("feature_names", self._encoder.input_names)
-        kwargs.setdefault("features", self._encoder.analysis_groups)
-        if metric and self._analysis_metric is not None: kwargs.setdefault("metric", self._analysis_metric)
-
     def feature_importance(self, X=None, y=None, method="permutation", **kwargs):
         "Measure feature importance by validation permutation, prediction movement, or split gain."
         if method == "split": return self.split_importance(kwargs.pop("feature_names", None))
         if method == "prediction":
             if X is None: raise ValueError("prediction importance requires X")
             if y is not None: raise ValueError("prediction importance does not take y")
-            self._importance_defaults(kwargs, metric=False)
             return prediction_importance(self, X, **kwargs)
         if method != "permutation": raise ValueError("method must be 'permutation', 'prediction', or 'split'")
         if X is None or y is None: raise ValueError("permutation importance requires X and y")
-        self._importance_defaults(kwargs)
         return permutation_importance(self, X, y, **kwargs)
 
     def drop_column_importance(self, X_train, y_train, X_valid=None, y_valid=None, **kwargs):
         "Measure importance by refitting without each feature or feature group."
-        self._importance_defaults(kwargs)
+        if self._model is None: raise RuntimeError(f"{type(self).__name__} must be fitted before importance analysis")
         return drop_column_importance(self, X_train, y_train, X_valid, y_valid, **kwargs)
 
     def partial_dependence(self, X, features, **kwargs):
         "Compute partial dependence and ICE values for one or two features."
         if self._model is None: raise RuntimeError(f"{type(self).__name__} must be fitted before analysis")
         return partial_dependence(self, X, features, **kwargs)
+
+    def save(self, path):
+        "Save this fitted model and preprocessing schema to a portable `.ffm` file."
+        if self._model is None: raise RuntimeError(f"{type(self).__name__} must be fitted before saving")
+        extra = (self.classes_.tolist(),) if isinstance(self, FastForestClassifier) else ()
+        self._model.save(str(path), self._encoder._native, _saved_parameters(self), *extra)
+
+    def save_executable(self, output):
+        "Build a standalone native executable containing this fitted model."
+        if self._model is None: raise RuntimeError(f"{type(self).__name__} must be fitted before compilation")
+        extra = (self.classes_.tolist(),) if isinstance(self, FastForestClassifier) else ()
+        self._model.compile(str(output), self._encoder._native, _saved_parameters(self), *extra)
 
     def get_params(self):
         "Return constructor parameters."
@@ -331,21 +316,10 @@ class FastForest(_ForestFacade):
         if self._model is None: raise RuntimeError("FastForest must be fitted before prediction")
         return self._encoder.predict(self._model, X)
 
-    def save(self, path):
-        "Save this fitted model and preprocessing schema to a portable `.ffm` file."
-        if self._model is None: raise RuntimeError("FastForest must be fitted before saving")
-        _save_regression(str(path), self._encoder._native, self._model, _saved_metadata(self))
-
     def predict_file(self, input, output, batch_size=65_536):
         "Stream predictions from `input` to `output` with bounded memory."
         if self._model is None: raise RuntimeError("FastForest must be fitted before prediction")
-        _predict_regression_file(self._encoder._native, self._model, _saved_metadata(self),
-            str(input), str(output), batch_size)
-
-    def save_executable(self, output):
-        "Build a standalone native executable containing this fitted model."
-        if self._model is None: raise RuntimeError("FastForest must be fitted before compilation")
-        _compile_regression(self._encoder._native, self._model, _saved_metadata(self), str(output))
+        self._model.predict_file(self._encoder._native, str(input), str(output), batch_size)
 
     def predict_trees(self, X):
         "Return one prediction per `(row, tree)`."
@@ -395,23 +369,10 @@ class FastForestClassifier(_ForestFacade):
         if self.multilabel_: return (self.predict_proba(X) >= .5).astype(np.uint8)
         return self.classes_[self._encoder.predict(self._model, X)]
 
-    def save(self, path):
-        "Save this fitted classifier and preprocessing schema to a portable `.ffm` file."
-        if self._model is None: raise RuntimeError("FastForestClassifier must be fitted before saving")
-        _save_classification(str(path), self._encoder._native, self._model, _saved_metadata(self),
-            [_saved_scalar(value) for value in self.classes_])
-
     def predict_file(self, input, output, batch_size=65_536, proba=False):
         "Stream class predictions or probabilities with bounded memory."
         if self._model is None: raise RuntimeError("FastForestClassifier must be fitted before prediction")
-        _predict_classification_file(self._encoder._native, self._model, _saved_metadata(self),
-            [_saved_scalar(value) for value in self.classes_], str(input), str(output), batch_size, proba)
-
-    def save_executable(self, output):
-        "Build a standalone native executable containing this fitted classifier."
-        if self._model is None: raise RuntimeError("FastForestClassifier must be fitted before compilation")
-        _compile_classification(self._encoder._native, self._model, _saved_metadata(self),
-            [_saved_scalar(value) for value in self.classes_], str(output))
+        self._model.predict_file(self._encoder._native, self.classes_.tolist(), str(input), str(output), batch_size, proba)
 
 from .analysis import (Explanation, FeatureDependence, FeatureRelations, Importance, PartialDependence,
     _average_precision, _binary_codes, drop_column_importance, feature_dependence, feature_relations, partial_dependence, permutation_importance,

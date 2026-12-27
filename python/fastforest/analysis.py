@@ -329,8 +329,13 @@ def _permutation_drops(model, X, y, groups, score, n_repeats, seed, *, predict=N
     baseline = score(y, predict(X))
     return baseline,_permute_groups(X, groups, n_repeats, seed, lambda Z: baseline-score(y, predict(Z)))
 
-def permutation_importance(model, X, y, features=None, n_repeats=5, n_samples=5000, metric="r2", seed=42, feature_names=None, target=None):
+def _importance_defaults(model, features, metric=None):
+    if features is None and hasattr(model, "_encoder"): features = model._encoder.analysis_groups
+    return features,getattr(model, "_analysis_metric", "r2") if metric is None else metric
+
+def permutation_importance(model, X, y, features=None, n_repeats=5, n_samples=5000, metric=None, seed=42, feature_names=None, target=None):
     "Measure validation-set importance by permuting individual or grouped features."
+    features,metric = _importance_defaults(model, features, metric)
     _validate_targets(model, y)
     X,y = _sample(X, n_samples, seed, y)
     X,names = _data(X, feature_names, model)
@@ -343,6 +348,7 @@ def permutation_importance(model, X, y, features=None, n_repeats=5, n_samples=50
 
 def prediction_importance(model, X, features=None, n_repeats=5, n_samples=5000, seed=42, feature_names=None, target=None):
     "Measure label-free importance as mean absolute prediction or probability movement under feature permutation."
+    features,_ = _importance_defaults(model, features)
     if n_repeats < 1: raise ValueError("n_repeats must be at least 1")
     if target is not None: predict,targets = _predict_target(model, target),()
     elif hasattr(model, "predict_proba"):
@@ -357,9 +363,10 @@ def prediction_importance(model, X, features=None, n_repeats=5, n_samples=5000, 
         lambda Z: np.abs(np.asarray(predict(Z), dtype=np.float64)-base).mean(axis=0), base.shape[1:])
     return Importance(labels, moves.mean(axis=1), moves.std(axis=1), np.nan, "prediction", targets=targets)
 
-def drop_column_importance(model, X_train, y_train, X_valid=None, y_valid=None, features=None, metric="r2", seed=42,
+def drop_column_importance(model, X_train, y_train, X_valid=None, y_valid=None, features=None, metric=None, seed=42,
     feature_names=None, n_train_samples=40_000, n_valid_samples=5000, target=None):
     "Measure importance by retraining after dropping each feature or feature group."
+    features,metric = _importance_defaults(model, features, metric)
     if (X_valid is None) != (y_valid is None): raise ValueError("X_valid and y_valid must be provided together")
     _validate_targets(model, y_train)
     if y_valid is not None: _validate_targets(model, y_valid)
@@ -371,10 +378,9 @@ def drop_column_importance(model, X_train, y_train, X_valid=None, y_valid=None, 
     y_valid,pred = _target_slice(model, _target_array(y_valid), target, metric)
     labels,groups = _groups(features, _names(columns, feature_names))
     params = model.get_params() | {"seed":seed}
-    if "n_trees" in params: params["oob"] = False
     markers = _markers(model.missing_values, columns)
     order = _column_index(model.order, columns, "order")
-    dates = _date_columns(model.date_columns, columns)[0] if model.date_columns is not None else None
+    dates = _date_columns(model.date_columns, columns) if model.date_columns is not None else None
     score = _metric(metric)
     def without(group):
         keep = [i for i in range(len(columns)) if i not in group]
@@ -399,21 +405,18 @@ def _ice(predict, X, label, indices, grid, active=None):
 
 def _pdp_grid(encoder, X, i, grid_points):
     column = X[:,i]
-    all_int = False
-    if encoder is not None and i in encoder._direct:
-        schema = encoder.columns[encoder._direct.index(i)]
-        column = column[~_missing_mask(column, schema.marker)].astype(np.float32 if schema.numeric else str)
-        all_int = schema.all_int
+    if encoder is not None and (schema := encoder.direct.get(i)): _,column = schema.observed(column)
+    elif encoder is not None and encoder.input_names[i] in encoder.date_columns:
+        column = column[~_missing_mask(column, encoder.markers[i])]
     else:
         try:
             column = np.asarray(column, dtype=np.float32)
             if not np.isfinite(column).all(): raise ValueError
         except (TypeError, ValueError): column = np.asarray(column, dtype=str)
     unique = np.unique(column)
-    if len(unique) <= grid_points: grid = unique
-    elif all_int or not np.issubdtype(column.dtype, np.number): grid = unique[np.linspace(0, len(unique)-1, grid_points).astype(int)]
-    else: grid = np.unique(np.quantile(column, np.linspace(0, 1, grid_points)))
-    return grid.astype(np.int64) if all_int else grid
+    if len(unique) <= grid_points: return unique
+    if not np.issubdtype(column.dtype, np.floating): return unique[np.linspace(0, len(unique)-1, grid_points).astype(int)]
+    return np.unique(np.quantile(column, np.linspace(0, 1, grid_points)))
 
 def partial_dependence(model, X, features, grid_points=20, n_samples=500, seed=42, feature_names=None, target=None):
     "Compute one-feature PDP/ICE data or a two-feature partial-dependence surface."
@@ -421,11 +424,9 @@ def partial_dependence(model, X, features, grid_points=20, n_samples=500, seed=4
     X = _sample(X, n_samples, seed)
     X,names = _data(X, feature_names, model)
     encoder = getattr(model, "_encoder", None)
-    if isinstance(features, str) and encoder is not None:
-        for name,indices,members in encoder._bundles:
-            if name == features:
-                grid = np.asarray(("(none)",*members), dtype=object)
-                return _ice(predict, X, name, indices, grid, (-1,*indices))
+    if isinstance(features, str) and encoder is not None and (bundle := encoder.bundles.get(features)):
+        grid = np.asarray(("(none)", *bundle.members), dtype=object)
+        return _ice(predict, X, features, bundle.input_indices, grid, (-1, *bundle.input_indices))
     if isinstance(features, dict):
         if len(features) != 1: raise ValueError("categorical partial dependence requires one named feature group")
         (label,),(idx,) = _groups(features, names)

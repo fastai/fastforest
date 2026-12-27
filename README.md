@@ -90,7 +90,6 @@ Across twenty-six numeric and mixed-data benchmarks spanning 593 to 20,216,100 r
   </tbody>
 </table>
 
-
 <sub>Bold is best for that dataset and metric. AutoForest includes automatic sample sizing; autogrow additionally sizes the forest. All rows were measured on an Apple M5 Max; fit includes preprocessing.</sub>
 
 ### Classification
@@ -182,7 +181,6 @@ Across twenty-six numeric and mixed-data benchmarks spanning 593 to 20,216,100 r
   </tbody>
 </table>
 
-
 F1 acc is macro-averaged F1, giving every class equal weight. Covertype is passed with its supplied binary features; FastForest bundles exclusive indicators automatically.
 
 ### Multi-label
@@ -261,7 +259,6 @@ F1 acc is macro-averaged F1, giving every class equal weight. Covertype is passe
     </tr>
   </tbody>
 </table>
-
 
 AP is macro-averaged average precision over non-constant labels. Multi-label benchmarks compare against native multi-label estimators: scikit-learn RandomForestClassifier, CatBoost MultiLogloss, and XGBoost multi-output trees.
 
@@ -676,7 +673,6 @@ Each `AutoForest` row uses the ordinary adaptive tree count. Its following `auto
   </tbody>
 </table>
 
-
 For mixed data, the sklearn benchmarks use a custom pipeline based on [scikit-learn's official preprocessing guidance and examples](https://scikit-learn.org/stable/auto_examples/compose/plot_column_transformer_mixed_types.html): wholly numeric columns are parsed and median-imputed, categorical columns use one-hot encoding through 20 levels and target encoding above that, and HistGBM uses native categoricals through its 255-level limit. This numeric parsing is needed for sensible handling of raw CSV-like tables; otherwise the pipeline uses the documented sklearn behavior. fastforest requires no custom preprocessing and takes the original datasets directly. A timed-out cell marks a model that exceeded the 60-second per-model limit. For validation, Blue Book uses its final 12,000 rows, Walmart uses a 12-week chronological holdout to match the competition's future-period forecasting setup, Rossmann uses its final six weeks, ASHRAE uses December 2016, and SF Crime uses its final 10% of incidents chronologically. On those five datasets the FastForest models set `order=` to the split column. The Target statistics section under Data preparation describes what the declared order changes.
 
 ### Classification
@@ -914,7 +910,6 @@ For mixed data, the sklearn benchmarks use a custom pipeline based on [scikit-le
   </tbody>
 </table>
 
-
 ### Multi-label
 
 <table>
@@ -1105,7 +1100,6 @@ For mixed data, the sklearn benchmarks use a custom pipeline based on [scikit-le
     </tr>
   </tbody>
 </table>
-
 
 For mixed multi-label data, CatBoost and XGBoost receive native categorical columns and scikit-learn RandomForestClassifier uses one-hot encoding; fastforest takes the raw tables directly.
 
