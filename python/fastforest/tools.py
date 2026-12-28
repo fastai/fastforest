@@ -1,4 +1,5 @@
 import csv
+from pathlib import Path
 from dataclasses import dataclass
 from time import perf_counter
 
@@ -30,7 +31,8 @@ MULTILABEL = (Metric("ap", "AP ↑", True), Metric("log_loss", "Log loss ↓", F
     Metric("fit", "Fit (s) ↓", False), Metric("proba", "Proba (s) ↓", False))
 _TABLE_MODELS = dict(FastForest="fastforest", AutoForest="AutoForest", Autogrow="autogrow", RandomForest="sklearn RF",
     HistGBM="sklearn HistGBM", CatBoost="CatBoost", XGBoost="XGBoost")
-MODEL_ORDER = tuple(_TABLE_MODELS.values())
+MODEL_ORDER = tuple(_TABLE_MODELS)
+METRICS = dict(regression=REGRESSION, classification=CLASSIFICATION, multilabel=MULTILABEL)
 
 def _num(value): return f"{value:#.4g}" if isinstance(value, float) else str(value)
 
@@ -289,19 +291,28 @@ def validate(model, X_train, y_train, X_valid, y_valid, configs=None, seed=None,
                 predict_preprocess_seconds+native_predict_seconds, forest.n_trees, len(pool.target), *_tree_means(forest))
     return ValidationReport(task, batch_seconds, tuple(results))
 
+def sweep(model, X_train, y_train, X_valid, y_valid, configs, screen_trees=8, seed=None, *, allow_unseen_classes=False):
+    "Yield the OOB screen, then the full validation report for the same configurations."
+    if configs is not None: configs = tuple(configs)
+    yield screen(model, X_train, y_train, configs, screen_trees, seed)
+    yield validate(model, X_train, y_train, X_valid, y_valid, configs, seed, allow_unseen_classes=allow_unseen_classes)
+
 def _read_csv(path):
     with open(path, newline="") as f: return list(csv.DictReader(f))
 
-def write_csv(path, rows):
-    if not rows: return
+def write_csv(path, rows, columns=None):
+    if not rows and columns is None: return
     with open(path, "w", newline="") as handle:
-        writer = csv.DictWriter(handle, rows[0])
+        writer = csv.DictWriter(handle, columns or rows[0], lineterminator="\n")
         writer.writeheader()
         writer.writerows(rows)
 
 def load_datasets(path):
     "Load the shared dataset catalogue keyed by its stable name."
-    return {row["dataset"]:row for row in _read_csv(path)}
+    rows = _read_csv(path)
+    for row in rows:
+        for key in ("rows","features","labels"): row[key] = int(row[key]) if row[key] else None
+    return {row["dataset"]:row for row in rows}
 
 def load_results(path, datasets):
     "Join benchmark measurements to their shared dataset metadata."
@@ -319,10 +330,16 @@ def _display(metric, value):
     else: text = f"{value:.2f}"
     return text,float(text.replace(",", ""))
 
-def _dataset_cell(row, detail, rowspan):
+def _dataset_cell(row, detail, regression, rowspan):
     from fastcore.xml import A,Br,Strong,Sub,Td,to_xml
     label = A(row["label"], href=row["url"])
-    children = Strong(label),Br(),Sub(f'{int(row["rows"]):,} rows · {row[f"{detail}_detail"]}')
+    count,kind = row["features"],row["kind"]
+    labels = f' · {row["labels"]} labels' if row["labels"] else ""
+    if count is None: info = f"{kind} features"
+    elif detail == "summary": info = f"{count} features{labels} · {kind}"
+    elif regression: info = f"{count} features"
+    else: info = f"{count} {kind} features{labels}"
+    children = Strong(label),Br(),Sub(f'{row["rows"]:,} rows · {info}')
     return Td(to_xml(children), rowspan=rowspan if rowspan > 1 else None)
 
 def mk_table(results, datasets, metrics, detail="benchmark"):
@@ -340,8 +357,9 @@ def mk_table(results, datasets, metrics, detail="benchmark"):
         columns = zip(*filter(None, shown))
         best = [(max if metric.maximize else min)(value for _,value in col) for metric,col in zip(metrics, columns)]
         for index,(row,display) in enumerate(zip(rows, shown)):
-            cells = [_dataset_cell(row, detail, len(rows))] if index == 0 else []
-            model = to_xml(Strong(row["model"])) if row["model"].startswith("fastforest") else row["model"]
+            cells = [_dataset_cell(row, detail, metrics == REGRESSION, len(rows))] if index == 0 else []
+            model = _TABLE_MODELS.get(row["model"], row["model"])
+            if row["model"] == "FastForest": model = to_xml(Strong(model))
             cells.append(Td(model))
             if row["status"]: cells.append(Td(row["note"], colspan=len(metrics), align="center"))
             for (text,value),winner in zip(display, best):
@@ -349,3 +367,9 @@ def mk_table(results, datasets, metrics, detail="benchmark"):
                 cells.append(Td(text, align="right"))
             body.append(Tr(*cells))
     return str(to_xml(Table(Thead(Tr(*headers)), Tbody(*body)))).rstrip()
+
+def benchmark_table(results_dir, task, datasets, detail="benchmark"):
+    "Render selected datasets from the README benchmark CSVs using the metrics for `task`."
+    root = Path(results_dir)
+    results = load_results(root/f"{task}.csv", load_datasets(root/"datasets.csv"))
+    return mk_table(results, datasets, METRICS[task], detail)

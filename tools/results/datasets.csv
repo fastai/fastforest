@@ -1,27 +1,27 @@
-dataset,label,url,rows,summary_detail,benchmark_detail,meta_group
-sgemm,SGEMM GPU,https://archive.ics.uci.edu/dataset/440/sgemm+gpu+kernel+performance,241600,14 features · numeric,14 features,
-california,California Housing,https://scikit-learn.org/stable/datasets/real_world.html#california-housing-dataset,20640,8 features · numeric,8 features,
-concrete,Concrete Strength,https://archive.ics.uci.edu/dataset/165/concrete+compressive+strength,1030,8 features · numeric,8 features,concrete_compressive_strength
-diamonds,Diamonds,https://www.openml.org/d/42225,53940,9 features · mixed,9 features,diamonds
-allstate,Allstate Claims,https://www.openml.org/d/42571,188318,130 features · mixed,130 features,allstate_claims_severity
-diabetes,Diabetes 130-US Hospitals,https://archive.ics.uci.edu/dataset/296/diabetes+130-us+hospitals+for+years+1999-2008,101766,46 features · mixed,46 features,diabetes_130_us
-bluebook,Blue Book for Bulldozers,https://www.kaggle.com/competitions/bluebook-for-bulldozers,412698,52 features · mixed,52 features,
-walmart,Walmart Store Sales,https://www.kaggle.com/competitions/walmart-recruiting-store-sales-forecasting,421570,15 features · mixed,15 features,
-rossmann,Rossmann Store Sales,https://www.kaggle.com/competitions/rossmann-store-sales,844338,16 features · mixed,16 features,rossmann_store_sales
-ashrae,ASHRAE Great Energy Predictor III,https://www.kaggle.com/competitions/ashrae-energy-prediction,20216100,15 features · mixed,15 features,ashrae
-covertype_bin,Covertype,https://archive.ics.uci.edu/dataset/31/covertype,581012,binary features,binary features,covertype
-adult,Adult Census Income,https://www.openml.org/d/1590,48842,14 features · mixed,14 mixed features,amlb_adult
-bank,Bank Marketing,https://www.openml.org/d/1461,45211,16 features · mixed,16 mixed features,bank_marketing
-click,Click Prediction Small,https://www.openml.org/d/42733,39948,11 features · mixed,11 mixed features,
-shuttle,Statlog Shuttle,https://www.openml.org/d/40685,58000,9 features · numeric,9 numeric features,
-airlines,Airlines Delay,https://www.openml.org/d/41672,539383,7 features · mixed,7 mixed features,
-higgs,HIGGS,https://www.openml.org/d/42769,1000000,28 features · numeric,28 numeric features,
-kddcup99,KDD Cup 1999,https://www.openml.org/d/42746,4898431,41 features · mixed,41 mixed features,
-sf_police,SF Crime,https://www.kaggle.com/competitions/sf-crime,878049,6 features · mixed,6 mixed features,
-emotions,Emotions,https://huggingface.co/datasets/imodels/multitask-tabular-datasets/blob/main/emotions.csv,593,72 features · 6 labels · numeric,72 numeric features · 6 labels,
-birds,Birds,https://huggingface.co/datasets/imodels/multitask-tabular-datasets/blob/main/birds.csv,645,260 features · 19 labels · numeric,260 numeric features · 19 labels,
-yeast,Yeast,https://huggingface.co/datasets/imodels/multitask-tabular-datasets/blob/main/yeast.csv,2417,103 features · 14 labels · numeric,103 numeric features · 14 labels,
-stackoverflow_2024,Stack Overflow 2024,https://survey.stackoverflow.co/2024/,59745,52 features · 49 labels · mixed,52 mixed features · 49 labels,
-diabetes_meds,Diabetes 130 Medications,https://archive.ics.uci.edu/dataset/296/diabetes+130-us+hospitals+for+years+1999-2008,101766,21 features · 11 labels · mixed,21 mixed features · 11 labels,
-mediamill,Mediamill,https://huggingface.co/datasets/imodels/multitask-tabular-datasets/blob/main/mediamill.csv,43907,120 features · 101 labels · numeric,120 numeric features · 101 labels,
-nus_wide,NUS-WIDE cVLAD+,https://github.com/mrapp-ke/Boomer-Datasets/blob/main/nus-wide-cvladplus.arff,269648,128 features · 81 labels · numeric,128 numeric features · 81 labels,
+dataset,label,url,rows,features,labels,kind,meta_group
+sgemm,SGEMM GPU,https://archive.ics.uci.edu/dataset/440/sgemm+gpu+kernel+performance,241600,14,,numeric,
+california,California Housing,https://scikit-learn.org/stable/datasets/real_world.html#california-housing-dataset,20640,8,,numeric,
+concrete,Concrete Strength,https://archive.ics.uci.edu/dataset/165/concrete+compressive+strength,1030,8,,numeric,concrete_compressive_strength
+diamonds,Diamonds,https://www.openml.org/d/42225,53940,9,,mixed,diamonds
+allstate,Allstate Claims,https://www.openml.org/d/42571,188318,130,,mixed,allstate_claims_severity
+diabetes,Diabetes 130-US Hospitals,https://archive.ics.uci.edu/dataset/296/diabetes+130-us+hospitals+for+years+1999-2008,101766,46,,mixed,diabetes_130_us
+bluebook,Blue Book for Bulldozers,https://www.kaggle.com/competitions/bluebook-for-bulldozers,412698,52,,mixed,
+walmart,Walmart Store Sales,https://www.kaggle.com/competitions/walmart-recruiting-store-sales-forecasting,421570,15,,mixed,
+rossmann,Rossmann Store Sales,https://www.kaggle.com/competitions/rossmann-store-sales,844338,16,,mixed,rossmann_store_sales
+ashrae,ASHRAE Great Energy Predictor III,https://www.kaggle.com/competitions/ashrae-energy-prediction,20216100,15,,mixed,ashrae
+covertype_bin,Covertype,https://archive.ics.uci.edu/dataset/31/covertype,581012,,,binary,covertype
+adult,Adult Census Income,https://www.openml.org/d/1590,48842,14,,mixed,amlb_adult
+bank,Bank Marketing,https://www.openml.org/d/1461,45211,16,,mixed,bank_marketing
+click,Click Prediction Small,https://www.openml.org/d/42733,39948,11,,mixed,
+shuttle,Statlog Shuttle,https://www.openml.org/d/40685,58000,9,,numeric,
+airlines,Airlines Delay,https://www.openml.org/d/41672,539383,7,,mixed,
+higgs,HIGGS,https://www.openml.org/d/42769,1000000,28,,numeric,
+kddcup99,KDD Cup 1999,https://www.openml.org/d/42746,4898431,41,,mixed,
+sf_police,SF Crime,https://www.kaggle.com/competitions/sf-crime,878049,6,,mixed,
+emotions,Emotions,https://huggingface.co/datasets/imodels/multitask-tabular-datasets/blob/main/emotions.csv,593,72,6,numeric,
+birds,Birds,https://huggingface.co/datasets/imodels/multitask-tabular-datasets/blob/main/birds.csv,645,260,19,numeric,
+yeast,Yeast,https://huggingface.co/datasets/imodels/multitask-tabular-datasets/blob/main/yeast.csv,2417,103,14,numeric,
+stackoverflow_2024,Stack Overflow 2024,https://survey.stackoverflow.co/2024/,59745,52,49,mixed,
+diabetes_meds,Diabetes 130 Medications,https://archive.ics.uci.edu/dataset/296/diabetes+130-us+hospitals+for+years+1999-2008,101766,21,11,mixed,
+mediamill,Mediamill,https://huggingface.co/datasets/imodels/multitask-tabular-datasets/blob/main/mediamill.csv,43907,120,101,numeric,
+nus_wide,NUS-WIDE cVLAD+,https://github.com/mrapp-ke/Boomer-Datasets/blob/main/nus-wide-cvladplus.arff,269648,128,81,numeric,
