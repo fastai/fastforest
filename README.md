@@ -1113,11 +1113,23 @@ cargo develop
 python tools/accuracy.py --dataset california
 ```
 
-Available regression datasets are `sgemm`, `california`, `concrete`, `diamonds`, `allstate`, `diabetes`, `bluebook`, `bluebook_raw`, `walmart`, `walmart_raw`, `ashrae`, and `rossmann`. Classification choices are `covertype`, `adult`, `bank`, `click`, `shuttle`, `airlines`, `higgs`, `sf_police`, and `kddcup99`. Multi-label choices are `emotions`, `birds`, `yeast`, `mediamill`, `stackoverflow_2024`, `diabetes_meds`, and `nus_wide` (plus `foodtruck`, `water_quality`, `scene`, `yelp`, and `corel16k001` in `--datasets multilabel`). Run a subset of models with `--models`, for example `--models FastForest` or `--models RandomForest,HistGBM` (or `--models FastForest,RandomForest,CatBoost,XGBoost` for multi-label). Reproduce all displayed results with:
+Available regression datasets are `sgemm`, `california`, `concrete`, `diamonds`, `allstate`, `diabetes`, `bluebook`, `bluebook_raw`, `walmart`, `walmart_raw`, `ashrae`, and `rossmann`. Classification choices are `covertype`, `adult`, `bank`, `click`, `shuttle`, `airlines`, `higgs`, `sf_police`, and `kddcup99`. Multi-label choices are `emotions`, `birds`, `yeast`, `mediamill`, `stackoverflow_2024`, `diabetes_meds`, and `nus_wide` (plus `foodtruck`, `water_quality`, `scene`, `yelp`, and `corel16k001` in `--datasets multilabel`). Run a subset of models with `--models`, for example `--models FastForest` or `--models RandomForest,HistGBM` (or `--models FastForest,RandomForest,CatBoost,XGBoost` for multi-label).
+
+For the full tables, install CatBoost and XGBoost (`pip install catboost xgboost`). Download the Kaggle competition files linked in the tables and put them under `.data/`:
+
+- `bluebook/TrainAndValid.csv`
+- `walmart/`: `train.csv`, `features.csv`, `stores.csv`
+- `rossmann/`: `train.csv`, `store.csv`
+- `ashrae/`: `train.csv`, `building_metadata.csv`, `weather_train.csv`
+- `sf_police/sf-crime.zip` (keep the archive intact)
+
+For each of the five AMLB datasets, take the dataset ID from its OpenML link in the classification table. Download `metadata.json` and `tables/data.pq` from `https://gitlab.com/data/d/openml/<id>/-/raw/master/dataset/`. Save both files directly in `.data/meta_benchmark/amlb/<name>/` as `metadata.json` and `data.pq`. The directory names are `click_prediction_small`, `shuttle`, `airlines`, `higgs` and `kddcup99`.
+
+Run both suites to reproduce the tables:
 
 ```bash
-python tools/accuracy.py --datasets readme
-python tools/accuracy.py --datasets readme_multilabel
+python tools/accuracy.py --datasets readme --models FastForest,AutoForest,Autogrow,RandomForest,HistGBM
+python tools/accuracy.py --datasets readme_multilabel --models FastForest,Autogrow,RandomForest,CatBoost,XGBoost
 ```
 
 ## Data preparation
@@ -1207,7 +1219,7 @@ fixed = FastForest(max_features="sqrt", seed=42).fit(X, y)
 
 The histogram search randomly selects `max_features`, evaluates every observed boundary for low-cardinality features and small nodes, and bins higher-cardinality continuous features into up to `max_cuts` (default `31`, or `None` for exact cuts) random cutoffs from the node evaluation window. The random splitter instead proposes random `(feature, value)` cutoffs, deduplicates them, and evaluates them on the same kind of node window. Its candidate count is controlled by `cutoff_divisor`; `max_features` is ignored when `random_splitter=True`.
 
-The focused sweep tool takes comma-separated levels for every tree hyperparameter. The first value is the shared baseline and each later value creates one one-axis configuration. It compares an eight-tree batched OOB screen with ordinary resolved-tree fits on the dataset's canonical validation split, recording OOB, validation, and both training losses in one per-dataset CSV:
+The sweep command uses the same default grid as `fastforest.bench.sweep_dataset`. Override individual parameters with comma-separated levels. The first value is the shared baseline and each later value creates one one-axis configuration. It compares an eight-tree batched OOB screen with ordinary resolved-tree fits on the dataset's canonical validation split, recording OOB, validation, and both training losses in one per-dataset CSV:
 
 ```bash
 python tools/sweep.py --dataset california

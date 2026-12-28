@@ -7,7 +7,7 @@ from fastcore.script import call_parse
 
 from fastforest.bench import _call_timed,_make_forest
 from fastforest.datasets import _read_amlb,_select_tasks,amlb_slug,beyond_manifest,valid_parquet
-from fastforest.tools import _max_features,_replacement,forest_params,forest_suite,screen,sweep_rows,validate
+from fastforest.tools import _max_features,_replacement,forest_params,forest_suite,sweep,sweep_rows
 
 def amlb_manifest(path, data_home):
     "Load downloaded, non-overlapping AMLB datasets."
@@ -89,8 +89,7 @@ def _worker(task, data_home, screen_trees, seed, suite_kind, joint_configs, mode
     if suite_kind == "marginal": suite = forest_suite(model)
     elif suite_kind == "joint": suite = _joint_suite(model, joint_configs, seed, task["dataset"])
     else: suite = forest_suite(model, {})
-    screened = screen(model, X_train, y_train, suite, screen_trees, seed)
-    validated = validate(model, X_train, y_train, X_valid, y_valid, suite, seed, allow_unseen_classes=True)
+    screened,validated = sweep(model, X_train, y_train, X_valid, y_valid, suite, screen_trees, seed, allow_unseen_classes=True)
     metadata = dict(task, rows=len(X), features=X.shape[1], train_rows=len(train_idx), validation_rows=len(valid_idx),
         validation_split=validation_split, ordered=ordered, order_column=order)
     return sweep_rows(screened, validated, metadata)

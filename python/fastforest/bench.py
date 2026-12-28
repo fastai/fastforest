@@ -7,12 +7,13 @@ Docs: https://fastai.github.io/fastforest/bench.md"""
 # %% auto #0
 __all__ = ['BENCH_DB', 'README_DATASETS', 'README_MULTILABEL', 'MULTILABEL_DATASETS', 'FitResult', 'FitResults', 'make_model',
            'fit_score', 'fit_scores', 'call_timed', 'bench_db', 'record_result', 'fit_dataset', 'benchmark_dataset',
-           'benchmark_configs', 'benchmark_datasets', 'save_results', 'promote', 'profile_fit', 'compare']
+           'benchmark_configs', 'benchmark_datasets', 'sweep_dataset', 'save_results', 'promote', 'profile_fit',
+           'compare']
 
 # %% #69bfcc9e
 import multiprocessing as mp
 import json,os,platform,re,shutil,signal,sqlite3,subprocess,tempfile,time,traceback
-from contextlib import contextmanager
+from contextlib import closing,contextmanager
 from datetime import datetime
 from pathlib import Path
 
@@ -26,7 +27,8 @@ from .analysis import _average_precision,_binary_ap
 from .preprocessing import _take_xy
 from .sklearn import _clean_frame,_schema,sklearn_hist_preprocessor,sklearn_preprocessor
 from .datasets import Dataset,dataset_task,load_data,order_column,split_indices
-from .tools import _max_features,_replacement,_md_table,_num,_TABLE_MODELS,REGRESSION,CLASSIFICATION,MULTILABEL
+from .tools import _max_features,_replacement,_md_table,_num,_read_csv,write_csv,load_datasets,METRICS
+from .tools import forest_suite,sweep,sweep_rows
 
 # %% #7eeb3b23
 pd.set_option("display.notebook_repr_html", False)
@@ -101,15 +103,9 @@ class FitResults(list):
         "Return the compact metrics, timings, and tree summaries as a dataframe."
         return pd.DataFrame(result._row() for result in self)
 
-    def _shared(self, name):
-        values = {getattr(result, name) for result in self}
-        if len(values) != 1: raise ValueError(f"results span several {name}s: {sorted(map(str, values))}")
-        return values.pop()
-
     def save(self, results_dir):
-        "Merge one dataset's results into the README benchmark CSVs."
-        results = {result.model:None if result.get("status") == "timeout" else result for result in self}
-        return save_results(results, self._shared("task"), self._shared("dataset"), results_dir)
+        "Merge results by dataset and task into the README benchmark CSVs."
+        save_results(self, results_dir)
 
     def save_run(self, path):
         "Upsert these rows into a resumable full-precision comparison CSV."
@@ -158,7 +154,7 @@ class _AdaptedModel:
 # %% #fc7ddd54
 _forests = ("FastForest","AutoForest","Autogrow")
 _gbms = ("CatBoost", "XGBoost", "LightGBM", "Perpetual")
-_model_names = {m:_TABLE_MODELS.get(m, m) for m in (*_forests, "RandomForest", "HistGBM", *_gbms)}
+_model_names = (*_forests, "RandomForest", "HistGBM", *_gbms)
 _multilabel_models = (*_forests, "RandomForest", "CatBoost", "XGBoost")
 
 def _make_forest(name, task, missing_values, seed, ff_kwargs):
@@ -263,6 +259,7 @@ def fit_score(name, task, X_train, y_train, X_test, y_test, missing_values, rf_t
     model = make_model(name, task, X_train, missing_values, seed, rf_trees, ff_kwargs)
     model.fit(X_train, y_train)
     result = FitResult(seed=seed, fit=time.perf_counter()-start, model=name, dataset=dataset, task=task)
+    if dataset is not None: result.update(dataset_rows=len(X_train)+len(X_test), dataset_features=np.shape(X_train)[1])
     if name in _forests: result.update(_forest_stats(model, task))
     if name == "HistGBM": result["iterations"] = model.n_iter_ if hasattr(model, "n_iter_") else model[-1].n_iter_
     start = time.perf_counter()
@@ -306,14 +303,17 @@ def fit_scores(
         dataset=dataset, seed=seed) for name in models)
 
 # %% #186057fc
-def _child_call(send, target, args, kwargs, wait_ready):
+def _child_call(send, worker, args):
     try: os.setsid()
     except (AttributeError, PermissionError): pass
     try:
-        if wait_ready: send.send(("ready", None))
-        send.send((True, target(*args, **kwargs)))
+        for result in worker(*args): send.send((True, result))
     except BaseException: send.send((False, traceback.format_exc()))
     finally: send.close()
+
+def _timed_worker(target, args, kwargs, wait_ready):
+    if wait_ready: yield None
+    yield target(*args, **kwargs)
 
 def _stop(process):
     "Stop a child and any workers it created."
@@ -326,8 +326,10 @@ def _stop(process):
         process.join()
 
 def _receive(receive, process):
-    try: return receive.recv()
+    try: ok,result = receive.recv()
     except EOFError: raise RuntimeError(f"subprocess exited with code {process.exitcode} without a result") from None
+    if not ok: raise RuntimeError(result)
+    return result
 
 def call_timed(
     target, # Importable callable, run in a fresh `spawn` process
@@ -340,9 +342,10 @@ def call_timed(
 
 @contextmanager
 def _spawn(worker, *args):
+    from fastforest.bench import _child_call
     context = mp.get_context("spawn")
     receive,send = context.Pipe(False)
-    process = context.Process(target=worker, args=(send, *args))
+    process = context.Process(target=_child_call, args=(send, worker, args))
     with receive:
         with send: process.start()
         try: yield receive,process
@@ -350,16 +353,14 @@ def _spawn(worker, *args):
             if process.is_alive(): _stop(process)
 
 def _call_timed(target, args, kwargs, timeout, *, wait_ready):
-    from fastforest.bench import _child_call
-    with _spawn(_child_call, target, args, kwargs, wait_ready) as (receive,process):
+    from fastforest.bench import _timed_worker
+    with _spawn(_timed_worker, target, args, kwargs, wait_ready) as (receive,process):
         if wait_ready:
             if not receive.poll(30): raise RuntimeError("subprocess did not start within 30 seconds")
-            status,result = _receive(receive, process)
-            if status != "ready": raise RuntimeError(result)
+            _receive(receive, process)
         if not receive.poll(timeout): return None
-        succeeded,result = _receive(receive, process)
+        result = _receive(receive, process)
         process.join(5)
-        if not succeeded: raise RuntimeError(result)
         return result
 
 
@@ -491,10 +492,10 @@ def fit_dataset(
 
 def _score_split(model, prepared, split, rf_trees, ff_kwargs, seed):
     dataset,_,_,missing_values,task = prepared
-    X_tr,y_tr,X_te,y_te,method,n_rows,n_cols = split
+    X_tr,y_tr,X_te,y_te,method,_,_ = split
     result = fit_score(model, task, X_tr, y_tr, X_te, y_te, missing_values, rf_trees, _apply_order(dataset, ff_kwargs),
         dataset=dataset, seed=seed)
-    result.update(split=method, dataset_rows=n_rows, dataset_features=n_cols)
+    result["split"] = method
     return result
 
 def _benchmark(dataset, timeout, runs, retry_timeouts, db_path):
@@ -595,88 +596,116 @@ def benchmark_datasets(
         if output: results.save_run(output)
     return collected
 
+# %% #dd2c7a0e
+def _sweep_worker(dataset, levels, screen_trees, seed, max_rows, data_home):
+    prepared = _load_prepared(dataset, data_home)
+    dataset,_,_,missing,task = prepared
+    X_train,y_train,X_valid,y_valid,split,rows,features = _split_prepared(prepared, max_rows, seed, split_seed=42)
+    baseline = {name:values[0] for name,values in (levels or {}).items()}
+    model = _make_forest("FastForest", task, missing, seed, _apply_order(dataset, baseline))
+    suite = forest_suite(model, levels, multilabel=task == "multilabel")
+    yield dict(dataset=dataset, source_group=dataset, rows=rows, features=features, train_rows=len(X_train),
+        validation_rows=len(X_valid), validation_split=split)
+    yield from sweep(model, X_train, y_train, X_valid, y_valid, suite, screen_trees, seed)
+
+def sweep_dataset(
+    dataset, # Dataset member or string id
+    levels=None, # One-axis parameter sequences, baseline first. None uses standard levels.
+    *,
+    screen_trees=8, # Trees per OOB screening configuration
+    seed=42, # Sampling and forest seed
+    load_timeout=180, # Maximum seconds for startup, dataset loading and splitting
+    screen_timeout=180, # Maximum seconds for the OOB batch
+    validation_timeout=180, # Maximum seconds for full validation
+    max_rows=None, # Optional reproducible dataset row limit
+    data_home=".data", # Dataset cache directory
+):
+    "Return joined rows, OOB fit seconds and full fit seconds. Each phase has a separate timeout."
+    from fastforest.bench import _sweep_worker
+    if min(load_timeout, screen_timeout, validation_timeout, screen_trees) < 1: raise ValueError("trees and timeouts must be positive")
+    with _spawn(_sweep_worker, dataset, levels, screen_trees, seed, max_rows, data_home) as (receive,process):
+        def phase(name, timeout):
+            if not receive.poll(timeout): raise TimeoutError(f"{name} exceeded {timeout} seconds")
+            return _receive(receive, process)
+        meta = phase("dataset loading", load_timeout)
+        screened = phase("OOB screen", screen_timeout)
+        validated = phase("full-tree validation sweep", validation_timeout)
+        process.join(5)
+    return sweep_rows(screened, validated, meta),screened.batch_seconds,validated.batch_seconds
+
 # %% #e81587d3
-_metrics = dict(regression=REGRESSION, classification=CLASSIFICATION, multilabel=MULTILABEL)
+def _check_dataset_meta(path, catalog, dataset, result):
+    "Check membership even when a timeout leaves no measured dimensions."
+    if dataset not in catalog: raise ValueError(f"{dataset} is missing from {path}")
+    if "dataset_rows" not in result: return
+    declared = catalog[dataset]
+    rows,features = declared["rows"],declared["features"]
+    if rows != result["dataset_rows"] or (features is not None and features != result["dataset_features"]):
+        raise ValueError(f"{path} describes {dataset} as {rows} rows, {features} features, "
+            f"but the run measured {result['dataset_rows']} rows and {result['dataset_features']} features; update the metadata")
 
 def save_results(
-    results, # Mapping of model name ('FastForest', 'RandomForest', ...) to `FitResult`, or None for a timeout
-    task, # 'regression', 'classification', or 'multilabel'
-    dataset, # `Dataset` member (or its string id) the results describe
-    results_dir, # Directory holding regression.csv, classification.csv, and multilabel.csv
+    results, # Iterable of FitResult objects, including timeouts
+    results_dir, # Directory holding the dataset catalogue and benchmark CSVs
 ):
-    "Merge model results into the benchmark CSV for `task`, replacing existing rows for `dataset`."
-
-    if task not in _metrics: raise ValueError(f"unknown task: {task!r}")
+    "Check the whole batch, then replace each dataset/model pair in its task's CSV."
+    root = Path(results_dir)
+    path = root/"datasets.csv"
+    catalog = load_datasets(path) if path.exists() else None
     ids = {Dataset.covertype:"covertype_bin", Dataset.walmart_raw:"walmart"}
-    dataset_id = ids.get(dataset, str(dataset))
-    _check_dataset_meta(dataset_id, results, results_dir)
-    keys = [m.key for m in _metrics[task]]
-    cols = ["dataset", "model", *keys, "status", "note"]
-    path = Path(results_dir)/f"{task}.csv"
-    table = pd.read_csv(path, dtype={"status":object, "note":object}) if path.exists() else pd.DataFrame(columns=cols)
-    replaced = (table.dataset == dataset_id)&table.model.isin([_model_names[name] for name in results])
-    rows = []
-    for name,result in results.items():
-        if name in ("AutoForest","Autogrow") and result is not None and not result["sizing_active"]: continue
-        row = dict(dataset=dataset_id, model=_model_names[name], status="", note="")
-        if result is None: row.update(status="timeout", note="timed out")
-        else: row.update({k:result["predict" if k=="proba" else k] for k in keys})
-        rows.append(row)
-    kept,fresh = table[~replaced],pd.DataFrame(rows, columns=cols)
-    out = fresh if kept.empty else kept if fresh.empty else pd.concat([kept, fresh], ignore_index=True)
-    out.to_csv(path, index=False)
+    groups = {}
+    for result in results:
+        task,model = result.task,result.model
+        if task not in METRICS: raise ValueError(f"unknown task: {task!r}")
+        _check_models((model,), task == "multilabel")
+        dataset = ids.get(result.dataset, str(result.dataset))
+        if catalog is not None: _check_dataset_meta(path, catalog, dataset, result)
+        row = dict(dataset=dataset, model=model, status="", note="")
+        if result.get("status") == "timeout": row.update(status="timeout", note="timed out")
+        elif model in ("AutoForest","Autogrow") and not result["sizing_active"]: row = None
+        else: row.update({m.key:result["predict" if m.key=="proba" else m.key] for m in METRICS[task]})
+        groups.setdefault(task, {})[dataset,model] = row
+
+    for task,updates in groups.items():
+        path = root/f"{task}.csv"
+        rows = _read_csv(path) if path.exists() else []
+        rows = [r for r in rows if (r["dataset"],r["model"]) not in updates]
+        columns = ["dataset", "model", *(m.key for m in METRICS[task]), "status", "note"]
+        if rows: columns.extend(k for k in rows[0] if k not in columns)
+        rows.extend(r for r in updates.values() if r is not None)
+        write_csv(path, rows, columns)
 
 # %% #f1d3956f
-def _check_dataset_meta(dataset_id, results, results_dir):
-    "Refuse promotion when a run's measured dataset shape disagrees with datasets.csv."
-    path = Path(results_dir)/"datasets.csv"
-    if not path.exists(): return
-    meta = pd.read_csv(path).set_index("dataset")
-    for result in results.values():
-        if result is None or "dataset_rows" not in result: continue
-        if dataset_id not in meta.index: raise ValueError(f"{dataset_id} is missing from {path}")
-        declared = meta.loc[dataset_id]
-        features = declared.benchmark_detail.split()[0]
-        if int(declared["rows"]) != result["dataset_rows"] or (features.isdigit() and int(features) != result["dataset_features"]):
-            raise ValueError(f"{path} describes {dataset_id} as {int(declared['rows'])} rows, {declared.benchmark_detail}, "
-                f"but the run measured {result['dataset_rows']} rows and {result['dataset_features']} features; update the metadata")
-
 def promote(
     run_ids, # Recorded run ids to publish
     results_dir="tools/results", # README benchmark CSV directory
     db_path=BENCH_DB, # Run-log database holding the runs
 ):
-    "Merge recorded runs into the README benchmark CSVs, one dataset at a time."
-    db = bench_db(db_path)
-    groups = {}
-    for run_id in run_ids:
-        row = db.execute("select * from runs where id=?", (run_id,)).fetchone()
-        if row is None: raise ValueError(f"run {run_id} is not in {db_path}")
-        groups.setdefault((row["task"], row["dataset"]), []).append(dict(row))
-    db.close()
-    for (task,dataset),rows in groups.items():
-        results = FitResults()
-        for row in rows:
-            data = {key:row[key] for key in ("rmse","r2","f1","log_loss","fit","predict","n_trees","status","split",
-                "dataset_rows","dataset_features") if row[key] is not None}
-            data.update(json.loads(row["detail"] or "{}"))
-            results.append(FitResult(data, model=row["model"], dataset=Dataset(dataset), task=task))
-        results.save(results_dir)
+    "Merge recorded runs into the README benchmark CSVs, one file per task."
+    results = FitResults()
+    with closing(bench_db(db_path)) as db:
+        for run_id in run_ids:
+            row = db.execute("select * from runs where id=?", (run_id,)).fetchone()
+            if row is None: raise ValueError(f"run {run_id} is not in {db_path}")
+            data = {k:v for k,v in dict(row).items() if v is not None}
+            results.append(FitResult(**data, **json.loads(row["detail"] or "{}")))
+    results.save(results_dir)
 
 # %% #a1167181
 _IDLE_FRAMES = ("__psynch_cvwait", "kevent", "mach_msg", "semaphore_wait", "swtch_pri",
     "workq_kernreturn", "__ulock_wait", "sched_yield", "wait_and_reset")
 
-def _profile_worker(send, dataset, model, seconds, loops, ff_kwargs, max_rows, data_home, seed):
+def _profile_worker(dataset, model, seconds, loops, ff_kwargs, max_rows, data_home, seed):
     prepared = _load_prepared(dataset, data_home)
     ds,_,_,missing,task = prepared
     X_tr,y_tr = _split_prepared(prepared, max_rows, seed)[:2]
     ff_kw = _apply_order(ds, ff_kwargs)
-    send.send("ready")
+    yield None
     start,i = time.monotonic(),0
     while i == 0 or (i < loops if loops else time.monotonic() - start < seconds + 0.5):
         make_model(model, task, X_tr, missing, seed+i, 100, ff_kw).fit(X_tr, y_tr)
         i += 1
+    yield None  # The parent checks for completion or a fit error when sampling ends.
 
 def _parse_sample_profile(text, top):
     "Parse macOS `sample` top-of-stack output into active percentages, skipping idle wait frames."
@@ -716,7 +745,9 @@ def profile_fit(
         out = Path(td)/"profile.txt"
         with _spawn(_profile_worker, str(Dataset(dataset)), model, seconds, loops, ff_kwargs, max_rows, data_home, seed) as (receive,process):
             _receive(receive, process)
-            subprocess.run([sampler, str(process.pid), str(seconds), "-mayDie", "-file", str(out)], check=True, capture_output=True)
+            try: subprocess.run([sampler, str(process.pid), str(seconds), "-mayDie", "-file", str(out)], check=True, capture_output=True)
+            finally:
+                if receive.poll(): _receive(receive, process)
         return _parse_sample_profile(out.read_text(), top)
 
 # %% #9985a86c
@@ -790,8 +821,8 @@ def compare(
     results = benchmark_datasets(selected, models=models, output=output, resume=resume, timeout=timeout,
         retry_timeouts=retry_timeouts, rf_trees=rf_trees, ff_kwargs=ff_kwargs, max_rows=max_rows, data_home=data_home)
     if save:
-        run_ids = [result["run_id"] for result in results if "run_id" in result]
-        if not run_ids: raise RuntimeError("no recorded runs to promote; run from the repository root")
-        promote(run_ids, results_dir)
+        recorded = FitResults(r for r in results if "run_id" in r)
+        if not recorded: raise RuntimeError("no recorded runs to promote; run from the repository root")
+        recorded.save(results_dir)
     if is_cli(): print(results)
     else: return results

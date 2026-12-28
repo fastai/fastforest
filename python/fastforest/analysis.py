@@ -497,30 +497,35 @@ def feature_relations(X, feature_names=None, n_samples=5000, seed=42):
     order, = clusters.values()
     return FeatureRelations(names, correlation, np.asarray(linkage), order, counts)
 
+def _dependence_row(X, target, n_trees, seed):
+    from .core import FastForest
+    row = np.full(X.shape[1], np.nan)
+    column = X[:,target]
+    observed = ~_missing_mask(column, "")
+    y = column[observed]
+    try: y = y.astype(np.float32)
+    except (TypeError, ValueError): y = _ranks(y).astype(np.float32)
+    split = len(y)*4//5
+    if np.unique(y[split:]).size < 2: return np.nan,row
+    keep = np.arange(X.shape[1]) != target
+    inputs = X[np.ix_(observed,keep)]
+    model = FastForest(n_trees=n_trees, seed=seed+target, allow_new_missing=True).fit(inputs[:split], y[:split])
+    score,drops = _permutation_drops(model, inputs[split:], y[split:], range(inputs.shape[1]), _r2, 1, seed)
+    row[keep] = np.maximum(0, drops[:,0])
+    return score,row
+
 def feature_dependence(X, n_samples=5000, n_trees=25, seed=42, feature_names=None):
     """Predict each feature from the others and measure nonlinear permutation dependencies.
 
     Split each target's observed rows 80/20. Missing predictors stay in the fit. Scores and importances are NaN when the validation target has fewer than two distinct values."""
-    from .core import FastForest
     X = _sample(X, n_samples, seed)
     X,names = _data(X, feature_names)
     if X.shape[1] < 2: raise ValueError("feature dependence requires at least two features")
     if len(X) < 5: raise ValueError("feature dependence requires at least five rows")
     X = X[np.random.default_rng(seed).permutation(len(X))]
     X[X != X] = None  # Treat NumPy NaNs like Arrow nulls for both predictors and targets.
-    scores = np.full(len(names), np.nan)
-    matrix = np.full((len(names), len(names)), np.nan)
-    columns,groups = np.arange(len(names)),range(len(names)-1)
-    for target,column in enumerate(X.T):
-        observed = ~_missing_mask(column, "")
-        y = column[observed]
-        try: y = y.astype(np.float32)
-        except (TypeError, ValueError): y = _ranks(y).astype(np.float32)
-        split = len(y)*4//5
-        if np.unique(y[split:]).size < 2: continue
-        keep = columns != target
-        inputs = X[np.ix_(observed,keep)]
-        model = FastForest(n_trees=n_trees, seed=seed+target, allow_new_missing=True).fit(inputs[:split], y[:split])
-        scores[target],drops = _permutation_drops(model, inputs[split:], y[split:], groups, _r2, 1, seed)
-        matrix[target,keep] = np.maximum(0, drops[:,0])
+    n = len(names)
+    scores = np.empty(n)
+    matrix = np.empty((n,n))
+    for i in range(n): scores[i],matrix[i] = _dependence_row(X, i, n_trees, seed)
     return FeatureDependence(names, scores, matrix)
