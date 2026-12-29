@@ -18,11 +18,6 @@ _MIN_TRACKING_ROWS = 500
 def _seed(value):
     return int(np.random.default_rng().integers(0, 2**63)) if value is None else int(value)
 
-def _loss(pool, forest):
-    valid = np.asarray(forest.oob_counts) > 0
-    if not valid.any(): raise RuntimeError("the forest produced no OOB predictions")
-    return _oob_loss(pool, forest, valid)
-
 def _improvement(baseline, loss): return (baseline-loss)/baseline if baseline else 0.
 
 def _chosen_level(requested, losses, baseline):
@@ -36,7 +31,6 @@ def _chosen_level(requested, losses, baseline):
 class _Auto:
     def __init__(self, autogrow=False, tree_batch_size=32, min_improvement=.01, keep_last_batch=False, max_trees=512, **kwargs):
         if "n_trees" in kwargs or "oob" in kwargs: raise TypeError(f"{type(self).__name__} controls n_trees and oob")
-        if kwargs.get("detrend"): raise TypeError(f"{type(self).__name__} does not support detrend yet")
         super().__init__(n_trees=None, oob=autogrow, **kwargs)
         if tree_batch_size<1: raise ValueError("tree_batch_size must be positive")
         if not 0<min_improvement<1: raise ValueError("min_improvement must be in (0, 1)")
@@ -55,11 +49,10 @@ class _Auto:
     def __repr__(self): return f"{type(self).__name__}(autogrow={self.autogrow})"
 
     def _keeps_statistics(self, X, y):
-        "Fit the encoder on a bounded sample: does any column keep a target statistic?"
+        "Whether any column keeps a target statistic on a bounded sample of the data."
         rows = min(len(X), 50_000)
         indices = np.sort(_sample_indices(len(X), rows, self.seed_, 6)) if rows < len(X) else None
-        encoder = _TrainingPool(self, *_take_xy(X, y, indices), self.seed_, rows).encoder
-        return encoder.has_statistics
+        return _TrainingPool(self, *_take_xy(X, y, indices), self.seed_).encoder.has_statistics
 
     def _size_samples(self, X, y, sample_scale):
         for name,value in self._requested.items(): setattr(self, name, value)
@@ -122,11 +115,11 @@ class _Auto:
         tracking = np.asarray(_sample_indices(len(pool.target), pool.tracking_rows, self.seed_, 4))
         def fit_batch(): return fit(int(rng.integers(0,2**63)), tracking)
         forest = fit_batch()
-        loss = _loss(pool, forest)
+        loss,_ = _oob_loss(pool, forest)
         self.tree_history_ = [dict(trees=self.tree_batch_size, loss=loss, improvement=None, accepted=True)]
         while loss > 0 and forest.n_trees+self.tree_batch_size<=self.max_trees:
             combined = forest.combined(fit_batch())
-            new_loss = _loss(pool, combined)
+            new_loss,_ = _oob_loss(pool, combined)
             improvement = _improvement(loss, new_loss)
             accepted = improvement>=self.min_improvement
             self.tree_history_.append(dict(trees=combined.n_trees, loss=new_loss, improvement=improvement, accepted=accepted))

@@ -120,7 +120,7 @@ STANDARD_ALTERNATIVES = {
     "replacement":(True,False), "max_node_samples":(160,640,2560), "max_cuts":(None,31,15),
     "split_prior_rows":(1.,3.,5.,8.), "class_weight_power":(.25,.5,1.),
     "max_labels":(4,8,16,32,None),
-    "multilabel_split":("entropy_unweighted","entropy_uniform","gaussian_node_std"),
+    "multilabel_split":("entropy_unweighted","gaussian_node_std"),
     "stat_components":(1,2,4),
     "cutoff_divisor":(), "random_splitter":(True,),
     "max_features":("capped_sqrt",.6,.9,1.,"sqrt")}
@@ -177,10 +177,11 @@ def _prediction_loss(pool, prediction, target):
 def _tree_means(forest):
     return np.asarray(forest.tree_structures).mean(axis=0).tolist()
 
-def _oob_loss(pool, forest, valid):
-    expected = pool.target[np.asarray(forest.oob_indices)[valid]]
-    predicted = forest.oob_prediction if pool.classes is None else forest.oob_decision_function
-    return _prediction_loss(pool, np.asarray(predicted)[valid], expected)
+def _oob_loss(pool, forest):
+    predicted,counts,indices = forest.oob
+    valid = np.asarray(counts) > 0
+    if not valid.any(): raise RuntimeError("the forest produced no OOB predictions")
+    return _prediction_loss(pool, np.asarray(predicted)[valid], pool.target[np.asarray(indices)[valid]]),valid
 
 class _Sweep:
     def __init__(self, model, X, y, configs, seed, trees, oob):
@@ -200,25 +201,24 @@ class _Sweep:
         plans = [self.plan(i, scale) for i in range(len(self.configs))]
         self.pool_rows = max(plan[2] for plan in plans)
         self.groups = {}
-        for i,(_,sample,rows,replacement) in enumerate(plans):
+        for i,(_,_,rows,_) in enumerate(plans):
             params = self.configs[i][1]
-            if oob:
-                if not replacement and sample >= rows: raise ValueError(f"configuration {params} leaves no rows for OOB evaluation")
-                sample,rows = plans[0][1],self.pool_rows
-            key = sample,rows,params.get("target_statistics", model.target_statistics),params.get("stat_components", model.stat_components)
+            stats_key = params.get("target_statistics", model.target_statistics),params.get("stat_components", model.stat_components)
+            key = stats_key if oob else (*stats_key, rows, params["bootstrap_fraction"], params["bootstrap_max"])
             self.groups.setdefault(key, []).append(i)
 
     def pools(self, score_train=True):
         from .core import _TrainingPool,_pool_indices
         if self.oob: indices = _pool_indices(self.rows, self.pool_rows, self.seed)
-        for (sample,rows,ts,sc),group in self.groups.items():
+        for key,group in self.groups.items():
             started = perf_counter()
-            if not self.oob: indices = _pool_indices(self.rows, rows, self.seed)
+            if not self.oob: indices = _pool_indices(self.rows, key[2], self.seed)
             X,y = _take_xy(self.X, self.y, indices)
-            pool = _TrainingPool(self.model, X, y, self.seed, sample, dict(target_statistics=ts, stat_components=sc))
+            stats = dict(target_statistics=key[0], stat_components=key[1])
+            baseline = 0 if self.oob else group[0]
+            pool = _TrainingPool(self.model, X, y, self.seed, lambda scale: self.plan(baseline, scale), stats)
             elapsed = perf_counter()-started
-            X = pool.encoder.transform(X) if score_train else None
-            yield group,pool,X,elapsed
+            yield group,pool,(pool.encoder.transform(X) if score_train else None),elapsed
 
     def plan(self, i, scale):
         from .core import _fit_plan
@@ -242,8 +242,7 @@ def screen(model, X, y, configs=None, trees=8, seed=None):
         forests = pool.fit(native_configs, oob_rows=pool.tracking_rows)
         batch_seconds += perf_counter()-started
         for i,forest in zip(group, forests):
-            valid = np.asarray(forest.oob_counts) > 0
-            loss = _oob_loss(pool, forest, valid)
+            loss,valid = _oob_loss(pool, forest)
             train_loss = _prediction_loss(pool, _predict(task, forest, training), pool.target)
             results[i] = ScreenResult(*configs[i], loss, train_loss, float(valid.mean()), len(valid), *_tree_means(forest))
     return ScreenReport(task, trees, sweep.pool_rows, batch_seconds, tuple(results))

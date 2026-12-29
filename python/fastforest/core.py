@@ -1,7 +1,6 @@
 import numpy as np,pyarrow as pa
 
 from ._core import Forest as _Forest
-from ._core import ClassifierForest as _ClassifierForest
 from ._core import _defaults as _native_defaults
 from ._core import _fit_plan,_load_model,_sample_indices
 from ._core import __version__
@@ -16,9 +15,13 @@ __all__ = ["FastForest", "FastForestClassifier", "load", "ColumnInfo", "Importan
 
 def _target(y, *, regression=False):
     "Validate a one-dimensional target, converting regression values to contiguous float32."
+    label_error = "integer class labels must fit in signed 64-bit integers; pass larger identifiers as strings"
+    def _bad_int(seq): return any(isinstance(v, (int,np.integer)) and not -2**63 <= int(v) < 2**63 for v in seq)
+    if not regression and isinstance(y, (list,tuple)) and _bad_int(y): raise ValueError(label_error)
     y = np.asarray(y)
     if y.ndim != 1: raise ValueError("y must be a one-dimensional array")
     if not regression:
+        if y.dtype == np.uint64 and np.any(y >= 2**63) or y.dtype == object and _bad_int(y): raise ValueError(label_error)
         if _has_missing(y): raise ValueError("class labels cannot be missing")
         return y
     try: return np.ascontiguousarray(y, dtype=np.float32)
@@ -100,37 +103,38 @@ def _pool_indices(n_rows, pool_rows, seed):
 
 class _TrainingPool:
     "Encode the selected rows once for all fits on this pool."
-    def __init__(self, model, X, y, seed, sample_rows, statistics=None):
+    def __init__(self, model, X, y, seed, plan=None, statistics=None):
         stats = model._stat_options()
         if statistics: stats.update(statistics)
-        self.encoder = _Encoder(model.missing_values, model.date_columns, model.allow_new_missing, seed, stats, model.order, sample_rows,
-            detrend=getattr(model, "detrend", False))
         self.multilabel,self.label_weights = False,None
         self.classes,self.sample_scale = None,1
         if not isinstance(model, FastForestClassifier):
             self.target = _target(y, regression=True)
-            self.encoded = self.encoder.fit_transform(X, y=self.target)
+            fit_kw = dict(y=self.target)
         elif _is_multilabel(y):
             self.multilabel = True
             self.classes,self.target = _multilabel_matrix(y)
             self.label_weights = _label_weights(model.label_weights, self.classes)
-            self.encoded = self.encoder.fit_transform(X, y_multilabel=(self.target, self.label_weights))
+            fit_kw = dict(y_multilabel=(self.target, self.label_weights))
         else:
             if model.label_weights is not None: raise ValueError("label_weights requires multi-label targets")
             self.classes,self.target = _class_vector(y)
             self.sample_scale = len(self.classes)-1
-            self.encoded = self.encoder.fit_transform(X, y_class=(self.target, len(self.classes)))
+            fit_kw = dict(y_class=(self.target, len(self.classes)))
+        self.plan = None if plan is None else plan(self.sample_scale)
+        sample_rows = None if self.plan is None else self.plan[1]
+        self.encoder = _Encoder(model.missing_values, model.date_columns, model.allow_new_missing, seed, stats, model.order, sample_rows)
+        self.encoded = self.encoder.fit_transform(X, **fit_kw)
         self.tracking_rows = min(len(self.target), 40_000*self.sample_scale)
 
     def fit(self, configs, *, oob_rows=None, tracking=None):
         "Fit one native forest per configuration."
-        native,trend = self.encoder._native,self.encoder.trend
         if self.multilabel:
-            return _ClassifierForest.fit_multilabel(self.encoded, self.target, native, configs,
+            return _Forest.fit_multilabel(self.encoded, self.target, configs,
                 label_weights=self.label_weights, oob_rows=oob_rows, tracking=tracking)
         if self.classes is not None:
-            return _ClassifierForest.fit(self.encoded, self.target, len(self.classes), native, configs, oob_rows=oob_rows, tracking=tracking)
-        return _Forest.fit(self.encoded, self.target, native, configs, oob_rows=oob_rows, tracking=tracking, trend=trend)
+            return _Forest.fit_classification(self.encoded, self.target, len(self.classes), configs, oob_rows=oob_rows, tracking=tracking)
+        return _Forest.fit(self.encoded, self.target, configs, oob_rows=oob_rows, tracking=tracking)
 
 def _original_indices(pool_indices, local_indices):
     "Map fitted-pool rows back to the caller's original row positions."
@@ -144,21 +148,15 @@ def _saved_parameters(model):
 
 def load(path):
     "Load a portable `.ffm` regression or classification model."
-    task,encoder,regression,classifier,params,classes = _load_model(str(path))
+    is_classifier,encoder,forest,params,classes = _load_model(str(path))
     params = dict(params)
     adapted = _Encoder.from_native(encoder)
-    params.update(missing_values=adapted.markers, date_columns=adapted.date_columns.copy() or None)
-    if task == 0: return _finish_regression(FastForest(**params), adapted, regression, None)
+    params.update(missing_values=adapted.markers, date_columns=None if encoder.auto_dates else adapted.date_columns.copy())
+    if not is_classifier: return _finish_regression(FastForest(**params), adapted, forest, None)
     model = FastForestClassifier(**params)
     model.classes_ = np.asarray(classes)
     model.n_classes_ = len(model.classes_)
-    return _finish_classifier(model, adapted, classifier, None, None)
-
-def _native_max_features(value):
-    "Check the public feature selection: 'capped_sqrt', 'sqrt', or a float in (0, 1]."
-    if value in ("capped_sqrt", "sqrt"): return value
-    if isinstance(value, (float, np.floating)) and np.isfinite(value) and 0 < value <= 1: return float(value)
-    raise ValueError("max_features must be 'capped_sqrt', 'sqrt', or a float in (0, 1]")
+    return _finish_classifier(model, adapted, forest, None, None)
 
 _STAT_PARAMS = ("target_statistics", "min_rows_per_level", "min_stat_agreement", "stat_components", "frequency", "natural_sort")
 
@@ -172,7 +170,7 @@ def _native_config(params, plan, seed, oob, multilabel):
         max_node_samples=params["max_node_samples"], max_cuts=params.get("max_cuts", _REG_DEFAULTS["max_cuts"]),
         split_prior_rows=params.get("split_prior_rows", _REG_DEFAULTS["split_prior_rows"]),
         class_weight_power=power, cutoff_divisor=params["cutoff_divisor"], seed=seed, oob=oob,
-        random_splitter=params["random_splitter"], max_features=_native_max_features(params["max_features"]),
+        random_splitter=params["random_splitter"], max_features=params["max_features"],
         max_labels=params.get("max_labels", _CLASS_DEFAULTS["max_labels"]),
         multilabel_split=params.get("multilabel_split", _CLASS_DEFAULTS["multilabel_split"]))
 
@@ -185,24 +183,23 @@ def _finish_common(model, encoder, native, pool_indices):
     model.date_columns_ = encoder.date_columns
     model.column_info_ = encoder.column_info
     model.feature_importances_ = encoder.aggregate(native.feature_importances)
-    model.oob_counts_ = native.oob_counts
-    model.oob_indices_ = _original_indices(pool_indices, native.oob_indices)
+    oob = native.oob
+    oob_values,model.oob_counts_,local_oob = oob if oob is not None else (None, None, None)
+    model.oob_indices_ = _original_indices(pool_indices, local_oob)
     structures = np.asarray(native.tree_structures, dtype=np.int64)
     model.tree_node_counts_,model.tree_leaf_counts_,model.tree_depths_ = structures.T
+    return oob_values,local_oob
 
 def _finish_regression(model, encoder, native, pool_indices):
     "Attach native regression results to a fitted public estimator."
-    _finish_common(model, encoder, native, pool_indices)
-    model.oob_prediction_ = native.oob_prediction
+    model.oob_prediction_,_ = _finish_common(model, encoder, native, pool_indices)
     return model
 
 def _finish_classifier(model, encoder, native, pool_indices, target):
     "Attach native classification results to a fitted public estimator."
-    _finish_common(model, encoder, native, pool_indices)
+    model.oob_decision_function_,local_oob = _finish_common(model, encoder, native, pool_indices)
     model.multilabel_ = bool(native.is_multilabel)
     model.prediction_trees_per_batch_ = native.prediction_trees_per_batch
-    model.oob_decision_function_ = native.oob_decision_function
-    local_oob = native.oob_indices
     model.oob_score_ = None
     if model.oob and target is not None:
         valid = model.oob_counts_ > 0
@@ -230,14 +227,11 @@ class _ForestFacade:
         if len(X) != len(y): raise ValueError(f"X has {len(X)} rows but y has {len(y)} values")
         classifier = isinstance(self, FastForestClassifier)
         def plan(scale): return _fit_plan(len(X), trees, self.bootstrap_fraction, self.bootstrap_max, self.replacement, self.oob, scale, classifier)
-        estimate = _estimated_sample_scale(y, seed) if classifier else 1
-        resolved = plan(estimate)
-        self.replacement_ = resolved[3]
-        indices = _pool_indices(len(X), resolved[2], seed)
-        pool = _TrainingPool(self, *_take_xy(X, y, indices), seed, resolved[1])
-        if pool.sample_scale != estimate: resolved = plan(pool.sample_scale)
+        indices = _pool_indices(len(X), plan(_estimated_sample_scale(y, seed) if classifier else 1)[2], seed)
+        pool = _TrainingPool(self, *_take_xy(X, y, indices), seed, plan)
+        self.replacement_ = pool.plan[3]
         def fit_batch(seed, tracking=None):
-            config = _native_config(_ForestFacade.get_params(self), resolved, seed, self.oob, pool.multilabel)
+            config = _native_config(_ForestFacade.get_params(self), pool.plan, seed, self.oob, pool.multilabel)
             return pool.fit([config], tracking=tracking)[0]
         native = grow(fit_batch, pool) if grow else fit_batch(seed)
         if not classifier: return _finish_regression(self, pool.encoder, native, indices)
@@ -272,24 +266,23 @@ class _ForestFacade:
         if self._model is None: raise RuntimeError(f"{type(self).__name__} must be fitted before analysis")
         return partial_dependence(self, X, features, **kwargs)
 
+    def _saved_classes(self): return []
+
     def save(self, path):
         "Save this fitted model and preprocessing schema to a portable `.ffm` file."
         if self._model is None: raise RuntimeError(f"{type(self).__name__} must be fitted before saving")
-        extra = (self.classes_.tolist(),) if isinstance(self, FastForestClassifier) else ()
-        self._model.save(str(path), self._encoder._native, _saved_parameters(self), *extra)
+        self._model.save(str(path), self._encoder._native, _saved_parameters(self), self._saved_classes())
 
     def save_executable(self, output):
         "Build a standalone native executable containing this fitted model."
         if self._model is None: raise RuntimeError(f"{type(self).__name__} must be fitted before compilation")
-        extra = (self.classes_.tolist(),) if isinstance(self, FastForestClassifier) else ()
-        self._model.compile(str(output), self._encoder._native, _saved_parameters(self), *extra)
+        self._model.compile(str(output), self._encoder._native, _saved_parameters(self), self._saved_classes())
 
     def get_params(self):
         "Return constructor parameters."
         return {name:getattr(self, name) for name in self._param_names}
 
-    def _stat_options(self):
-        return {name:getattr(self, name) for name in _STAT_PARAMS}
+    def _stat_options(self): return {name:getattr(self, name) for name in _STAT_PARAMS}
 
     def __repr__(self):
         args = f"n_trees={self.n_trees}, min_node_size={self.min_node_size}"
@@ -302,13 +295,12 @@ class FastForest(_ForestFacade):
     def __init__(self, n_trees=_REG_DEFAULTS["n_trees"], min_node_size=_REG_DEFAULTS["min_node_size"],
         bootstrap_fraction=_REG_DEFAULTS["bootstrap_fraction"], bootstrap_max=_REG_DEFAULTS["bootstrap_max"], replacement=None,
         max_node_samples=_REG_DEFAULTS["max_node_samples"], max_cuts=_REG_DEFAULTS["max_cuts"],
-        split_prior_rows=_REG_DEFAULTS["split_prior_rows"],
-        cutoff_divisor=_REG_DEFAULTS["cutoff_divisor"], random_splitter=_REG_DEFAULTS["random_splitter"],
-        max_features=_REG_DEFAULTS["max_features"], seed=_REG_DEFAULTS["seed"], oob=_REG_DEFAULTS["oob"], missing_values=None,
-        date_columns=None, allow_new_missing=_REG_DEFAULTS["allow_new_missing"],
+        split_prior_rows=_REG_DEFAULTS["split_prior_rows"], cutoff_divisor=_REG_DEFAULTS["cutoff_divisor"],
+        random_splitter=_REG_DEFAULTS["random_splitter"], max_features=_REG_DEFAULTS["max_features"], seed=_REG_DEFAULTS["seed"],
+        oob=_REG_DEFAULTS["oob"], missing_values=None, date_columns=None, allow_new_missing=_REG_DEFAULTS["allow_new_missing"],
         target_statistics=_REG_DEFAULTS["target_statistics"], min_rows_per_level=_REG_DEFAULTS["min_rows_per_level"],
-        min_stat_agreement=_REG_DEFAULTS["min_stat_agreement"], stat_components=_REG_DEFAULTS["stat_components"], frequency=_REG_DEFAULTS["frequency"],
-        natural_sort=_REG_DEFAULTS["natural_sort"], order=None, detrend=False):
+        min_stat_agreement=_REG_DEFAULTS["min_stat_agreement"], stat_components=_REG_DEFAULTS["stat_components"],
+        frequency=_REG_DEFAULTS["frequency"], natural_sort=_REG_DEFAULTS["natural_sort"], order=None):
         self._init_params(locals())
 
     def predict(self, X):
@@ -369,10 +361,12 @@ class FastForestClassifier(_ForestFacade):
         if self.multilabel_: return (self.predict_proba(X) >= .5).astype(np.uint8)
         return self.classes_[self._encoder.predict(self._model, X)]
 
+    def _saved_classes(self): return self.classes_.tolist()
+
     def predict_file(self, input, output, batch_size=65_536, proba=False):
         "Stream class predictions or probabilities with bounded memory."
         if self._model is None: raise RuntimeError("FastForestClassifier must be fitted before prediction")
-        self._model.predict_file(self._encoder._native, self.classes_.tolist(), str(input), str(output), batch_size, proba)
+        self._model.predict_file(self._encoder._native, str(input), str(output), batch_size, proba, self._saved_classes())
 
 from .analysis import (Explanation, FeatureDependence, FeatureRelations, Importance, PartialDependence,
     _average_precision, _binary_codes, drop_column_importance, feature_dependence, feature_relations, partial_dependence, permutation_importance,

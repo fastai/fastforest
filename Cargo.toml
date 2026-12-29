@@ -24,23 +24,8 @@ doctest = false
 test = false
 
 [[bin]]
-name = "fastforest-compile"
-path = "src/bin/fastforest-compile.rs"
-test = false
-
-[[bin]]
-name = "fastforest-fit"
-path = "src/bin/fastforest-fit.rs"
-test = false
-
-[[bin]]
-name = "fastforest-predict"
-path = "src/bin/fastforest-predict.rs"
-test = false
-
-[[bin]]
-name = "fastforest-convert"
-path = "src/bin/fastforest-convert.rs"
+name = "fastforest"
+path = "src/bin/fastforest.rs"
 test = false
 
 [[bin]]

@@ -3,17 +3,21 @@ use std::fs::File;
 use std::process::Command;
 use std::sync::Arc;
 
-use arrow_array::{ArrayRef, BooleanArray, DictionaryArray, Float32Array, Float64Array, Int32Array, Int64Array, RecordBatch, StringArray, UInt8Array};
+use arrow_array::{
+    ArrayRef, BooleanArray, DictionaryArray, Float32Array, Float64Array, Int32Array, Int64Array, RecordBatch, StringArray, UInt8Array, UInt64Array,
+};
 use arrow_ipc::{reader::FileReader, writer::FileWriter};
 use arrow_schema::{Field, Schema};
 use fastforest::{
-    ClassifierForest, Config, CsvSample, CsvViewOptions, Encoder, EncoderOptions, FileFitOptions, SavedModel, SavedValue, StatContext, StatTarget, Task,
-    compile_model, convert_csv_to_arrow, fit_file, predict_file, view_csv,
+    ClassifierForest, Config, CsvSample, CsvViewOptions, Encoder, FileFitOptions, FitOptions, SavedModel, SavedValue, StatTarget, Task, compile_model,
+    convert_csv_to_arrow, fit_file, predict_file, view_csv,
 };
 use ndarray::Array2;
 
-fn options(target: &str, n_trees: usize) -> FileFitOptions {
-    FileFitOptions { targets: vec![target.into()], n_trees: Some(n_trees), config: Config { seed: Some(42), ..Config::default() }, ..FileFitOptions::default() }
+fn options(task: Task, target: &str, n_trees: usize) -> FileFitOptions {
+    let mut opts = FileFitOptions::for_task(task);
+    (opts.targets, opts.n_trees, opts.config.seed) = (vec![target.into()], Some(n_trees), Some(42));
+    opts
 }
 
 fn write_arrow(path: &std::path::Path, cols: Vec<(&str, ArrayRef)>) -> RecordBatch {
@@ -27,11 +31,9 @@ fn write_arrow(path: &std::path::Path, cols: Vec<(&str, ArrayRef)>) -> RecordBat
 
 #[test]
 fn mixed_file_and_model_story() {
-    fastforest::cli::run_fit(["fastforest-fit", "--help"]).unwrap();
-    fastforest::cli::run_predict(["fastforest-predict", "--help"]).unwrap();
-    fastforest::cli::run_convert(["fastforest-convert", "--help"]).unwrap();
+    fastforest::cli::run(["fastforest", "--help"]).unwrap();
+    for sub in ["fit", "predict", "convert", "compile"] { fastforest::cli::run(["fastforest", sub, "--help"]).unwrap(); }
     fastforest::cli::run_view(["viewcsv", "--help"]).unwrap();
-    fastforest::cli::run_compile(["fastforest-compile", "--help"]).unwrap();
     let directory = tempfile::tempdir().unwrap();
     let data = directory.path().join("mixed.csv");
     let mut csv = String::from("number,color,target,label\n");
@@ -60,9 +62,9 @@ fn mixed_file_and_model_story() {
         "dataset,fit_seconds\na,1.23\nb,2.35\n"
     );
 
-    let unknown = fit_file(&data, &FileFitOptions { order: Some("nope".into()), ..options("target", 12) });
+    let unknown = fit_file(&data, &FileFitOptions { order: Some("nope".into()), ..options(Task::Regression, "target", 12) });
     assert!(unknown.unwrap_err().to_string().contains("unknown order column"));
-    let regression = fit_file(&data, &FileFitOptions { order: Some("label".into()), ..options("target", 12) }).unwrap();
+    let regression = fit_file(&data, &FileFitOptions { order: Some("label".into()), ..options(Task::Regression, "target", 12) }).unwrap();
     let model_path = directory.path().join("regression.ffm");
     regression.save(&model_path).unwrap();
     #[cfg(unix)]
@@ -77,7 +79,7 @@ fn mixed_file_and_model_story() {
     assert_eq!(output.lines().count(), 241);
     assert_eq!(output.lines().next(), Some("prediction"));
 
-    let classifier = fit_file(&data, &FileFitOptions { task: Task::Classification, ..options("label", 12) }).unwrap();
+    let classifier = fit_file(&data, &options(Task::Classification, "label", 12)).unwrap();
     let probabilities = directory.path().join("probabilities.csv");
     predict_file(&classifier, &data, &probabilities, 19, true).unwrap();
     let output = fs::read_to_string(probabilities).unwrap();
@@ -91,7 +93,7 @@ fn mixed_file_and_model_story() {
         ("target", Arc::new(Float32Array::from_iter_values((0..240).map(|row| row as f32 * 0.5 + (row % 3) as f32 * 4.)))),
         ("label", Arc::new(StringArray::from((0..240).map(|row| ["low", "middle", "high"][row % 3]).collect::<Vec<_>>()))),
     ]);
-    let model = fit_file(&arrow, &FileFitOptions { task: Task::Classification, ..options("label", 12) }).unwrap();
+    let model = fit_file(&arrow, &options(Task::Classification, "label", 12)).unwrap();
     let arrow_predictions = directory.path().join("arrow-predictions.arrow");
     predict_file(&model, &arrow, &arrow_predictions, 19, true).unwrap();
     let reader = FileReader::try_new(File::open(&arrow_predictions).unwrap(), None).unwrap();
@@ -103,7 +105,7 @@ fn mixed_file_and_model_story() {
     fs::write(&numeric_csv, numeric).unwrap();
     let numeric_arrow = directory.path().join("numeric.arrow");
     convert_csv_to_arrow(&numeric_csv, &numeric_arrow, 23).unwrap();
-    let model = fit_file(&numeric_arrow, &options("target", 8)).unwrap();
+    let model = fit_file(&numeric_arrow, &options(Task::Regression, "target", 8)).unwrap();
     let output = directory.path().join("predictions.arrow");
     predict_file(&model, &numeric_arrow, &output, 17, false).unwrap();
     let reader = FileReader::try_new(File::open(output).unwrap(), None).unwrap();
@@ -111,25 +113,29 @@ fn mixed_file_and_model_story() {
 
     // Typed integer classes sort numerically (2 before 10) and fit_file auto-detects dates unless explicitly overridden.
     let typed_arrow = directory.path().join("typed.arrow");
-    write_arrow(&typed_arrow, vec![
+    let typed_batch = write_arrow(&typed_arrow, vec![
         ("when", Arc::new(StringArray::from_iter_values((0..40).map(|r| format!("2024-01-{:02}", (r % 28) + 1))))),
         ("cls", Arc::new(Int64Array::from_iter_values((0..40).map(|r| if r % 2 == 0 { 10 } else { 2 })))),
     ]);
-    let auto_dated = fit_file(&typed_arrow, &FileFitOptions { task: Task::Classification, ..options("cls", 4) }).unwrap();
-    assert_eq!(auto_dated.encoder().date_columns(), vec![(0, "%Y-%m-%d".to_owned())]);
+    let auto_dated = fit_file(&typed_arrow, &options(Task::Classification, "cls", 4)).unwrap();
+    assert_eq!(auto_dated.encoder().date_columns(), &[(0, "%Y-%m-%d".to_owned())]);
+    assert_eq!(
+        SavedModel::from_bytes(&auto_dated.to_bytes().unwrap()).unwrap().encoder().display_arrow(&typed_batch.project(&[0]).unwrap(), Some(&[0])).unwrap()[0]
+            [0], SavedValue::Int(2024)
+    );
     let typed_proba = directory.path().join("typed_proba.csv");
     predict_file(&auto_dated, &typed_arrow, &typed_proba, 20, true).unwrap();
     assert_eq!(fs::read_to_string(&typed_proba).unwrap().lines().next(), Some("proba_2,proba_10"));
-    let no_dates = fit_file(&typed_arrow, &FileFitOptions { task: Task::Classification, date_columns: Some(vec![]), ..options("cls", 4) }).unwrap();
+    let no_dates = fit_file(&typed_arrow, &FileFitOptions { date_columns: Some(vec![]), ..options(Task::Classification, "cls", 4) }).unwrap();
     assert!(no_dates.encoder().date_columns().is_empty());
     let cli_model = directory.path().join("typed_cli.ffm");
     let cli = [
-        "fastforest-fit", typed_arrow.to_str().unwrap(), "--task", "classification", "--target", "cls", "--n-trees", "4", "--seed", "42", "-o",
+        "fastforest", "fit", typed_arrow.to_str().unwrap(), "--task", "classification", "--target", "cls", "--n-trees", "4", "--seed", "42", "-o",
         cli_model.to_str().unwrap(), "--date-column", "none",
     ];
-    fastforest::cli::run_fit(cli).unwrap();
+    fastforest::cli::run(cli).unwrap();
     assert!(SavedModel::load(&cli_model).unwrap().encoder().date_columns().is_empty());
-    assert!(fastforest::cli::run_fit(cli.into_iter().chain(["--date-column", "when=%Y-%m-%d"])).is_err());
+    assert!(fastforest::cli::run(cli.into_iter().chain(["--date-column", "when=%Y-%m-%d"])).is_err());
 
     // Dictionary value-nulls (non-null keys pointing to null dictionary values) and float NaN targets are rejected as missing.
     let dict_vals = Arc::new(StringArray::from(vec![Some("0"), None, Some("1")]));
@@ -137,11 +143,11 @@ fn mixed_file_and_model_story() {
     let dict_arrow = directory.path().join("dict_null.arrow");
     write_arrow(&dict_arrow, vec![("x", Arc::new(Int64Array::from_iter_values(0..4))), ("y", dict_null)]);
     for task in [Task::Classification, Task::Regression, Task::MultiLabel] {
-        assert!(fit_file(&dict_arrow, &FileFitOptions { task, ..options("y", 4) }).unwrap_err().to_string().contains("cannot be missing"));
+        assert!(fit_file(&dict_arrow, &options(task, "y", 4)).unwrap_err().to_string().contains("cannot be missing"));
     }
     let nan_arrow = directory.path().join("nan_cls.arrow");
     write_arrow(&nan_arrow, vec![("x", Arc::new(Int64Array::from_iter_values(0..4))), ("y", Arc::new(Float64Array::from(vec![0.0, 1.0, f64::NAN, 0.0])))]);
-    assert!(fit_file(&nan_arrow, &FileFitOptions { task: Task::Classification, ..options("y", 4) }).unwrap_err().to_string().contains("cannot be missing"));
+    assert!(fit_file(&nan_arrow, &options(Task::Classification, "y", 4)).unwrap_err().to_string().contains("cannot be missing"));
 }
 
 #[test]
@@ -152,7 +158,7 @@ fn multilabel_file_and_cli_story() {
     for r in 0..240 { csv.push_str(&format!("{r},{},{},{},1.0\n", colors[r % 3], u8::from(r >= 120), r % 3 == 0)); }
     fs::write(&csv_path, csv).unwrap();
     let run = |args: &[&str]| {
-        fastforest::cli::run_fit(["fastforest-fit", csv_path.to_str().unwrap(), "-o", model_path.to_str().unwrap()].into_iter().chain(args.iter().copied()))
+        fastforest::cli::run(["fastforest", "fit", csv_path.to_str().unwrap(), "-o", model_path.to_str().unwrap()].into_iter().chain(args.iter().copied()))
     };
     run(&[
         "--task", "multilabel", "--target", "l0,l1", "--target", "l2", "--n-trees", "12", "--seed", "42", "--max-labels", "2", "--max-cuts", "none",
@@ -188,20 +194,21 @@ fn multilabel_file_and_cli_story() {
         label_weights: vec![("l0".into(), 2.5), ("l2".into(), 0.0)], config: Config { max_cuts: Some(15), seed: Some(42), ..Config::classification() },
         ..FileFitOptions::for_task(Task::MultiLabel) };
     let SavedModel::Classification { encoder: f_enc, forest: f_forest, .. } = fit_file(&arrow_path, &opts).unwrap() else { panic!() };
-    let (pred_batch, markers, w) = (full.project(&[0, 1]).unwrap(), vec![SavedValue::Text(String::new()); 2], [2.5f32, 1.0, 0.0]);
+    let (pred_batch, w) = (full.project(&[0, 1]).unwrap(), [2.5f32, 1.0, 0.0]);
     let y = Array2::from_shape_fn((240, 3), |(r, c)| u8::from([r >= 120, r % 3 == 0, r % 5 == 0][c]));
-    let ctx = StatContext { target: Some(StatTarget::MultiLabel { labels: y.as_slice().unwrap(), m: 3, weights: Some(&w) }), order_column: None,
-        agreement_sample_rows: 240, detrend: false };
-    let (enc, x, _) = Encoder::fit_arrow(&pred_batch, &markers, false, Some(vec![]), Some(42), &EncoderOptions::default(), ctx).unwrap();
+    let fit_opts = FitOptions { date_columns: Some(&[]), agreement_sample_rows: Some(240), seed: Some(42), ..FitOptions::default() };
+    let (enc, x) = Encoder::fit_arrow(&pred_batch, Some(StatTarget::MultiLabel { labels: y.as_slice().unwrap(), m: 3, weights: Some(&w) }), &fit_opts).unwrap();
     let cfg = Config { n_trees: 12, sample_rows: Some(240), replacement: true, ..opts.config.clone() };
-    let mem_p = ClassifierForest::fit_multilabel(x.view(), &enc, y.view(), Some(&w), &cfg, None).unwrap()
-        .predict_proba(enc.transform_arrow(&pred_batch).unwrap().view()).unwrap();
+    let mem_p =
+        ClassifierForest::fit_multilabel(&x, y.view(), Some(&w), &cfg, None).unwrap().predict_proba(enc.transform_arrow(&pred_batch).unwrap().view()).unwrap();
     let file_p = f_forest.predict_proba(f_enc.transform_arrow(&pred_batch).unwrap().view()).unwrap();
     assert!(mem_p.iter().zip(file_p).all(|(a, b)| a.to_bits() == b.to_bits()));
 
     for bad in [
         &["--task", "regression", "--target", "l0,l1"][..], &["--task", "classification", "--target", "l0", "--target", "l1"],
         &["--task", "multilabel", "--target", "l0,l1", "--class-weight-power", "0.75"],
+        &["--task", "regression", "--target", "x0", "--class-weight-power", "0.5"],
+        &["--task", "classification", "--target", "l0", "--split-prior-rows", "1.0"], &["--task", "regression", "--target", "x0", "--max-labels", "2"],
     ] { assert!(run(bad).is_err()); }
     opts.config.class_weight_power = 0.5;
     assert!(fit_file(&arrow_path, &opts).is_err());
@@ -231,7 +238,7 @@ fn compact_ffm_roundtrip_and_edge_cases() {
         ));
     }
     fs::write(&reg_csv, csv).unwrap();
-    let reg = fit_file(&reg_csv, &options("y", 8)).unwrap();
+    let reg = fit_file(&reg_csv, &options(Task::Regression, "y", 8)).unwrap();
     let reg_bytes = reg.to_bytes().unwrap();
     let reg_back = SavedModel::from_bytes(&reg_bytes).unwrap();
     let (SavedModel::Regression { encoder: e1, forest: f1, .. }, SavedModel::Regression { encoder: e2, forest: f2, .. }) = (&reg, &reg_back) else { panic!() };
@@ -245,7 +252,7 @@ fn compact_ffm_roundtrip_and_edge_cases() {
 
     let const_csv = dir.path().join("const.csv");
     fs::write(&const_csv, "x,y\n1,10\n1,20\n1,30\n1,40\n").unwrap();
-    let cbytes = fit_file(&const_csv, &options("y", 4)).unwrap().to_bytes().unwrap();
+    let cbytes = fit_file(&const_csv, &options(Task::Regression, "y", 4)).unwrap().to_bytes().unwrap();
     assert_eq!(cbytes, SavedModel::from_bytes(&cbytes).unwrap().to_bytes().unwrap());
 
     // Multiclass and sparse multi-label (all-zero trees / cross-tree gap rollover) bit-exact roundtrips.
@@ -263,8 +270,12 @@ fn compact_ffm_roundtrip_and_edge_cases() {
         &cls_arrow,
         vec![("x", Arc::new(Int64Array::from_iter_values(0..18))), ("c", Arc::new(StringArray::from_iter_values((0..18).map(|r| ["c0", "c1", "c2"][r / 6]))))]);
     let mut cls_opts = FileFitOptions { targets: vec!["c".into()], n_trees: Some(4), ..FileFitOptions::for_task(Task::Classification) };
-    cls_opts.config.seed = Some(7);
-    check_cls(&fit_file(&cls_arrow, &cls_opts).unwrap(), &cls_batch.project(&[0]).unwrap());
+    (cls_opts.config.seed, cls_opts.config.bootstrap_fraction) = (Some(u64::MAX), Some(0.7));
+    let cls = fit_file(&cls_arrow, &cls_opts).unwrap();
+    check_cls(&cls, &cls_batch.project(&[0]).unwrap());
+    let params = cls.parameters();
+    assert!(params.contains(&("seed".into(), SavedValue::Int(i128::from(u64::MAX)))));
+    assert!(params.contains(&("bootstrap_fraction".into(), SavedValue::Float(0.7))));
 
     let ml_arrow = dir.path().join("ml_sparse.arrow");
     let ml_batch = write_arrow(&ml_arrow, vec![
@@ -275,8 +286,10 @@ fn compact_ffm_roundtrip_and_edge_cases() {
     ml_opts.config.seed = Some(11);
     check_cls(&fit_file(&ml_arrow, &ml_opts).unwrap(), &ml_batch.project(&[0]).unwrap());
 
-    // Reject old magic, truncated stream, and corrupted payload.
-    assert!(SavedModel::from_bytes(b"FFM\0\x0b\0\0\0rest").is_err());
+    let u64_arrow = dir.path().join("u64_cls.arrow");
+    write_arrow(&u64_arrow, vec![("x", Arc::new(Int64Array::from(vec![0, 1, 2]))), ("c", Arc::new(UInt64Array::from(vec![0, u64::MAX - 1, u64::MAX])))]);
+    assert!(matches!(fit_file(&u64_arrow, &cls_opts), Err(e) if e.to_string().contains("signed 64-bit")));
+    assert!(SavedModel::from_bytes(b"FFM\0\x0c\0\0\0rest").is_err());
     assert!(SavedModel::from_bytes(&reg_bytes[..reg_bytes.len() - 4]).is_err());
     let mut flipped = reg_bytes;
     flipped[12] ^= 0xff;
@@ -289,7 +302,7 @@ fn standalone_executable_story() {
     let directory = tempfile::tempdir().unwrap();
     let data = directory.path().join("data.csv");
     fs::write(&data, "x,y\n0,0\n1,2\n2,4\n3,6\n4,8\n5,10\n").unwrap();
-    let model = fit_file(&data, &options("y", 4)).unwrap();
+    let model = fit_file(&data, &options(Task::Regression, "y", 4)).unwrap();
     let executable = directory.path().join(if cfg!(windows) { "predict.exe" } else { "predict" });
     compile_model(&model, &executable).unwrap();
     let predictions = directory.path().join("predictions.csv");

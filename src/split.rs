@@ -4,7 +4,7 @@ use rand::RngExt;
 use rand::rngs::StdRng;
 
 use crate::Config;
-use crate::projection::{Projection, TrainingData};
+use crate::projection::{EncodedData, Projection};
 use crate::tree::Branch;
 
 /// What a task adds up to score a cut: a `Side` for the rows sent left, and bins of rows that move together.
@@ -102,12 +102,12 @@ struct Sides<S> { left: S, equal: S }
 
 /// Chooses the branch at each node of a tree. The buffers are reused between nodes.
 pub(crate) struct SplitFinder<'a, T: Tally> {
-    x: TrainingData<'a>, config: &'a Config, pub tally: T, sides: Sides<T::Side>, cutoffs: Vec<(usize, u32)>, keys: HashSet<(usize, u32)>,
+    x: &'a EncodedData, config: &'a Config, pub tally: T, sides: Sides<T::Side>, cutoffs: Vec<(usize, u32)>, keys: HashSet<(usize, u32)>,
     dense: Vec<DenseFeature<'a>>, sampled: Vec<SampledFeature<'a>>, thresholds: Vec<u32>, sorted: Vec<RankedRow>
 }
 
 impl<'a, T: Tally> SplitFinder<'a, T> {
-    pub(crate) fn new(x: TrainingData<'a>, config: &'a Config, tally: T) -> Self {
+    pub(crate) fn new(x: &'a EncodedData, config: &'a Config, tally: T) -> Self {
         let sides = Sides { left: tally.empty(), equal: tally.empty() };
         Self { x, config, tally, sides, cutoffs: Vec::new(), keys: HashSet::new(), dense: Vec::new(), sampled: Vec::new(), thresholds: Vec::new(),
             sorted: Vec::new() }
@@ -137,8 +137,8 @@ impl<'a, T: Tally> SplitFinder<'a, T> {
         let attempts = (n_rows as f32 * (features.len() as f32).sqrt() / self.config.cutoff_divisor) as usize;
         for _ in 0..attempts.max(4).min(rows.len().saturating_mul(features.len())) {
             let cut_col = features[rng.random_range(0..features.len())];
-            let cutoff = (cut_col, self.x.value(rows[rng.random_range(0..rows.len())] as usize, cut_col));
-            if self.keys.insert(cutoff) { self.cutoffs.push(cutoff); }
+            let cut_val = self.x.value(rows[rng.random_range(0..rows.len())] as usize, cut_col);
+            if cut_val > 0 && self.keys.insert((cut_col, cut_val)) { self.cutoffs.push((cut_col, cut_val)); }
         }
     }
 
@@ -160,7 +160,7 @@ impl<'a, T: Tally> SplitFinder<'a, T> {
             tally.clear(left);
             tally.add_bin(left, 2 * index);
             best.offer(tally, left, cutoff, false, missing.then_some(true));
-            if missing {
+            if missing && tally.count(left) > 0 {
                 tally.add_bin(left, 2 * index + 1);
                 best.offer(tally, left, cutoff, false, Some(false));
             }
@@ -241,7 +241,7 @@ impl<'a, T: Tally> SplitFinder<'a, T> {
                 let observed = self.x.observed(cut_col);
                 let filled = |rank: usize| (self.tally.bin_count(offset + rank) > 0).then_some((rank as u32, Level::Counted(offset + rank)));
                 let missing = (missing_rank != u32::MAX).then(|| filled(observed)).flatten().map(|(_, level)| level);
-                self.sweep(&mut sides, cut_col, || (0..observed).filter_map(filled), missing, true, best);
+                self.sweep(&mut sides, cut_col, || (0..observed).filter_map(filled), missing, best);
             } else if let Some(feature) = self.sampled.get(sampled).filter(|feature| feature.cut_col == cut_col) {
                 sampled += 1;
                 feature.sweep(&self.tally, &self.thresholds, &mut sides.left, best);
@@ -251,17 +251,15 @@ impl<'a, T: Tally> SplitFinder<'a, T> {
                 self.sorted.sort_unstable_by_key(|row| row.rank);
                 let (observed, missing) = self.sorted.split_at(self.sorted.partition_point(|row| row.rank != missing_rank));
                 let levels = || observed.chunk_by(|a, b| a.rank == b.rank).map(|rows| (rows[0].rank, Level::Sorted(rows)));
-                self.sweep(&mut sides, cut_col, levels, (!missing.is_empty()).then_some(Level::Sorted(missing)), false, best);
+                self.sweep(&mut sides, cut_col, levels, (!missing.is_empty()).then_some(Level::Sorted(missing)), best);
             }
         }
         self.sides = sides;
     }
 
     /// Try each cut between a feature's `levels`, and each level alone, first with any `missing` rows on the right and then on the left.
-    ///
-    /// `counted` and sorted features differ in two ways: which of two equally good cuts wins, and whether to split the missing rows from all the others.
     fn sweep<'l, I: Iterator<Item = (u32, Level<'l>)>>(
-        &self, Sides { left, equal }: &mut Sides<T::Side>, cut_col: usize, levels: impl Fn() -> I, missing: Option<Level<'l>>, counted: bool, best: &mut Best) {
+        &self, Sides { left, equal }: &mut Sides<T::Side>, cut_col: usize, levels: impl Fn() -> I, missing: Option<Level<'l>>, best: &mut Best) {
         let tally = &self.tally;
         let missing_rank = self.x.features[cut_col].missing;
         let observed = self.x.observed(cut_col);
@@ -276,19 +274,18 @@ impl<'a, T: Tally> SplitFinder<'a, T> {
         };
         tally.clear(left);
         for (rank, level) in levels() {
-            if !counted { best.offer(tally, left, (cut_col, rank), false, missing_right); }
+            best.offer(tally, left, (cut_col, rank), false, missing_right);
             if rank > 0 && (rank as usize) + 1 < observed && (!best.full_node || level.count(tally) > 1) {
                 set(equal, level);
                 best.offer(tally, equal, (cut_col, rank), true, missing_right);
             }
-            if counted { best.offer(tally, left, (cut_col, rank), false, missing_right); }
             advance(left, level);
         }
         let Some(missing) = missing else { return };
-        if counted { best.offer(tally, left, (cut_col, missing_rank), false, missing_right); }
+        best.offer(tally, left, (cut_col, missing_rank), false, missing_right);
         set(left, missing);
         for (index, (rank, level)) in levels().enumerate() {
-            if rank > 0 && (counted || index > 0) { best.offer(tally, left, (cut_col, rank), false, Some(false)); }
+            if index > 0 { best.offer(tally, left, (cut_col, rank), false, Some(false)); }
             advance(left, level);
         }
     }

@@ -1,9 +1,10 @@
 use std::sync::Arc;
 
-use arrow_array::{ArrayRef, Float32Array, RecordBatch, StringArray};
+use arrow_array::{ArrayRef, BooleanArray, Float32Array, Int64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
 use fastforest::{
-    ClassifierForest, Config, Encoder, EncoderOptions, Encoding, FitPlan, Forest, MaxFeatures, MultiLabelSplit, SavedValue, StatContext, StatTarget, plan_fit,
+    ClassifierForest, Config, EncodedData, Encoder, EncoderOptions, Encoding, FitOptions, FitPlan, Forest, MaxFeatures, MultiLabelSplit, SavedValue,
+    StatTarget, plan_fit,
 };
 use ndarray::{Array1, Array2};
 
@@ -18,9 +19,9 @@ fn numeric_batch(rows: usize, cols: usize) -> RecordBatch {
     RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays).unwrap()
 }
 
-fn encoded(batch: &RecordBatch) -> (Encoder, ndarray::Array2<u32>, ndarray::Array2<f32>) {
-    let markers = vec![SavedValue::Text(String::new()); batch.num_columns()];
-    let (encoder, ranked, _) = Encoder::fit_arrow(batch, &markers, false, Some(vec![]), Some(42), &EncoderOptions::default(), StatContext::default()).unwrap();
+fn encoded(batch: &RecordBatch) -> (Encoder, EncodedData, ndarray::Array2<f32>) {
+    let opts = FitOptions { date_columns: Some(&[]), seed: Some(42), ..FitOptions::default() };
+    let (encoder, ranked) = Encoder::fit_arrow(batch, None, &opts).unwrap();
     let native = encoder.transform_arrow(batch).unwrap();
     (encoder, ranked, native)
 }
@@ -30,10 +31,10 @@ fn same_floats(left: &[f32], right: &[f32]) -> bool { left.iter().zip(right).all
 #[test]
 fn regression_and_classification_behaviour_story() {
     let batch = numeric_batch(240, 5);
-    let (encoder, x, native) = encoded(&batch);
-    let y = Array1::from_iter((0..x.nrows()).map(|row| 4. * native[[row, 0]] - 2. * native[[row, 1]] + native[[row, 4]]));
+    let (_encoder, x, native) = encoded(&batch);
+    let y = Array1::from_iter((0..x.n_rows()).map(|row| 4. * native[[row, 0]] - 2. * native[[row, 1]] + native[[row, 4]]));
     let config = Config { n_trees: 24, min_node_size: 8, max_node_samples: 80, seed: Some(42), oob: true, ..Config::default() };
-    let fit = |config: &Config| Forest::fit(x.view(), &encoder, y.view(), config, None, None).unwrap();
+    let fit = |config: &Config| Forest::fit(&x, y.view(), config, None).unwrap();
     let forest = fit(&config);
     let predictions = forest.predict(native.view()).unwrap();
     let baseline = y.iter().sum::<f32>() / y.len() as f32;
@@ -41,51 +42,47 @@ fn regression_and_classification_behaviour_story() {
     let baseline_mse = y.iter().map(|target| (target - baseline).powi(2)).sum::<f32>() / y.len() as f32;
     assert!(mse < baseline_mse * 0.3 && (forest.feature_importances().iter().sum::<f32>() - 1.).abs() < 1e-5);
     assert!(same_floats(&predictions, &fit(&config).predict(native.view()).unwrap()));
-    assert!(forest.oob_counts().unwrap().iter().filter(|&&count| count > 0).count() > x.nrows() * 99 / 100);
+    assert!(forest.oob().unwrap().counts.iter().filter(|&&count| count > 0).count() > x.n_rows() * 99 / 100);
 
     let trees = forest.predict_trees(native.view()).unwrap();
     for (row, prediction) in trees.chunks_exact(config.n_trees).zip(&predictions) {
         assert!((row.iter().sum::<f32>() / config.n_trees as f32 - prediction).abs() < 1e-5);
     }
     let (explained, bias, contributions) = forest.explain(native.view()).unwrap();
-    for ((prediction, explained), parts) in predictions.iter().zip(explained).zip(contributions.chunks_exact(x.ncols())) {
+    for ((prediction, explained), parts) in predictions.iter().zip(explained).zip(contributions.chunks_exact(x.n_features())) {
         assert!((prediction - explained).abs() < 1e-5 && (explained - bias - parts.iter().sum::<f32>()).abs() < 1e-4);
     }
 
     let configs = [Config { n_trees: 8, ..config.clone() }, Config { n_trees: 8, min_node_size: 16, ..config.clone() }];
-    let standalone = configs.iter().map(|config| fit(config)).collect::<Vec<_>>();
-    let batched = Forest::fit_batch(x.view(), &encoder, y.view(), &configs, None, None, None).unwrap();
+    let standalone = configs.iter().map(fit).collect::<Vec<_>>();
+    let batched = Forest::fit_batch(&x, y.view(), &configs, None, None).unwrap();
     for (standalone, batched) in standalone.iter().zip(&batched) {
         assert!(same_floats(&standalone.predict(native.view()).unwrap(), &batched.predict(native.view()).unwrap()));
-        assert_eq!(standalone.oob_counts(), batched.oob_counts());
-        assert!(same_floats(standalone.oob_prediction().unwrap(), batched.oob_prediction().unwrap()));
+        let (s_oob, b_oob) = (standalone.oob().unwrap(), batched.oob().unwrap());
+        assert_eq!(s_oob.counts, b_oob.counts);
+        assert!(same_floats(&s_oob.values, &b_oob.values));
     }
-    let reversed = Forest::fit_batch(x.view(), &encoder, y.view(), &[configs[1].clone(), configs[0].clone()], None, None, None).unwrap();
+    let reversed = Forest::fit_batch(&x, y.view(), &[configs[1].clone(), configs[0].clone()], None, None).unwrap();
     assert!(same_floats(&batched[0].predict(native.view()).unwrap(), &reversed[1].predict(native.view()).unwrap()));
 
-    let classes = Array1::from_iter((0..x.nrows()).map(|row| ((x[[row, 0]] + 2 * x[[row, 1]]) % 3) as u32));
-    let classifier = ClassifierForest::fit(x.view(), &encoder, classes.view(), 3, &config, None).unwrap();
+    let classes = Array1::from_iter(
+        (0..x.n_rows()).map(|row| (((native[[row, 0]] * 100.0).round() as usize + 2 * (native[[row, 1]] * 100.0).round() as usize) % 3) as u32));
+    let classifier = ClassifierForest::fit(&x, classes.view(), 3, &config, None).unwrap();
     let predicted = classifier.predict(native.view()).unwrap();
     let probabilities = classifier.predict_proba(native.view()).unwrap();
-    assert!(predicted.iter().zip(&classes).filter(|(a, b)| a == b).count() > x.nrows() * 9 / 10);
-    assert!(probabilities.chunks_exact(3).all(|row| (row.iter().sum::<f32>() - 1.).abs() < 1e-5));
-    assert!(
-        classifier
-            .oob_decision()
-            .unwrap()
-            .chunks_exact(3)
-            .zip(classifier.oob_counts().unwrap())
-            .all(|(row, &count)| count == 0 || (row.iter().sum::<f32>() - 1.).abs() < 1e-5)
-    );
+    assert!(predicted.iter().zip(&classes).filter(|(a, b)| a == b).count() > x.n_rows() * 9 / 10);
+    assert!(probabilities.as_chunks::<3>().0.iter().all(|row| (row.iter().sum::<f32>() - 1.).abs() < 1e-5));
+    let c_oob = classifier.oob().unwrap();
+    assert!(c_oob.values.as_chunks::<3>().0.iter().zip(&c_oob.counts).all(|(row, &count)| count == 0 || (row.iter().sum::<f32>() - 1.).abs() < 1e-5));
 
     let categorical = RecordBatch::try_new(
         Arc::new(Schema::new(vec![Field::new("category", DataType::Float32, false)])),
         vec![Arc::new(Float32Array::from_iter_values((0..120).map(|row| (row % 4) as f32))) as ArrayRef]).unwrap();
-    let (encoder, categorical_x, native) = encoded(&categorical);
+    let (_encoder, categorical_x, native) = encoded(&categorical);
     let categorical_y = Array1::from_iter((0..120).map(|row| if row % 4 == 2 { 10. } else { 0. }));
     let config = Config { n_trees: 1, bootstrap_fraction: Some(1.), bootstrap_max: None, max_node_samples: 120, min_node_size: 2,
         max_features: MaxFeatures::Fraction(1.), seed: Some(42), ..Config::default() };
-    let equality = Forest::fit(categorical_x.view(), &encoder, categorical_y.view(), &config, None, None).unwrap();
+    let equality = Forest::fit(&categorical_x, categorical_y.view(), &config, None).unwrap();
     assert_eq!(equality.predict(native.view()).unwrap(), categorical_y.to_vec());
     assert_eq!(equality.tree_structures(), vec![(3, 2, 1)]);
 
@@ -97,9 +94,9 @@ fn regression_and_classification_behaviour_story() {
     assert_eq!(plan_fit(1_000_000, None, None, Some(240_000), None, false, 1, false).unwrap().n_trees, 32);
     assert_eq!(plan_fit(10_000, None, None, Some(40_000), None, false, 1, false).unwrap().n_trees, 64);
 
-    let (encoder, x, native) = encoded(&batch);
-    let mut ml_y = Array2::<u8>::zeros((x.nrows(), 4));
-    for row in 0..x.nrows() {
+    let (_encoder, x, native) = encoded(&batch);
+    let mut ml_y = Array2::<u8>::zeros((x.n_rows(), 4));
+    for row in 0..x.n_rows() {
         ml_y[[row, 0]] = u8::from(native[[row, 0]] > 0.5);
         ml_y[[row, 1]] = u8::from(native[[row, 1]] > 0.5);
         ml_y[[row, 2]] = u8::from(native[[row, 0]] + native[[row, 1]] > 1.0);
@@ -108,22 +105,20 @@ fn regression_and_classification_behaviour_story() {
     let ml_cfg = Config { n_trees: 16, min_node_size: 6, max_node_samples: 80, class_weight_power: 0.0, max_labels: Some(2), seed: Some(42), oob: true,
         ..Config::classification() };
     let weights = [2.0f32, 1.0, 0.0, 1.0];
-    let ml = ClassifierForest::fit_multilabel(x.view(), &encoder, ml_y.view(), Some(&weights), &ml_cfg, None).unwrap();
+    let ml = ClassifierForest::fit_multilabel(&x, ml_y.view(), Some(&weights), &ml_cfg, None).unwrap();
     assert!(ml.is_multilabel() && ml.n_classes() == 4);
     assert!(ml.predict(native.view()).is_err());
     let ml_proba = ml.predict_proba(native.view()).unwrap();
     let ml_pred = ml.predict_multilabel(native.view()).unwrap();
     assert!(ml_proba.iter().all(|&p| (0.0..=1.0).contains(&p)));
-    assert!(ml_proba.chunks_exact(4).all(|row| (row[3] - 1.0).abs() < 1e-6));
+    assert!(ml_proba.as_chunks::<4>().0.iter().all(|row| (row[3] - 1.0).abs() < 1e-6));
     let acc = ml_pred.iter().zip(ml_y.as_slice().unwrap()).filter(|(a, b)| a == b).count() as f32 / ml_pred.len() as f32;
     assert!(acc > 0.90);
-    let ml2 = ClassifierForest::fit_multilabel(x.view(), &encoder, ml_y.view(), Some(&weights), &Config { seed: Some(43), ..ml_cfg }, None).unwrap();
+    let ml2 = ClassifierForest::fit_multilabel(&x, ml_y.view(), Some(&weights), &Config { seed: Some(43), ..ml_cfg }, None).unwrap();
     let merged = ml.combined(&ml2).unwrap();
     assert!(merged.is_multilabel() && merged.n_trees() == 32);
-    for split in [MultiLabelSplit::EntropyUnweighted, MultiLabelSplit::EntropyUniform, MultiLabelSplit::GaussianNodeStd] {
-        let variant =
-            ClassifierForest::fit_multilabel(x.view(), &encoder, ml_y.view(), Some(&weights), &Config { multilabel_split: split, ..ml_cfg.clone() }, None)
-                .unwrap();
+    for split in [MultiLabelSplit::EntropyUnweighted, MultiLabelSplit::GaussianNodeStd] {
+        let variant = ClassifierForest::fit_multilabel(&x, ml_y.view(), Some(&weights), &Config { multilabel_split: split, ..ml_cfg.clone() }, None).unwrap();
         let pred = variant.predict_multilabel(native.view()).unwrap();
         let acc = pred.iter().zip(ml_y.as_slice().unwrap()).filter(|(a, b)| a == b).count() as f32 / pred.len() as f32;
         assert!(acc > 0.85, "split {} accuracy {acc}", split.as_str());
@@ -131,27 +126,27 @@ fn regression_and_classification_behaviour_story() {
     assert!(MultiLabelSplit::parse("bogus").is_err());
 
     // Two dominant labels (one 5% rare, cascading into heavy set) above max_labels must not saturate under EntropyUnweighted.
-    let mut y_heavy = Array2::<u8>::zeros((x.nrows(), 12));
-    for row in 0..x.nrows() {
+    let mut y_heavy = Array2::<u8>::zeros((x.n_rows(), 12));
+    for row in 0..x.n_rows() {
         y_heavy[[row, 0]] = u8::from(native[[row, 0]] > 0.5);
-        y_heavy[[row, 1]] = u8::from(row >= x.nrows() - 12);
+        y_heavy[[row, 1]] = u8::from(row >= x.n_rows() - 12);
         for j in 2..12 { y_heavy[[row, j]] = u8::from(native[[row, 1]] > 0.5); }
     }
     let heavy_cfg = Config { n_trees: 8, min_node_size: 125, bootstrap_fraction: Some(1.0), replacement: false, max_node_samples: 240, max_labels: Some(4),
         max_features: MaxFeatures::Fraction(1.0), seed: Some(42), ..Config::classification() };
-    let eq_fit = ClassifierForest::fit_multilabel(x.view(), &encoder, y_heavy.view(), None, &heavy_cfg, None).unwrap();
+    let eq_fit = ClassifierForest::fit_multilabel(&x, y_heavy.view(), None, &heavy_cfg, None).unwrap();
     let mut w_dom = [1.0f32; 12];
     (w_dom[0], w_dom[1]) = (40.0, 200.0);
-    let dom_fit = ClassifierForest::fit_multilabel(x.view(), &encoder, y_heavy.view(), Some(&w_dom), &heavy_cfg, None).unwrap();
+    let dom_fit = ClassifierForest::fit_multilabel(&x, y_heavy.view(), Some(&w_dom), &heavy_cfg, None).unwrap();
     assert!(eq_fit.feature_importances()[1] > 0.99 && eq_fit.feature_importances()[4] == 0.0);
     assert!(dom_fit.feature_importances()[4] > 0.2 && dom_fit.feature_importances()[0] > 0.2 && dom_fit.feature_importances()[1] == 0.0);
     let (eq_pred, dom_pred) = (eq_fit.predict_multilabel(native.view()).unwrap(), dom_fit.predict_multilabel(native.view()).unwrap());
     assert!(eq_pred.as_chunks::<12>().0.iter().all(|p| p[1] == 0));
-    assert!(dom_pred.as_chunks::<12>().0.iter().enumerate().all(|(row, p)| p[1] == y_heavy[[row, 1]] && (row >= x.nrows() - 12 || p[0] == y_heavy[[row, 0]])));
+    assert!(dom_pred.as_chunks::<12>().0.iter().enumerate().all(|(row, p)| p[1] == y_heavy[[row, 1]] && (row >= x.n_rows() - 12 || p[0] == y_heavy[[row, 0]])));
 
     // Packed u128 path (8 active labels, last weight 2) matches unpacked gathered path (9 active labels, last duplicated) bit-for-bit.
-    let (mut y8, mut y9) = (Array2::<u8>::zeros((x.nrows(), 8)), Array2::<u8>::zeros((x.nrows(), 9)));
-    for row in 0..x.nrows() {
+    let (mut y8, mut y9) = (Array2::<u8>::zeros((x.n_rows(), 8)), Array2::<u8>::zeros((x.n_rows(), 9)));
+    for row in 0..x.n_rows() {
         let (a, b, c, d, e) = (native[[row, 0]], native[[row, 1]], native[[row, 2]], native[[row, 3]], native[[row, 4]]);
         let vals = [a > 0.5, b > 0.5, c > 0.5, d > 0.5, e > 0.5, a + b > 1.0, c + d > 1.0, a + e > 1.0];
         for (j, &v) in vals.iter().enumerate() {
@@ -162,8 +157,8 @@ fn regression_and_classification_behaviour_story() {
     }
     let exact_cfg = Config { n_trees: 16, min_node_size: 6, max_node_samples: 80, max_labels: None, seed: Some(42), ..Config::classification() };
     let w8 = [1.0f32, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 2.0];
-    let packed = ClassifierForest::fit_multilabel(x.view(), &encoder, y8.view(), Some(&w8), &exact_cfg, None).unwrap();
-    let unpacked = ClassifierForest::fit_multilabel(x.view(), &encoder, y9.view(), None, &exact_cfg, None).unwrap();
+    let packed = ClassifierForest::fit_multilabel(&x, y8.view(), Some(&w8), &exact_cfg, None).unwrap();
+    let unpacked = ClassifierForest::fit_multilabel(&x, y9.view(), None, &exact_cfg, None).unwrap();
     assert_eq!(packed.tree_structures(), unpacked.tree_structures());
     let (p8, p9) = (packed.predict_proba(native.view()).unwrap(), unpacked.predict_proba(native.view()).unwrap());
     let p9_head: Vec<f32> = p9.as_chunks::<9>().0.iter().flat_map(|row| row[..8].iter().copied()).collect();
@@ -176,16 +171,16 @@ fn regression_and_classification_behaviour_story() {
         .collect();
     let rare_schema = Arc::new(Schema::new(vec![Field::new("x0", DataType::Float32, false), Field::new("x1", DataType::Float32, false)]));
     let rare_batch = RecordBatch::try_new(rare_schema, rare_cols).unwrap();
-    let (rare_enc, rare_x, rare_native) = encoded(&rare_batch);
+    let (_rare_enc, rare_x, rare_native) = encoded(&rare_batch);
     let mut rare_y = Array2::<u8>::zeros((rare_n, 2));
     for i in 0..12 {
         rare_y[[i * 317, 0]] = 1;
         rare_y[[i * 331 + 13, 1]] = 1;
     }
-    for split in [MultiLabelSplit::EntropyUnweighted, MultiLabelSplit::EntropyUniform, MultiLabelSplit::GaussianNodeStd] {
+    for split in [MultiLabelSplit::EntropyUnweighted, MultiLabelSplit::GaussianNodeStd] {
         for seed in 0..5 {
             let cfg = Config { n_trees: 8, max_node_samples: 320, multilabel_split: split, seed: Some(seed), ..Config::classification() };
-            let fit = ClassifierForest::fit_multilabel(rare_x.view(), &rare_enc, rare_y.view(), None, &cfg, None).unwrap();
+            let fit = ClassifierForest::fit_multilabel(&rare_x, rare_y.view(), None, &cfg, None).unwrap();
             assert_eq!(fit.predict_proba(rare_native.view()).unwrap().len(), rare_n * 2);
         }
     }
@@ -199,16 +194,16 @@ fn regression_and_classification_behaviour_story() {
     let cut_batch = RecordBatch::try_new(
         Arc::new(Schema::new(vec![Field::new("x0", DataType::Float32, false), Field::new("x1", DataType::Float32, false)])),
         vec![Arc::new(cut_x0) as ArrayRef, Arc::new(cut_x1) as ArrayRef]).unwrap();
-    let (cut_enc, cut_x, cut_native) = encoded(&cut_batch);
+    let (_cut_enc, cut_x, cut_native) = encoded(&cut_batch);
     let cut_y = Array1::from_iter((0..cut_n).map(|row| 3.0 * cut_native[[row, 0]] - 2.0 * cut_native[[row, 1]]));
     let cut_cfg = Config { n_trees: 16, max_node_samples: 100, seed: Some(42), ..Config::default() };
     for max_cuts in [Some(15), None] {
-        let cut_fit = Forest::fit(cut_x.view(), &cut_enc, cut_y.view(), &Config { max_cuts, ..cut_cfg }, None, None).unwrap();
+        let cut_fit = Forest::fit(&cut_x, cut_y.view(), &Config { max_cuts, ..cut_cfg }, None).unwrap();
         let cut_pred = cut_fit.predict(cut_native.view()).unwrap();
         let cut_mse = cut_pred.iter().zip(&cut_y).map(|(p, t)| (p - t).powi(2)).sum::<f32>() / cut_n as f32;
         assert!(cut_mse < 0.05);
     }
-    assert!(Forest::fit(cut_x.view(), &cut_enc, cut_y.view(), &Config { max_cuts: Some(0), ..cut_cfg }, None, None).is_err());
+    assert!(Forest::fit(&cut_x, cut_y.view(), &Config { max_cuts: Some(0), ..cut_cfg }, None).is_err());
 
     // Default max_features is CappedSqrt(0.9 / 0.6), exact through 180 features and sublinear above.
     assert_eq!(Config::default().max_features, MaxFeatures::CappedSqrt(0.9));
@@ -216,52 +211,45 @@ fn regression_and_classification_behaviour_story() {
     for frac in [0.6_f32, 0.9] { assert!((1..=180).all(|p| MaxFeatures::CappedSqrt(frac).resolve(p) == MaxFeatures::Fraction(frac).resolve(p))); }
     assert_eq!(MaxFeatures::CappedSqrt(0.6).resolve(500), 180);
     assert_eq!(MaxFeatures::CappedSqrt(0.9).resolve(500), 270);
-    assert!(Forest::fit(cut_x.view(), &cut_enc, cut_y.view(), &Config { max_features: MaxFeatures::CappedSqrt(0.0), ..cut_cfg }, None, None).is_err());
+    assert!(Forest::fit(&cut_x, cut_y.view(), &Config { max_features: MaxFeatures::CappedSqrt(0.0), ..cut_cfg }, None).is_err());
 
     // bootstrap_fraction > 1 with replacement=true draws > n_rows (not clamped to n_rows).
-    let (s_enc, s_x, _) = encoded(&numeric_batch(12, 2));
+    let (_s_enc, s_x, _) = encoded(&numeric_batch(12, 2));
     let s_y = Array1::from_iter((0..12).map(|r| r as f32));
     let over = Forest::fit(
-        s_x.view(), &s_enc, s_y.view(),
+        &s_x, s_y.view(),
         &Config { n_trees: 1, min_node_size: 20, bootstrap_fraction: Some(2.0), bootstrap_max: None, replacement: true, seed: Some(42), ..Config::default() },
-        None, None).unwrap();
+        None).unwrap();
     assert!(over.tree_structures()[0].2 > 0);
 
-    // Detrended predict_trees/explain/OOB, agreement_sample_rows=0, transform_arrow parity, and bundle/date name clash.
+    // Ordered target statistics, target validation, and date/bundle name clashes.
     let fcol = |v: Vec<Option<f32>>| Arc::new(Float32Array::from(v)) as ArrayRef;
     let ord_schema = Arc::new(Schema::new(["time", "lvl", "const"].map(|n| Field::new(n, DataType::Float32, true)).to_vec()));
     let ord_batch = RecordBatch::try_new(ord_schema.clone(), vec![
         fcol((0..120).map(|r| Some((r / 12) as f32)).collect()), fcol((0..120).map(|r| (r % 10 != 0).then_some((r % 6) as f32)).collect()),
         fcol(vec![Some(1.0); 120]),
     ]).unwrap();
-    let ord_markers = vec![SavedValue::Text(String::new()); 3];
     let ord_y: Vec<f32> = (0..120).map(|r| 3.0 * (r / 12) as f32 + if r % 10 == 0 { 8.0 } else { (r % 6) as f32 }).collect();
-    let ord_opts = EncoderOptions { target_statistics: true, min_rows_per_level: 1, min_stat_agreement: 0.8, frequency: true, ..EncoderOptions::default() };
-    let (ord_enc, ord_x, trend) = Encoder::fit_arrow(
-        &ord_batch, &ord_markers, false, Some(vec![]), Some(42), &ord_opts,
-        StatContext { target: Some(StatTarget::Regression(&ord_y)), order_column: Some(0), detrend: true, ..StatContext::default() }).unwrap();
-    assert!(ord_enc.columns()[1].encodings().iter().any(|e| matches!(e, Encoding::Statistic(0))));
-    let (trend, trend_vals) = trend.unwrap();
-    let ord_y_arr = Array1::from_vec(ord_y);
-    let detrended = Forest::fit(
-        ord_x.view(), &ord_enc, ord_y_arr.view(), &Config { n_trees: 8, seed: Some(42), oob: true, ..Config::default() }, None, Some((trend, &trend_vals)))
-    .unwrap();
-    let oob_mse: f32 = detrended.oob_prediction().unwrap().iter().zip(detrended.oob_counts().unwrap()).zip(detrended.oob_indices().unwrap())
-        .filter(|((_, c), _)| **c > 0).map(|((p, _), &r)| (p - ord_y_arr[r]).powi(2)).sum::<f32>() / 120.0;
-    assert!(oob_mse < 5.0);
+    let ord_opts = FitOptions { date_columns: Some(&[]), order_column: Some(0), seed: Some(42),
+        stats: EncoderOptions { target_statistics: true, min_rows_per_level: 1, min_stat_agreement: 0.8, frequency: true, ..EncoderOptions::default() },
+        ..FitOptions::default() };
+    let (ord_enc, ord_x) = Encoder::fit_arrow(&ord_batch, Some(StatTarget::Regression(&ord_y)), &ord_opts).unwrap();
+    assert!(
+        ord_enc.columns()[1].encodings().iter().any(|e| matches!(e, Encoding::Statistic(0)))
+            && ord_x.n_columns() == 2
+            && ord_x.n_projected() == ord_enc.n_features() - 2
+    );
+    let mut bad_y = ord_y.clone();
+    bad_y[0] = f32::NAN;
+    assert!(Encoder::fit_arrow(&ord_batch, Some(StatTarget::Regression(&bad_y)), &ord_opts).is_err());
+    let mut bad_ml = vec![0u8; 120];
+    bad_ml[0] = 2;
+    assert!(Encoder::fit_arrow(&ord_batch, Some(StatTarget::MultiLabel { labels: &bad_ml, m: 1, weights: None }), &ord_opts).is_err());
     let probe =
         RecordBatch::try_new(ord_schema, vec![fcol(vec![Some(25.0), Some(5.0)]), fcol(vec![None, Some(2.0)]), fcol(vec![None, Some(f32::NAN)])]).unwrap();
-    let mut probe_x = ord_enc.transform_arrow(&probe).unwrap();
+    let probe_x = ord_enc.transform_arrow(&probe).unwrap();
     let lvl_col = ord_enc.columns()[0].encodings().len();
     assert!(probe_x[[0, lvl_col]].is_nan() && (probe_x[[0, lvl_col + 2]] - 12.0).abs() < 1e-5);
-    probe_x[[1, 0]] = f32::NAN;
-    let (dp, dt, (de, db, dc)) =
-        (detrended.predict(probe_x.view()).unwrap(), detrended.predict_trees(probe_x.view()).unwrap(), detrended.explain(probe_x.view()).unwrap());
-    for (i, &p) in dp.iter().enumerate() {
-        let (tm, parts) =
-            (dt[i * 8..(i + 1) * 8].iter().sum::<f32>() / 8.0, dc[i * detrended.n_features()..(i + 1) * detrended.n_features()].iter().sum::<f32>());
-        assert!((tm - p).abs() < 1e-4 && (de[i] - p).abs() < 1e-4 && (db + parts - p).abs() < 1e-4);
-    }
     let clash = RecordBatch::try_new(Arc::new(Schema::new(vec![
         Field::new("eventDate", DataType::Utf8, false), Field::new("eventYear_0", DataType::Float32, false),
         Field::new("eventYear_1", DataType::Float32, false),
@@ -269,8 +257,35 @@ fn regression_and_classification_behaviour_story() {
         Arc::new(StringArray::from_iter_values((0..40).map(|r| format!("2024-01-{:02}", (r % 28) + 1)))) as ArrayRef,
         fcol((0..40).map(|r| Some(f32::from(u8::from(r % 2 == 0)))).collect()), fcol((0..40).map(|r| Some(f32::from(u8::from(r % 2 == 1)))).collect()),
     ]).unwrap();
-    let (clash_enc, _, _) =
-        Encoder::fit_arrow(&clash, &ord_markers, false, Some(vec![(0, "%Y-%m-%d".into())]), Some(1), &EncoderOptions::default(), StatContext::default())
-            .unwrap();
-    assert_eq!(clash_enc.bundle_layout()[0].0, "bundle_1");
+    let date_spec = [(0, "%Y-%m-%d".into())];
+    let (clash_enc, clash_x) =
+        Encoder::fit_arrow(&clash, None, &FitOptions { date_columns: Some(&date_spec), seed: Some(1), ..FitOptions::default() }).unwrap();
+    assert!(clash_enc.bundle_layout()[0].0 == "bundle_1" && clash_x.n_columns() == 2 && clash_x.n_projected() == clash_enc.n_features() - 1);
+    let dup_dates = [(0, "%Y-%m-%d".into()), (0, "%Y-%m-%d".into())];
+    assert!(Encoder::fit_arrow(&clash, None, &FitOptions { date_columns: Some(&dup_dates), ..FitOptions::default() }).is_err());
+    assert!(
+        Encoder::fit_arrow(
+            &ord_batch, None, &FitOptions { stats: EncoderOptions { stat_components: 257, ..EncoderOptions::default() }, ..FitOptions::default() }
+        )
+        .is_err()
+    );
+
+    // Sorted-path observed-vs-missing split, random_splitter rank-0 safety, and Int64/Boolean into Values::Text.
+    let one = |a: ArrayRef| RecordBatch::try_new(Arc::new(Schema::new(vec![Field::new("x", a.data_type().clone(), true)])), vec![a]).unwrap();
+    let miss_y = Array1::from_iter((0..40).map(|r| if r < 30 { 0.0 } else { 10.0 }));
+    let miss_base =
+        Config { n_trees: 1, min_node_size: 2, bootstrap_fraction: Some(1.0), bootstrap_max: None, replacement: false, seed: Some(42), ..Config::default() };
+    let (miss_enc, miss_x, _) = encoded(&one(fcol((0..40).map(|r| (r < 30).then_some(r as f32)).collect())));
+    let sorted_miss = Forest::fit(&miss_x, miss_y.view(), &Config { max_node_samples: 20, max_cuts: None, ..miss_base }, None).unwrap();
+    let miss_pred = sorted_miss.predict(miss_enc.transform_arrow(&one(fcol(vec![Some(0.0), None]))).unwrap().view()).unwrap();
+    assert!(miss_pred[0] < 2.0 && miss_pred[1] > 8.0);
+    let (rnd_enc, rnd_x, _) = encoded(&one(fcol((0..40).map(|r| (r < 30).then_some(f32::from(u8::from(r >= 15)))).collect())));
+    let rnd_fit = Forest::fit(&rnd_x, miss_y.view(), &Config { n_trees: 8, random_splitter: true, ..miss_base }, None).unwrap();
+    let rnd_pred = rnd_fit.predict(rnd_enc.transform_arrow(&one(fcol(vec![Some(0.0), Some(1.0), None]))).unwrap().view()).unwrap();
+    assert!(rnd_pred[0] < 1.0 && rnd_pred[1] < 1.0 && rnd_pred[2] > 9.0);
+    let (txt_enc, _, _) = encoded(&one(Arc::new(StringArray::from(vec!["1", "2", "100000001", "true", "false"]))));
+    let (i64_p, bool_p) = (one(Arc::new(Int64Array::from(vec![1, 100_000_001]))), one(Arc::new(BooleanArray::from(vec![true, false]))));
+    assert_eq!(txt_enc.display_arrow(&i64_p, None).unwrap()[0], vec![SavedValue::Text("1".into()), SavedValue::Text("100000001".into())]);
+    assert_eq!(txt_enc.display_arrow(&bool_p, None).unwrap()[0], vec![SavedValue::Text("true".into()), SavedValue::Text("false".into())]);
+    assert!(txt_enc.transform_arrow(&i64_p).unwrap().iter().chain(txt_enc.transform_arrow(&bool_p).unwrap().iter()).all(|v| v.fract() == 0.0));
 }

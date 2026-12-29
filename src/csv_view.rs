@@ -1,3 +1,5 @@
+//! Compact, typed CSV inspector (`viewcsv`) with significant-figure formatting and separated constants.
+
 use std::fmt::Write;
 use std::path::Path;
 use std::str::FromStr;
@@ -7,7 +9,7 @@ use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 
 use crate::ForestError;
-use crate::file::{csv_reader, file_error};
+use crate::file::{Kind, csv_reader, file_error, sample_slot};
 
 #[derive(Clone, Copy, Debug)]
 pub enum CsvSample { Rows(usize), Fraction(f64) }
@@ -33,16 +35,6 @@ pub struct CsvViewOptions {
     pub columns: Vec<String>, pub rows: Option<usize>, pub start: usize, pub end: Option<usize>, pub sample: Option<CsvSample>, pub seed: u64
 }
 
-#[derive(Clone, Copy)]
-pub(crate) enum Kind { Integer, Float, Text }
-
-impl Kind {
-    pub(crate) fn include(&mut self, value: &str) {
-        if value.is_empty() || matches!(self, Kind::Text) || value.parse::<i64>().is_ok() { return; }
-        *self = if value.parse::<f64>().is_ok_and(f64::is_finite) { Kind::Float } else { Kind::Text };
-    }
-}
-
 fn significant(value: f64, digits: usize) -> String {
     if value == 0.0 { return "0".to_owned(); }
     let exponent = value.abs().log10().floor() as isize;
@@ -58,12 +50,6 @@ fn formatted(value: &str, kind: Kind, digits: usize) -> String {
         Kind::Integer => value.parse::<i64>().map_or_else(|_| value.to_owned(), |value| value.to_string()),
         Kind::Float => value.parse::<f64>().map_or_else(|_| value.to_owned(), |value| significant(value, digits)), Kind::Text => value.to_owned()
     }
-}
-
-/// Where a uniform sample of `limit` rows puts the row at `index`, or None to skip it.
-pub(crate) fn sample_slot(index: usize, limit: usize, rng: &mut StdRng) -> Option<usize> {
-    let slot = if index < limit { index } else { rng.random_range(0..=index) };
-    (slot < limit).then_some(slot)
 }
 
 /// Show the chosen rows as CSV, then the columns that never vary.

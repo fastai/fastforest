@@ -17,13 +17,6 @@ class ColumnInfo:
     marker: object
     members: tuple = ()
 
-    def observed(self, raw):
-        "Return the nonmissing mask and the corresponding values in their fitted type."
-        present = ~_missing_mask(raw, self.marker)
-        values = raw[present].astype(np.float32 if self.kind=="numeric" else str)
-        if self.all_int and np.all((values==np.trunc(values)) & (values>=-2**63) & (values<2**63)): values = values.astype(np.int64)
-        return present,values
-
 def _arrow_column(column):
     try: return pa.array(column)
     except (pa.ArrowInvalid, pa.ArrowTypeError): return pa.array([None if v is None else str(v) for v in column])
@@ -63,14 +56,6 @@ def _take_rows(X, indices):
 
 def _take_xy(X, y, indices): return _take_rows(X, indices),_take_rows(y, indices)
 
-def _is_nan(value):
-    try: return bool(np.isscalar(value) and np.isnan(value))
-    except TypeError: return False
-
-def _missing_mask(values, marker):
-    if _is_nan(marker): return np.fromiter((v is None or _is_nan(v) for v in values), bool, len(values))
-    return (values == None) | (values == marker)
-
 def _markers(spec, names):
     result = [""]*len(names)
     if spec is None: return result
@@ -102,10 +87,11 @@ def _column_index(selector, names, kind):
     return index
 
 class _Encoder:
-    def __init__(self, missing_values=None, date_columns=None, allow_new_missing=False, seed=None, stats=None, order=None, agreement_sample_rows=None, detrend=False):
+    def __init__(self, missing_values=None, date_columns=None, allow_new_missing=False, seed=None, stats=None, order=None, agreement_sample_rows=None):
         self.missing_values,self.date_columns = missing_values,date_columns
         self.allow_new_missing,self.seed,self.stats,self.order = allow_new_missing,seed,stats,order
-        self.agreement_sample_rows,self.detrend = agreement_sample_rows,detrend
+        self.agreement_sample_rows = agreement_sample_rows
+        self.encoding_counts = None
 
     def _set_inputs(self, names):
         self.input_names = names
@@ -117,11 +103,12 @@ class _Encoder:
         self._set_inputs(names)
         dates = None if self.date_columns is None else _date_columns(self.date_columns, self.input_names)
         order = _column_index(self.order, self.input_names, "order")
-        agreement_sample_rows = len(X) if self.agreement_sample_rows is None else min(len(X), self.agreement_sample_rows)
-        native,ranked,self.trend = _NativeEncoder.fit(batch, self.markers, self.allow_new_missing, dates,
-            self.seed, y, y_class, y_multilabel, stats=self.stats, order_column=order, agreement_sample_rows=agreement_sample_rows, detrend=self.detrend)
+        agreement_sample_rows = None if self.agreement_sample_rows is None else min(len(X), self.agreement_sample_rows)
+        native,encoded = _NativeEncoder.fit(batch, self.markers, self.allow_new_missing, dates,
+            self.seed, y, y_class, y_multilabel, stats=self.stats, order_column=order, agreement_sample_rows=agreement_sample_rows)
         self._set_native(native)
-        return np.asarray(ranked)
+        self.encoding_counts = encoded.n_columns,encoded.n_projected
+        return encoded
 
     def _set_native(self, native):
         "Index the fitted schema by logical feature and by original input."
@@ -166,22 +153,9 @@ class _Encoder:
         method = model.predict_proba_encoded if proba else model.predict_encoded
         return np.asarray(method(self._native, batch))
 
-    def display(self, X):
+    def display(self, X, columns=None):
         batch,_ = _arrow_batch(X, self.input_names)
-        source = _values(batch)
-        bundles = iter(self._native.bundle_values(batch))
-        dates = iter(self._native.date_values(batch).T)
-        result = np.empty((len(source), len(self.column_info)), dtype=object)
-        for j,col in enumerate(self.column_info):
-            i = col.input_indices[0]
-            if col.members: raw = np.asarray(next(bundles), dtype=object)
-            elif i in self.direct: raw = source[:,i]
-            else: raw = next(dates)
-            result[:,j] = raw
-            if col.cardinality:
-                present,values = col.observed(raw)
-                result[present,j] = values
-        return result
+        return np.asarray(self._native.display(batch, None if columns is None else list(columns)), dtype=object).T
 
     def aggregate(self, values):
         result = np.zeros(values.shape[:-1]+(len(self.names),), dtype=values.dtype)

@@ -234,10 +234,8 @@ def _forest_stats(model, task):
         stats["encoded_feature_importances"] = np.asarray(model._model.feature_importances)
         stats["feature_names"] = tuple(map(str, model.feature_names_in_))
         stats["encoded_feature_names"] = tuple(model._encoder.encoded_names)
-        phys = np.asarray(model._encoder._native.direct_columns)
-        direct = phys[phys != np.iinfo(np.uint32).max]
-        stats.update(n_logical_features=len(model.feature_names_in_), n_encoded_features=len(model._encoder.encoded_names),
-            n_physical_features=len(np.unique(direct)), n_projected_features=int((phys == np.iinfo(np.uint32).max).sum()))
+        stats.update(n_logical_features=len(model.feature_names_in_), n_encoded_features=len(model._encoder.encoded_names))
+        if counts := model._encoder.encoding_counts: stats["n_physical_features"],stats["n_projected_features"] = counts
         stats["bundles"] = [(column.name,column.members) for column in model.column_info_ if column.members]
         if (counts := getattr(model._model, "split_counts_by_depth", None)) is not None:
             splits,equality = np.asarray(counts, dtype=np.int64).reshape(-1, stats["max_depth"]+1, 2).transpose(2,0,1)

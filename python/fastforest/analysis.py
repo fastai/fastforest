@@ -4,7 +4,7 @@ from itertools import combinations,product
 import numpy as np
 import pyarrow as pa,pyarrow.compute as pc
 
-from .preprocessing import _arrow_batch,_column_index,_date_columns,_markers,_missing_mask,_take_rows,_take_xy,_values
+from .preprocessing import _arrow_batch,_column_index,_date_columns,_markers,_take_rows,_take_xy,_values
 
 def _names(names, feature_names):
     if feature_names is None: return names
@@ -388,7 +388,6 @@ def drop_column_importance(model, X_train, y_train, X_valid=None, y_valid=None, 
         options = params | dict(missing_values=[markers[i] for i in keep])
         if dates is not None: options["date_columns"] = {columns[i]:fmt for i,fmt in dates if i in keep}
         if order is not None: options["order"] = columns[order] if order in keep else None
-        if order in group and options.get("detrend"): options["detrend"] = False
         fitted = type(model)(**options).fit(X_train.select(keep), y_train)
         return score(y_valid, pred(fitted, X_valid.select(keep)))
     baseline = without(())
@@ -403,11 +402,13 @@ def _ice(predict, X, label, indices, grid, active=None):
         individual[:,j] = predict(X)
     return PartialDependence((label,), (grid,), individual.mean(axis=0), individual)
 
-def _pdp_grid(encoder, X, i, grid_points):
+def _pdp_grid(encoder, col_disp, X, i, grid_points):
     column = X[:,i]
-    if encoder is not None and (schema := encoder.direct.get(i)): _,column = schema.observed(column)
-    elif encoder is not None and encoder.input_names[i] in encoder.date_columns:
-        column = column[~_missing_mask(column, encoder.markers[i])]
+    if encoder is not None and (schema := encoder.direct.get(i)):
+        vals = [v for v in col_disp if v is not None]
+        dtype = (np.int64 if schema.all_int and all(isinstance(v, int) for v in vals) else np.float32) if schema.kind == "numeric" else str
+        column = np.asarray(vals, dtype=dtype)
+    elif col_disp is not None: column = column[[v is not None for v in col_disp]]
     else:
         try:
             column = np.asarray(column, dtype=np.float32)
@@ -422,8 +423,9 @@ def partial_dependence(model, X, features, grid_points=20, n_samples=500, seed=4
     "Compute one-feature PDP/ICE data or a two-feature partial-dependence surface."
     predict = _predict_target(model, target)
     X = _sample(X, n_samples, seed)
-    X,names = _data(X, feature_names, model)
     encoder = getattr(model, "_encoder", None)
+    batch,raw_names = _arrow_batch(X, encoder.input_names if encoder is not None else None)
+    X,names = _values(batch),_names(raw_names, feature_names)
     if isinstance(features, str) and encoder is not None and (bundle := encoder.bundles.get(features)):
         grid = np.asarray(("(none)", *bundle.members), dtype=object)
         return _ice(predict, X, features, bundle.input_indices, grid, (-1, *bundle.input_indices))
@@ -433,7 +435,10 @@ def partial_dependence(model, X, features, grid_points=20, n_samples=500, seed=4
         return _ice(predict, X, label, idx, np.asarray([names[i] for i in idx]), idx)
     idx = _indices(features, names)
     if len(idx) not in (1, 2): raise ValueError("partial dependence requires one or two features")
-    grids = tuple(_pdp_grid(encoder, X, i, grid_points) for i in idx)
+    col_idx = [next((k for k,c in enumerate(encoder.column_info) if c.input_indices == (i,)), None) for i in idx] if encoder is not None else [None]*len(idx)
+    want = [k for k in col_idx if k is not None]
+    disp = dict(zip(want, encoder.display(batch, want).T)) if want else {}
+    grids = tuple(_pdp_grid(encoder, disp.get(k), X, i, grid_points) for i,k in zip(idx, col_idx))
     if len(idx) == 1: return _ice(predict, X, names[idx[0]], idx, grids[0])
     left,right = grids
     average = np.empty((len(left), len(right)))
@@ -501,7 +506,7 @@ def _dependence_row(X, target, n_trees, seed):
     from .core import FastForest
     row = np.full(X.shape[1], np.nan)
     column = X[:,target]
-    observed = ~_missing_mask(column, "")
+    observed = (column != None) & (column != "")
     y = column[observed]
     try: y = y.astype(np.float32)
     except (TypeError, ValueError): y = _ranks(y).astype(np.float32)

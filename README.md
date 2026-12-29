@@ -268,7 +268,7 @@ AP is macro-averaged average precision over non-constant labels. Multi-label ben
 pip install fastforest
 ```
 
-This installs the Python library and the native `fastforest-fit`, `fastforest-predict`, `fastforest-convert`, and `fastforest-compile` executables.
+This installs the Python library and the native `fastforest` and `viewcsv` executables.
 
 ## Training and Validation
 
@@ -298,7 +298,9 @@ classes
 array(['high', 'high', 'high', 'high', 'low'], dtype='<U4')
 ```
 
-`X` may contain numeric values, numeric strings, ordinary strings, and configured missing values. Regression `y` is converted to contiguous `float32` and must be finite. Classification labels may be numeric or strings; `classes_` records their probability-column order. Missing labels and single-class targets are rejected.
+`X` may contain numeric values, numeric strings, ordinary strings, and configured missing values. Regression `y` is converted to contiguous `float32` and must be finite.
+
+Classification labels may be numbers or strings. Integer labels must fit in a signed 64-bit integer. Pass larger identifiers as strings. `classes_` lists the labels in probability-column order. Missing labels and single-class targets are rejected.
 
 ### Multi-label classification
 
@@ -371,19 +373,26 @@ restored.save_executable("model-predict")
 
 `predict_file` processes CSV or Arrow IPC/Feather in bounded batches rather than loading the whole input. `save_executable` builds a standalone predictor for the current platform, embedding both the model and Rust prediction runtime; building it requires a Rust toolchain, but running it requires neither Python nor a separate model file.
 
-Installing fastforest also provides four commands. Their parsing, preprocessing, fitting, persistence, and prediction run in Rust:
+Installing fastforest also provides the native `fastforest` CLI with four subcommands (`fit`, `predict`, `convert`, and `compile`), plus `viewcsv` for compact CSV inspection. Their parsing, preprocessing, fitting, persistence, and prediction run in Rust:
 
 ```console
-fastforest-fit train.csv --target price --task regression --output model.ffm
-fastforest-predict model.ffm test.csv --output predictions.csv
-fastforest-convert numeric.csv --output numeric.arrow
-fastforest-compile model.ffm --output model-predict
+fastforest fit train.csv --target price --task regression --output model.ffm
+fastforest predict model.ffm test.csv --output predictions.csv
+fastforest convert numeric.csv --output numeric.arrow
+fastforest compile model.ffm --output model-predict
 ./model-predict test.csv --output predictions.csv
 ```
 
-`fastforest-fit` accepts mixed CSV or Arrow IPC/Feather input for `regression`, `classification`, and `multilabel` tasks. For `multilabel`, pass one or more binary `0`/`1` or boolean label columns via comma-separated or repeated `--target` flags (with optional `--label-weights col=weight`, `--max-labels`, and `--multilabel-split`). Saved models work with `load`, `predict_file`, `save_executable`, and `fastforest-predict`; classification and multi-label prediction accept `--proba` (multi-label writes one `0`/`1` column per label, or `proba_<label>` with `--proba`). `fastforest-convert` streams numeric CSV into standard Arrow IPC for faster repeated ingestion. Run any command with `--help` for its complete estimator, schema, and batching options.
+`fastforest fit` accepts mixed CSV or Arrow IPC/Feather input for `regression`, `classification`, and `multilabel` tasks. For `multilabel`, pass one or more binary `0`/`1` or boolean label columns via comma-separated or repeated `--target` flags (with optional `--label-weights col=weight`, `--max-labels`, and `--multilabel-split`). Saved models work with `load`, `predict_file`, `save_executable`, and `fastforest predict`; classification and multi-label prediction accept `--proba` (multi-label writes one `0`/`1` column per label, or `proba_<label>` with `--proba`). `fastforest convert` streams numeric CSV into standard Arrow IPC for faster repeated ingestion. Run `fastforest <subcommand> --help` for complete estimator, schema, and batching options.
 
-The native `fastforest-predict` binary, using a default model trained on an 80% Concrete Strength split, predicts from Arrow end-to-end in **4.5 ms** for one row and **4.9 ms** for all 206 validation rows. Reproduce it with `python tools/cli_bench.py`.
+The native `fastforest predict` command, using a default model trained on an 80% Concrete Strength split, predicts from Arrow end-to-end in **4.5 ms** for one row and **4.9 ms** for all 206 validation rows. Reproduce it with `python tools/cli_bench.py`.
+
+`viewcsv` is a bundled native CSV viewer for inspecting benchmark tables and tabular files cleanly: it rounds metrics to four significant figures and timings to three, prints only varying columns, and lists constant columns once at the bottom:
+
+```console
+viewcsv results.csv --rows 20
+viewcsv results.csv --cols dataset,rmse,fit --sample 10% --seed 42
+```
 
 ## Benchmarking
 
@@ -1199,7 +1208,7 @@ Each regression tree draws `min(floor(bootstrap_fraction * n_rows), bootstrap_ma
 1. A node with fewer than `min_node_size` rows, or whose first `max_node_samples` sampled targets are equal, becomes a leaf.
 2. A random contiguous window containing at most `max_node_samples` of the node's shuffled rows is selected.
 3. The tree randomly selects the number of encoded features given by `max_features`, with a minimum of one.
-4. For each selected feature, low-cardinality features and small nodes evaluate every distinct observed rank boundary (counting dense ranks or sorting sampled rows), while continuous features with cardinality above `max_node_samples` and more than `max_cuts + 1` sampled rows draw up to `max_cuts` (default `31`) random row ranks as cutoff thresholds, bin the sampled rows in one pass, and evaluate those bin boundaries; pass `max_cuts=None` for exact sorted cuts. Regression minimizes size-weighted sample standard deviation, shrinking each child mean toward its parent by a three-row prior. Single-target classification uses tree-frequency-weighted entropy. Multi-label classification requires each active label on a fully-seen node to have at least `min_node_size // 2` rows (clamped to 1–3) on its rarer side, samples up to `max_labels` (default `8`, or `None` for all) active labels per node, and scores binary entropy through an `n * ln(n)` lookup table. The default `multilabel_split="entropy_unweighted"` includes any active label whose weight share exceeds its slot share deterministically with exact excess weight, samples remaining slots by weight times node impurity, and scores unweighted entropy. Setting `multilabel_split="entropy_uniform"` samples active labels uniformly and weights each label's entropy directly. Setting `multilabel_split="gaussian_node_std"` projects active labels onto an orthonormal Gaussian basis per node and scores the three-row-prior standard deviation loss. Missing values occupy the final contiguous rank range: the ordinary pass leaves them right, and a second ordered pass tries them left only when that range is nonempty. These scores penalize poorly supported small children directly; the only hard requirement is that both children are nonempty.
+4. For each selected feature, low-cardinality features and small nodes evaluate every distinct observed rank boundary (counting dense ranks or sorting sampled rows), while continuous features with cardinality above `max_node_samples` and more than `max_cuts + 1` sampled rows draw up to `max_cuts` (default `31`) random row ranks as cutoff thresholds, bin the sampled rows in one pass, and evaluate those bin boundaries; pass `max_cuts=None` for exact sorted cuts. Regression minimizes size-weighted sample standard deviation, shrinking each child mean toward its parent by a three-row prior. Single-target classification uses tree-frequency-weighted entropy. Multi-label classification requires each active label on a fully-seen node to have at least `min_node_size // 2` rows (clamped to 1–3) on its rarer side, samples up to `max_labels` (default `8`, or `None` for all) active labels per node, and scores binary entropy through an `n * ln(n)` lookup table. The default `multilabel_split="entropy_unweighted"` includes any active label whose weight share exceeds its slot share deterministically with exact excess weight, samples remaining slots by weight times node impurity, and scores unweighted entropy. Setting `multilabel_split="gaussian_node_std"` projects active labels onto an orthonormal Gaussian basis per node and scores the three-row-prior standard deviation loss. Missing values occupy the final contiguous rank range: the ordinary pass leaves them right, and a second ordered pass tries them left only when that range is nonempty. These scores penalize poorly supported small children directly; the only hard requirement is that both children are nonempty.
 5. Every regression leaf predicts the mean target of all tree-sampled rows that reached it. A single-target classification leaf stores their class-probability vector. A multi-label leaf stores one positive probability per label. Thus leaf fitting processes each tree's capped sample once in total; it does not route the whole dataset through every tree.
 
 By default, forest size targets two million sampled rows across its trees: `n_trees = clamp(ceil(2_000_000 / sampled_rows_per_tree), 32, 64)`. Set `n_trees` to override it. The standard regression cap resolves to 32 trees, as does Covertype's seven-class cap. Other defaults are minimum node size 8, all rows capped at 160,000 per output, capped square-root feature sampling (`max_features="capped_sqrt"`, 90% for regression or 60% for classification up to 180 encoded features), at most 320 evaluated rows per node, at most 31 sampled cutoffs for high-cardinality continuous features (`max_cuts=31`), and a three-row regression split prior. Enabling OOB changes the default sampling fraction to 0.8 so every row can receive held-out predictions. Preprocessing and trees build in parallel over columns and trees respectively. Classification prediction divides rows into roughly four blocks per Rayon worker and calculates how many fitted trees fit in a conservative 512 KiB working-set budget, including nodes and leaf probabilities. It processes those cache-sized tree batches within each row block; small trees retain row locality, while large trees automatically become tree-major. Supplying `seed` makes the fitted forest deterministic regardless of parallel scheduling.
@@ -1210,14 +1219,14 @@ By default, forest size targets two million sampled rows across its trees: `n_tr
 
 ## Split selection and tuning
 
-The histogram splitter is the production default. The original random-cutoff search remains available as a simpler teaching implementation:
+The histogram splitter is the production default. Setting `random_splitter=True` switches to an ExtraTrees-style random-cutoff search, which adds stronger regularization and outperforms the default histogram splitter on many datasets:
 
 ```python
 model = FastForest(random_splitter=True, seed=42).fit(X, y)
 fixed = FastForest(max_features="sqrt", seed=42).fit(X, y)
 ```
 
-The histogram search randomly selects `max_features`, evaluates every observed boundary for low-cardinality features and small nodes, and bins higher-cardinality continuous features into up to `max_cuts` (default `31`, or `None` for exact cuts) random cutoffs from the node evaluation window. The random splitter instead proposes random `(feature, value)` cutoffs, deduplicates them, and evaluates them on the same kind of node window. Its candidate count is controlled by `cutoff_divisor`; `max_features` is ignored when `random_splitter=True`.
+The histogram search randomly selects `max_features`, evaluates every observed boundary for low-cardinality features and small nodes, and bins higher-cardinality continuous features into up to `max_cuts` (default `31`, or `None` for exact cuts) random cutoffs from the node evaluation window. The random splitter selects the same `max_features` subset per node, then proposes deduplicated random `(feature, value)` cutoffs across those features (count controlled by `cutoff_divisor`) and evaluates them on the same node window.
 
 The sweep command uses the same default grid as `fastforest.bench.sweep_dataset`. Override individual parameters with comma-separated levels. The first value is the shared baseline and each later value creates one one-axis configuration. It compares an eight-tree batched OOB screen with ordinary resolved-tree fits on the dataset's canonical validation split, recording OOB, validation, and both training losses in one per-dataset CSV:
 

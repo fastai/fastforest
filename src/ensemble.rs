@@ -1,23 +1,22 @@
-use ndarray::ArrayView2;
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 use rayon::prelude::*;
 
 use crate::forest::{oob_rows, sample_rows, validate_fits};
 use crate::prediction::row_block_size;
-use crate::projection::TrainingData;
-use crate::{Config, Encoder, ForestError};
+use crate::projection::EncodedData;
+use crate::{Config, ForestError};
 
 /// A tree that reads training ranks, until its cutoffs become native values.
 pub(crate) trait TrainingTree: Send + Sync + Sized {
     type Native: Send;
-    fn add_prediction(&self, x: TrainingData<'_>, row: usize, output: &mut [f32]);
-    fn into_native(self, x: TrainingData<'_>) -> Self::Native;
+    fn add_prediction(&self, x: &EncodedData, row: usize, output: &mut [f32]);
+    fn into_native(self, x: &EncodedData) -> Self::Native;
 }
 
 /// Mean predictions for the rows at `indices` by the trees that didn't train on them, and how many trees that was.
 #[derive(Clone, Debug)]
-pub(crate) struct Oob { pub values: Vec<f32>, pub counts: Vec<u32>, pub indices: Vec<usize> }
+pub struct Oob { pub values: Vec<f32>, pub counts: Vec<u32>, pub indices: Vec<usize> }
 
 impl Oob {
     /// Pool two forests' predictions for the same rows.
@@ -41,15 +40,13 @@ pub(crate) struct OutputLayout { pub leaf_outputs: usize, pub sample_scale: usiz
 
 pub(crate) struct FittedTrees<T> { pub trees: Vec<T>, pub importances: Vec<f32>, pub oob: Option<Oob> }
 
-/// Fit one ensemble per configuration to `x`, the ranks that `encoder` produced from its training rows. `grow` returns a tree and the gain of each feature.
+/// Fit one ensemble per configuration to encoded training data `x`. `grow` returns a tree and the gain of each feature.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn fit_trees<T: TrainingTree>(
-    x: ArrayView2<'_, u32>, encoder: &Encoder, n_targets: usize, layout: OutputLayout, configs: &[Config], oob_sample: Option<usize>,
-    tracking: Option<&[usize]>, grow: impl Fn(TrainingData<'_>, &mut [u32], &Config, &mut StdRng) -> (T, Vec<f32>) + Sync
-) -> Result<Vec<FittedTrees<T::Native>>, ForestError> {
-    validate_fits(configs, oob_sample, tracking, x.nrows())?;
-    let x = x.as_standard_layout();
-    let x = encoder.training_data(x.view(), n_targets)?;
+    x: &EncodedData, n_targets: usize, layout: OutputLayout, configs: &[Config], oob_sample: Option<usize>, tracking: Option<&[usize]>,
+    grow: impl Fn(&EncodedData, &mut [u32], &Config, &mut StdRng) -> (T, Vec<f32>) + Sync) -> Result<Vec<FittedTrees<T::Native>>, ForestError> {
+    validate_fits(configs, oob_sample, tracking, x.n_rows())?;
+    if x.n_rows() != n_targets { return Err(ForestError::new(format!("X has {} rows but y has {n_targets} values", x.n_rows()))); }
     Ok(configs.par_iter().map(|config| {
         let max_rows = config.bootstrap_max.map(|max| max.saturating_mul(layout.sample_scale.max(1)));
         let config = &Config { bootstrap_max: max_rows, ..config.clone() };
@@ -57,12 +54,12 @@ pub(crate) fn fit_trees<T: TrainingTree>(
         let seeds: Vec<u64> = (0..config.n_trees).map(|_| rng.random()).collect();
         let grown: Vec<_> = seeds.into_par_iter().map(|seed| {
             let mut rng = StdRng::seed_from_u64(seed);
-            let mut rows = sample_rows(x.n_rows, config, &mut rng);
-            let mut in_bag = vec![false; if config.oob { x.n_rows } else { 0 }];
+            let mut rows = sample_rows(x.n_rows(), config, &mut rng);
+            let mut in_bag = vec![false; if config.oob { x.n_rows() } else { 0 }];
             if config.oob { for &row in &rows { in_bag[row as usize] = true; } }
             (grow(x, &mut rows, config, &mut rng), in_bag)
         }).collect();
-        let oob = tracking.map(<[usize]>::to_vec).or_else(|| oob_rows(x.n_rows, config, oob_sample)).map(|indices| {
+        let oob = tracking.map(<[usize]>::to_vec).or_else(|| oob_rows(x.n_rows(), config, oob_sample)).map(|indices| {
             let outputs = layout.leaf_outputs;
             let block = row_block_size(indices.len());
             let (mut values, mut counts) = (vec![0.0; indices.len() * outputs], vec![0; indices.len()]);
