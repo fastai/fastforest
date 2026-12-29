@@ -8,16 +8,16 @@ use serde::{Deserialize, Serialize};
 
 use crate::classification::ClassTree;
 use crate::forest::Tree;
-use crate::tree::{EQUALITY_BIT, FEATURE_MASK, MISSING_RIGHT_BIT, TreeNode};
-use crate::{ClassifierForest, Encoder, Forest, ForestError, Trend};
+use crate::tree::TreeNode;
+use crate::{ClassifierForest, Encoder, Forest, ForestError};
 
-const MAGIC: &[u8; 8] = b"FFM\0\x0c\0\0\0";
+const MAGIC: &[u8; 8] = b"FFM\0\x0d\0\0\0";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub enum SavedValue { Null, Bool(bool), Int(i64), Float(f64), Text(String) }
+pub enum SavedValue { Null, Bool(bool), Int(i128), Float(f64), Text(String) }
 
 #[derive(PartialEq, Eq, PartialOrd, Ord, Hash)]
-enum SavedKey<'a> { Null, Bool(bool), Int(i64), Float(u64), Text(&'a str) }
+enum SavedKey<'a> { Null, Bool(bool), Int(i128), Float(u64), Text(&'a str) }
 
 impl SavedValue {
     fn key(&self) -> SavedKey<'_> {
@@ -59,9 +59,7 @@ impl<'a> From<&'a SavedModel> for ModelRef<'a> { fn from(model: &'a SavedModel) 
 struct SavedTrees { tags: Vec<u8>, feats: Vec<u32>, cuts: Vec<f32> }
 
 #[derive(Serialize, Deserialize)]
-enum SavedPayload<C = Vec<SavedValue>> {
-    Regression { trend: Option<Trend>, values: Vec<f32> }, Classification { multilabel: bool, classes: C, gaps: Vec<u64>, values: Vec<f32> }
-}
+enum SavedPayload<C = Vec<SavedValue>> { Regression { values: Vec<f32> }, Classification { multilabel: bool, classes: C, gaps: Vec<u64>, values: Vec<f32> } }
 
 #[derive(Serialize, Deserialize)]
 struct SavedFile<W = String, E = Encoder, P = Vec<(String, SavedValue)>, I = Vec<f32>, C = Vec<SavedValue>> {
@@ -102,12 +100,12 @@ fn decode_trees<P: Default>(
                 nodes[idx].value = on_node(true, leaf_idx)?;
                 leaf_idx += 1;
             } else if tag & 1 != 0 && tag <= 7 {
-                let feat = feats.next().ok_or_else(malformed)?;
+                let feat = feats.next().ok_or_else(malformed)? as usize;
                 let cut_val = cuts.next().ok_or_else(malformed)?;
-                if feat as usize >= n_features || feat >= FEATURE_MASK { return Err(malformed()); }
+                if feat >= n_features { return Err(malformed()); }
+                if !cut_val.is_finite() { return Err(ForestError::new("saved forest contains a non-finite value")); }
                 let left = u32::try_from(nodes.len()).map_err(|_| malformed())?;
-                let flags = (if tag & 2 != 0 { EQUALITY_BIT } else { 0 }) | (if tag & 4 != 0 { MISSING_RIGHT_BIT } else { 0 });
-                nodes[idx] = TreeNode { cut_val, value: on_node(false, 0)?, child: left, cut_col: feat | flags };
+                nodes[idx] = TreeNode::split(feat, cut_val, on_node(false, 0)?, left, tag & 2 != 0, tag & 4 != 0).ok_or_else(malformed)?;
                 nodes.extend([TreeNode::new(), TreeNode::new()]);
                 work.extend([left as usize + 1, left as usize]);
             } else { return Err(malformed()); }
@@ -118,15 +116,26 @@ fn decode_trees<P: Default>(
     Ok(trees)
 }
 
+pub(crate) fn validate_labels(classes: &[SavedValue]) -> Result<(), ForestError> {
+    if classes.iter().any(|v| matches!(v, SavedValue::Int(i) if i64::try_from(*i).is_err())) {
+        return Err(ForestError::new("integer class labels must fit in signed 64-bit integers; pass larger identifiers as strings"));
+    }
+    Ok(())
+}
+
 impl<'a> ModelRef<'a> {
     pub fn validate(&self) -> Result<(), ForestError> {
         match self {
-            Self::Regression { encoder, forest, .. } => { encoder.validate_loaded()?; forest.validate_loaded(encoder.n_features()) }
+            Self::Regression { encoder, forest, .. } => {
+                encoder.validate_loaded()?;
+                if forest.n_features() != encoder.n_features() { return Err(ForestError::new("saved forest feature dimensions are inconsistent")); }
+                Ok(())
+            }
             Self::Classification { encoder, forest, classes, .. } => {
                 encoder.validate_loaded()?;
-                forest.validate_loaded(encoder.n_features())?;
+                if forest.n_features() != encoder.n_features() { return Err(ForestError::new("saved classifier feature dimensions are inconsistent")); }
                 if classes.len() != forest.n_classes() { return Err(ForestError::new("saved classifier class dimensions are inconsistent")); }
-                Ok(())
+                validate_labels(classes)
             }
         }
     }
@@ -137,7 +146,7 @@ impl<'a> ModelRef<'a> {
             Self::Regression { forest, .. } => {
                 let mut values = Vec::new();
                 let trees = encode_trees(forest.trees().iter().map(|t| t.nodes.as_slice()), |_, n| values.push(n.value));
-                (forest.n_trees(), forest.feature_importances(), trees, SavedPayload::Regression { trend: forest.trend, values })
+                (forest.n_trees(), forest.feature_importances(), trees, SavedPayload::Regression { values })
             }
             Self::Classification { forest, classes, .. } => {
                 let (src, n_classes) = (forest.trees(), forest.n_classes());
@@ -217,18 +226,25 @@ impl SavedModel {
         let (file, used): (SavedFile, usize) = bincode::serde::decode_from_slice(&raw, bincode::config::standard())
             .map_err(|error| ForestError::new(format!("could not decode model: {error}")))?;
         if used != raw.len() { return Err(ForestError::new("saved model contains trailing data")); }
+        file.encoder.validate_loaded()?;
         let n_features = file.encoder.n_features();
-        let model = match file.payload {
-            SavedPayload::Regression { trend, values } => {
+        if file.feature_importances.len() != n_features { return Err(ForestError::new("saved forest feature dimensions are inconsistent")); }
+        match file.payload {
+            SavedPayload::Regression { values } => {
                 let mut vals = values.into_iter();
-                let trees = decode_trees::<f32>(file.trees, file.n_trees, n_features, |_, _| vals.next().ok_or_else(malformed))?;
+                let trees = decode_trees::<f32>(file.trees, file.n_trees, n_features, |_, _| {
+                    let val = vals.next().ok_or_else(malformed)?;
+                    if !val.is_finite() { return Err(ForestError::new("saved forest contains a non-finite value")); }
+                    Ok(val)
+                })?;
                 if vals.next().is_some() { return Err(malformed()); }
-                let forest = Forest::from_loaded(trees.into_iter().map(|nodes| Tree { nodes }).collect(), n_features, file.feature_importances, trend);
-                Self::Regression { encoder: file.encoder, forest, parameters: file.parameters }
+                let forest = Forest::from_loaded(trees.into_iter().map(|nodes| Tree { nodes }).collect(), n_features, file.feature_importances);
+                Ok(Self::Regression { encoder: file.encoder, forest, parameters: file.parameters })
             }
             SavedPayload::Classification { multilabel, classes, gaps, values } => {
                 let n_classes = classes.len();
                 if n_classes < if multilabel { 1 } else { 2 } { return Err(ForestError::new("saved classifier dimensions are invalid")); }
+                validate_labels(&classes)?;
                 if gaps.len() != values.len() { return Err(malformed()); }
                 let nodes_list = decode_trees::<u32>(file.trees, file.n_trees, n_features, |leaf, idx| Ok(if leaf { idx } else { 0 }))?;
                 let mut trees: Vec<_> = nodes_list.into_iter().map(|nodes| {
@@ -237,6 +253,7 @@ impl SavedModel {
                 }).collect::<Result<_, ForestError>>()?;
                 let (mut t, mut off) = (0usize, 0usize);
                 for (gap, val) in gaps.into_iter().zip(values) {
+                    if !val.is_finite() { return Err(ForestError::new("saved classifier contains a non-finite value")); }
                     off = usize::try_from(gap).ok().and_then(|g| off.checked_add(g)).ok_or_else(malformed)?;
                     while t < trees.len() && off >= trees[t].probabilities.len() {
                         off -= trees[t].probabilities.len();
@@ -247,11 +264,9 @@ impl SavedModel {
                     off += 1;
                 }
                 let forest = ClassifierForest::from_loaded(trees, n_features, n_classes, multilabel, file.feature_importances);
-                Self::Classification { encoder: file.encoder, forest, parameters: file.parameters, classes }
+                Ok(Self::Classification { encoder: file.encoder, forest, parameters: file.parameters, classes })
             }
-        };
-        model.validate()?;
-        Ok(model)
+        }
     }
 
     pub fn load(path: impl AsRef<Path>) -> Result<Self, ForestError> {

@@ -12,9 +12,7 @@ pub(crate) struct ClassSide { classes: Vec<u32>, count: usize, mass: f64, score:
 
 /// Scores cuts by weighted entropy.
 pub(crate) struct ClassTally<'a> {
-    y: ArrayView1<'a, u32>, totals: Vec<u32>, total_mass: f64, total_score: f64, bins: Vec<u32>, weights: Vec<f64>, stride: usize,
-    /// `mass * ln(mass)` for each class and row count, `stride` counts per class.
-    score_table: Vec<f64>,
+    y: ArrayView1<'a, u32>, totals: Vec<u32>, total_mass: f64, total_score: f64, bins: Vec<u32>, weights: Vec<f64>, n_log_n: Vec<f64>
 }
 
 fn mass_score(mass: f64) -> f64 { if mass == 0.0 { 0.0 } else { mass * mass.ln() } }
@@ -28,9 +26,8 @@ impl<'a> ClassTally<'a> {
         let mut weights: Vec<_> = rates.iter().map(|&rate| if rate == 0.0 { 0.0 } else { rate.powf(-(config.class_weight_power as f64)) }).collect();
         let normalizer = rates.iter().zip(&weights).map(|(rate, weight)| rate * weight).sum::<f64>();
         for weight in &mut weights { *weight /= normalizer; }
-        let stride = config.max_node_samples + 1;
-        let score_table = weights.iter().flat_map(|weight| (0..stride).map(move |count| mass_score(count as f64 * weight))).collect();
-        Self { y, totals: Vec::new(), total_mass: 0.0, total_score: 0.0, bins: Vec::new(), weights, stride, score_table }
+        let n_log_n = (0..=config.max_node_samples).map(|count| mass_score(count as f64)).collect();
+        Self { y, totals: Vec::new(), total_mass: 0.0, total_score: 0.0, bins: Vec::new(), weights, n_log_n }
     }
 
     fn entropy(&self, left_mass: f64, score: f64) -> f32 {
@@ -41,11 +38,11 @@ impl<'a> ClassTally<'a> {
 
     fn add(&self, side: &mut ClassSide, class: usize, added: u32) {
         let (left, total) = (side.classes[class], self.totals[class]);
-        let at = |count: u32| self.score_table[class * self.stride + count as usize];
-        side.score += at(left + added) - at(left) + at(total - left - added) - at(total - left);
+        let (at, weight) = (|count: u32| self.n_log_n[count as usize], self.weights[class]);
+        side.score += weight * (at(left + added) - at(left) + at(total - left - added) - at(total - left));
         side.classes[class] += added;
         side.count += added as usize;
-        side.mass += added as f64 * self.weights[class];
+        side.mass += added as f64 * weight;
     }
 }
 
@@ -60,7 +57,7 @@ impl Tally for ClassTally<'_> {
         self.totals.clear();
         self.totals.resize(self.weights.len(), 0);
         for &row in rows { self.totals[self.y[row as usize] as usize] += 1; }
-        self.total_score = self.totals.iter().enumerate().map(|(class, &count)| self.score_table[class * self.stride + count as usize]).sum();
+        self.total_score = self.totals.iter().zip(&self.weights).map(|(&count, &weight)| mass_score(count as f64 * weight)).sum();
         self.total_mass = self.totals.iter().zip(&self.weights).map(|(&count, weight)| count as f64 * weight).sum();
         self.entropy(0.0, self.total_score)
     }
@@ -142,35 +139,25 @@ pub(crate) struct MultiLabelSide { packed: u128, positives: Vec<u32>, count: usi
 /// Scores multi-label cuts by binary entropy over active labels (subsampled to `cap` per node), using one `n * ln(n)` lookup table.
 /// Nodes with at most 8 active labels and under 65,536 rows pack 8×16-bit counts into one `u128` for single-addition bin and side updates.
 pub(crate) struct MultiLabelTally<'a> {
-    targets: LabelTargets<'a>, cap: usize, uniform: bool, weights: Vec<f64>, n_log_n: Vec<f64>, n_rows: usize, packed: bool, unit_weights: bool,
-    weight_sum: f64, totals_all: Vec<u32>, active: Vec<usize>, active_totals: Vec<u32>, active_weights: Vec<f64>, inv_norm: f64, packed_rows: Vec<u128>,
-    gathered: Vec<u8>, bin_counts: Vec<u32>, packed_bins: Vec<u128>, bins: Vec<u32>, keyed: Vec<(f64, usize)>
+    targets: LabelTargets<'a>, cap: usize, weights: Vec<f64>, n_log_n: Vec<f64>, n_rows: usize, packed: bool, unit_weights: bool, weight_sum: f64,
+    totals_all: Vec<u32>, active: Vec<usize>, active_totals: Vec<u32>, active_weights: Vec<f64>, inv_norm: f64, packed_rows: Vec<u128>, gathered: Vec<u8>,
+    bin_counts: Vec<u32>, packed_bins: Vec<u128>, bins: Vec<u32>, keyed: Vec<(f64, usize)>
 }
 
 impl<'a> MultiLabelTally<'a> {
-    pub(crate) fn new(y: &'a [u8], m: usize, label_weights: Option<&[f32]>, config: &Config, uniform: bool) -> Self {
+    pub(crate) fn new(y: &'a [u8], m: usize, label_weights: Option<&[f32]>, config: &Config) -> Self {
         let (targets, weights) = LabelTargets::new(y, m, label_weights, config);
         let n_log_n = (0..=config.max_node_samples).map(|count| mass_score(count as f64)).collect();
         let cap = config.max_labels.map_or(m, |limit| m.min(limit));
-        Self { targets, cap, uniform, weights, n_log_n, n_rows: 0, packed: false, unit_weights: false, weight_sum: 0.0, totals_all: vec![0; m],
+        Self { targets, cap, weights, n_log_n, n_rows: 0, packed: false, unit_weights: false, weight_sum: 0.0, totals_all: vec![0; m],
             active: Vec::with_capacity(m), active_totals: Vec::with_capacity(cap), active_weights: Vec::with_capacity(cap), inv_norm: 0.0,
             packed_rows: Vec::with_capacity(config.max_node_samples), gathered: Vec::new(), bin_counts: Vec::new(), packed_bins: Vec::new(), bins: Vec::new(),
-            keyed: if uniform { Vec::new() } else { Vec::with_capacity(m) } }
+            keyed: Vec::with_capacity(m) }
     }
 
     /// Sample `cap` labels without replacement and fill `active_weights` with their per-label scoring weights.
     fn subsample(&mut self, rng: &mut StdRng) {
         let k = self.cap;
-        if self.uniform {
-            for i in 0..k {
-                let pick = rng.random_range(i..self.active.len());
-                self.active.swap(i, pick);
-            }
-            self.active.truncate(k);
-            self.active.sort_unstable();
-            self.active_weights.extend(self.active.iter().map(|&label| self.weights[label]));
-            return;
-        }
         self.active.sort_by(|&a, &b| self.weights[b].total_cmp(&self.weights[a]));
         let (mut heavy, mut k_rem) = (0, k);
         let mut w_rem: f64 = self.active.iter().map(|&label| self.weights[label]).sum();

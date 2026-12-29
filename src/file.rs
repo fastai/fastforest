@@ -13,14 +13,14 @@ use arrow_ipc::writer::FileWriter;
 use arrow_schema::{DataType, Field, Schema};
 use arrow_select::{concat::concat_batches, take::take_record_batch};
 use ndarray::{Array1, Array2};
-use rand::SeedableRng;
 use rand::rngs::StdRng;
+use rand::{RngExt, SeedableRng};
 
-use crate::csv_view::{Kind, sample_slot};
 use crate::forest::uniform_sample_indices;
 use crate::preprocessing::is_text;
 use crate::{
-    ClassifierForest, Config, Encoder, EncoderOptions, FitPlan, Forest, ForestError, ModelRef, SavedModel, SavedValue, StatContext, StatTarget, plan_fit,
+    ClassifierForest, Config, Encoder, EncoderOptions, FitOptions, FitPlan, Forest, ForestError, MaxFeatures, ModelRef, SavedModel, SavedValue, StatTarget,
+    plan_fit,
 };
 
 /// Rows read at a time while fitting.
@@ -28,22 +28,23 @@ const FIT_BATCH: usize = 65_536;
 /// Targets sampled to estimate the number of classes.
 const TARGET_SAMPLE: usize = 1_000;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Task { #[default] Regression, Classification, MultiLabel }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum Task { Regression, Classification, #[value(name = "multilabel")] MultiLabel }
 
 /// `n_trees` and `replacement` are used in place of those in `config`. None chooses them from the number of rows.
 /// `date_columns` auto-detects dates when `None`; `Some(vec![])` disables date detection.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct FileFitOptions {
     pub task: Task, pub targets: Vec<String>, pub config: Config, pub n_trees: Option<usize>, pub replacement: Option<bool>, pub allow_new_missing: bool,
     pub missing_values: Vec<(String, SavedValue)>, pub date_columns: Option<Vec<(String, String)>>, pub label_weights: Vec<(String, f32)>,
-    pub stat_options: EncoderOptions, pub order: Option<String>, pub detrend: bool
+    pub stat_options: EncoderOptions, pub order: Option<String>
 }
 
 impl FileFitOptions {
     pub fn for_task(task: Task) -> Self {
         let config = if matches!(task, Task::Classification | Task::MultiLabel) { Config::classification() } else { Config::default() };
-        Self { task, config, ..Self::default() }
+        Self { task, targets: Vec::new(), config, n_trees: None, replacement: None, allow_new_missing: false, missing_values: Vec::new(), date_columns: None,
+            label_weights: Vec::new(), stat_options: EncoderOptions::default(), order: None }
     }
 
     /// `classes` is the number of single-target classes, or 0 for regression and multi-label.
@@ -53,12 +54,57 @@ impl FileFitOptions {
             rows, self.n_trees, self.config.bootstrap_fraction, self.config.bootstrap_max, self.replacement, self.config.oob, outputs,
             matches!(self.task, Task::Classification | Task::MultiLabel))
     }
+
+    /// Estimator parameters for this task and configuration, matching Python's estimator defaults and `.ffm` metadata.
+    pub fn parameters(&self) -> Vec<(String, SavedValue)> {
+        let (c, s) = (&self.config, &self.stat_options);
+        let opt_int = |v: Option<usize>| v.map_or(SavedValue::Null, |v| SavedValue::Int(v as i128));
+        let float = |v: f32| SavedValue::Float(v.to_string().parse().unwrap());
+        let max_features = match c.max_features {
+            MaxFeatures::CappedSqrt(_) => SavedValue::Text("capped_sqrt".into()), MaxFeatures::Sqrt => SavedValue::Text("sqrt".into()),
+            MaxFeatures::Fraction(v) => float(v)
+        };
+        let mut params = vec![
+            ("n_trees", opt_int(self.n_trees)), ("min_node_size", SavedValue::Int(c.min_node_size as i128)),
+            ("bootstrap_fraction", c.bootstrap_fraction.map_or(SavedValue::Null, float)), ("bootstrap_max", opt_int(c.bootstrap_max)),
+            ("replacement", self.replacement.map_or(SavedValue::Null, SavedValue::Bool)), ("max_node_samples", SavedValue::Int(c.max_node_samples as i128)),
+            ("max_cuts", opt_int(c.max_cuts)), ("cutoff_divisor", float(c.cutoff_divisor)), ("random_splitter", SavedValue::Bool(c.random_splitter)),
+            ("max_features", max_features), ("seed", c.seed.map_or(SavedValue::Null, |v| SavedValue::Int(i128::from(v)))), ("oob", SavedValue::Bool(c.oob)),
+            ("allow_new_missing", SavedValue::Bool(self.allow_new_missing)), ("target_statistics", SavedValue::Bool(s.target_statistics)),
+            ("min_rows_per_level", SavedValue::Int(s.min_rows_per_level as i128)), ("min_stat_agreement", float(s.min_stat_agreement)),
+            ("stat_components", SavedValue::Int(s.stat_components as i128)), ("frequency", SavedValue::Bool(s.frequency)),
+            ("natural_sort", SavedValue::Bool(s.natural_sort)), ("order", self.order.as_ref().map_or(SavedValue::Null, |s| SavedValue::Text(s.clone()))),
+        ];
+        if self.task == Task::Regression { params.push(("split_prior_rows", float(c.split_prior_rows))); } else {
+            params.extend([
+                ("class_weight_power", float(c.class_weight_power)), ("max_labels", opt_int(c.max_labels)),
+                ("multilabel_split", SavedValue::Text(c.multilabel_split.as_str().into())),
+            ]);
+        }
+        params.into_iter().map(|(k, v)| (k.to_owned(), v)).collect()
+    }
 }
 
 pub(crate) fn file_error(context: &str, error: impl std::fmt::Display) -> ForestError { ForestError::new(format!("{context}: {error}")) }
 
 pub(crate) fn csv_reader(path: &Path) -> Result<csv::Reader<File>, ForestError> {
     csv::Reader::from_path(path).map_err(|error| file_error("could not open CSV", error))
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Kind { Integer, Float, Text }
+
+impl Kind {
+    pub(crate) fn include(&mut self, value: &str) {
+        if value.is_empty() || matches!(self, Kind::Text) || value.parse::<i64>().is_ok() { return; }
+        *self = if value.parse::<f64>().is_ok_and(f64::is_finite) { Kind::Float } else { Kind::Text };
+    }
+}
+
+/// Where a uniform sample of `limit` rows puts the row at `index`, or None to skip it.
+pub(crate) fn sample_slot(index: usize, limit: usize, rng: &mut StdRng) -> Option<usize> {
+    let slot = if index < limit { index } else { rng.random_range(0..=index) };
+    (slot < limit).then_some(slot)
 }
 
 /// A CSV or Arrow IPC file, passed on as Arrow batches.
@@ -121,7 +167,10 @@ fn validate_options(names: &[String], options: &FileFitOptions) -> Result<Option
     }
     if options.targets.iter().collect::<BTreeSet<_>>().len() != options.targets.len() { return Err(ForestError::new("target column names must be unique")); }
     for target in &options.targets { if !names.contains(target) { return Err(ForestError::new(format!("target column {target:?} was not found"))); } }
-    if options.task == Task::MultiLabel && options.config.class_weight_power != Config::classification().class_weight_power {
+    if options.task != Task::Regression && options.config.split_prior_rows != Config::default().split_prior_rows {
+        return Err(ForestError::new("split_prior_rows applies only to regression"));
+    }
+    if options.task != Task::Classification && options.config.class_weight_power != Config::classification().class_weight_power {
         return Err(ForestError::new("class_weight_power applies only to single-target classification; use label_weights for multi-label"));
     }
     if options.label_weights.is_empty() { return Ok(None); }
@@ -138,10 +187,10 @@ fn validate_options(names: &[String], options: &FileFitOptions) -> Result<Option
     Ok(Some(weights))
 }
 
-/// The names of the columns to predict from, with the options that refer to them by position: missing values, explicit dates, and the order column.
-type PredictorLayout = (Vec<String>, Vec<SavedValue>, Option<Vec<(usize, String)>>, Option<usize>);
+/// Predictor column names and the options that refer to them by position.
+struct Predictors { names: Vec<String>, markers: Vec<SavedValue>, date_columns: Option<Vec<(usize, String)>>, order: Option<usize> }
 
-fn predictor_layout(names: &[String], options: &FileFitOptions) -> Result<PredictorLayout, ForestError> {
+fn predictor_layout(names: &[String], options: &FileFitOptions) -> Result<Predictors, ForestError> {
     let names: Vec<_> = names.iter().filter(|name| !options.targets.contains(name)).cloned().collect();
     if names.is_empty() { return Err(ForestError::new("at least one feature column is required")); }
     let position =
@@ -151,7 +200,7 @@ fn predictor_layout(names: &[String], options: &FileFitOptions) -> Result<Predic
     let date_columns = options.date_columns.as_ref()
         .map(|dates| dates.iter().map(|(name, format)| Ok((position("date", name)?, format.clone()))).collect::<Result<Vec<_>, ForestError>>()).transpose()?;
     let order = options.order.as_ref().map(|name| position("order", name)).transpose()?;
-    Ok((names, markers, date_columns, order))
+    Ok(Predictors { names, markers, date_columns, order })
 }
 
 fn single_targets(array: &ArrayRef) -> Result<Vec<SavedValue>, ForestError> {
@@ -200,51 +249,10 @@ fn binary_targets(columns: &[ArrayRef], names: &[String]) -> Result<Array2<u8>, 
     Ok(Array2::from_shape_vec((rows, n_labels), values).unwrap())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn fit_sampled(
-    predictors: &RecordBatch, target_columns: &[ArrayRef], total_rows: usize, options: &FileFitOptions, markers: &[SavedValue],
-    date_columns: Option<Vec<(usize, String)>>, order_column: Option<usize>, label_weights: Option<&[f32]>) -> Result<SavedModel, ForestError> {
-    let encode = move |target, classes| {
-        let plan = options.plan(total_rows, classes)?;
-        let sample_rows = if plan.replacement { plan.rows_per_tree } else { plan.rows_per_tree.min(predictors.num_rows()) };
-        let context =
-            StatContext { target: Some(target), order_column, agreement_sample_rows: sample_rows.min(predictors.num_rows()), detrend: options.detrend };
-        let (encoder, x, trend) =
-            Encoder::fit_arrow(predictors, markers, options.allow_new_missing, date_columns, options.config.seed, &options.stat_options, context)?;
-        let config = Config { n_trees: plan.n_trees, sample_rows: Some(sample_rows), replacement: plan.replacement, ..options.config.clone() };
-        Ok::<_, ForestError>((encoder, x, trend, config))
-    };
-    match options.task {
-        Task::Regression => {
-            let y = regression_targets(&target_columns[0])?;
-            let (encoder, x, trend, config) = encode(StatTarget::Regression(y.as_slice().unwrap()), 0)?;
-            let forest = Forest::fit(x.view(), &encoder, y.view(), &config, None, trend.as_ref().map(|(t, v)| (*t, v.as_slice())))?;
-            Ok(SavedModel::regression(encoder, forest, Vec::new()))
-        }
-        Task::Classification => {
-            let targets = single_targets(&target_columns[0])?;
-            let classes: Vec<_> = targets.iter().cloned().collect::<BTreeSet<_>>().into_iter().collect();
-            if classes.len() < 2 { return Err(ForestError::new("classification requires at least two classes")); }
-            let y: Array1<_> = targets.iter().map(|target| classes.binary_search(target).unwrap() as u32).collect();
-            let (encoder, x, _, config) = encode(StatTarget::Classes { codes: y.as_slice().unwrap(), k: classes.len() }, classes.len())?;
-            let forest = ClassifierForest::fit(x.view(), &encoder, y.view(), classes.len(), &config, None)?;
-            Ok(SavedModel::classification(encoder, forest, Vec::new(), classes))
-        }
-        Task::MultiLabel => {
-            let y = binary_targets(target_columns, &options.targets)?;
-            let stat = StatTarget::MultiLabel { labels: y.as_slice().unwrap(), m: options.targets.len(), weights: label_weights };
-            let (encoder, x, _, config) = encode(stat, 0)?;
-            let forest = ClassifierForest::fit_multilabel(x.view(), &encoder, y.view(), label_weights, &config, None)?;
-            let classes = options.targets.iter().map(|name| SavedValue::Text(name.clone())).collect();
-            Ok(SavedModel::classification(encoder, forest, Vec::new(), classes))
-        }
-    }
-}
-
 fn fit_table(table: Table<'_>, options: &FileFitOptions) -> Result<SavedModel, ForestError> {
     let names = table.names()?;
     let label_weights = validate_options(&names, options)?;
-    let (names, markers, explicit_dates, order_column) = predictor_layout(&names, options)?;
+    let predictors = predictor_layout(&names, options)?;
     let (rows, classes) = if options.task == Task::Classification {
         let mut rng = StdRng::seed_from_u64(options.config.seed.unwrap_or_else(rand::random) ^ 0x517c_c1b7_2722_0a95);
         let mut sample = vec![None; TARGET_SAMPLE];
@@ -262,7 +270,7 @@ fn fit_table(table: Table<'_>, options: &FileFitOptions) -> Result<SavedModel, F
     let mut selected = uniform_sample_indices(rows, options.plan(rows, classes)?.pool_rows, options.config.seed, 2);
     selected.sort_unstable();
     let (mut batches, mut start, mut taken) = (Vec::new(), 0, 0);
-    table.batches(&names, &options.targets, FIT_BATCH, |batch| {
+    table.batches(&predictors.names, &options.targets, FIT_BATCH, |batch| {
         let end = start + batch.num_rows();
         let wanted = &selected[taken..][..selected[taken..].partition_point(|&row| row < end)];
         let wanted = UInt32Array::from_iter_values(wanted.iter().map(|row| (row - start) as u32));
@@ -271,8 +279,43 @@ fn fit_table(table: Table<'_>, options: &FileFitOptions) -> Result<SavedModel, F
         Ok(())
     })?;
     let mut batch = concat_batches(&batches[0].schema(), &batches).map_err(|error| file_error("could not join sampled rows", error))?;
-    let target_columns: Vec<_> = (0..options.targets.len()).map(|_| batch.remove_column(names.len())).collect();
-    fit_sampled(&batch, &target_columns, rows, options, &markers, explicit_dates, order_column, label_weights.as_deref())
+    let target_columns: Vec<_> = (0..options.targets.len()).map(|_| batch.remove_column(predictors.names.len())).collect();
+    let encode = |target, classes| {
+        let plan = options.plan(rows, classes)?;
+        let fit_opts = FitOptions { markers: Some(&predictors.markers), allow_new_missing: options.allow_new_missing,
+            date_columns: predictors.date_columns.as_deref(), order_column: predictors.order,
+            agreement_sample_rows: Some(plan.rows_per_tree.min(batch.num_rows())), seed: options.config.seed, stats: options.stat_options };
+        let (encoder, x) = Encoder::fit_arrow(&batch, Some(target), &fit_opts)?;
+        let config = Config { n_trees: plan.n_trees, sample_rows: Some(plan.rows_per_tree), replacement: plan.replacement, ..options.config.clone() };
+        Ok::<_, ForestError>((encoder, x, config))
+    };
+    let parameters = options.parameters();
+    match options.task {
+        Task::Regression => {
+            let y = regression_targets(&target_columns[0])?;
+            let (encoder, x, config) = encode(StatTarget::Regression(y.as_slice().unwrap()), 0)?;
+            let forest = Forest::fit(&x, y.view(), &config, None)?;
+            Ok(SavedModel::regression(encoder, forest, parameters))
+        }
+        Task::Classification => {
+            let targets = single_targets(&target_columns[0])?;
+            let classes: Vec<_> = targets.iter().cloned().collect::<BTreeSet<_>>().into_iter().collect();
+            crate::model::validate_labels(&classes)?;
+            if classes.len() < 2 { return Err(ForestError::new("classification requires at least two classes")); }
+            let y: Array1<_> = targets.iter().map(|target| classes.binary_search(target).unwrap() as u32).collect();
+            let (encoder, x, config) = encode(StatTarget::Classes { codes: y.as_slice().unwrap(), k: classes.len() }, classes.len())?;
+            let forest = ClassifierForest::fit(&x, y.view(), classes.len(), &config, None)?;
+            Ok(SavedModel::classification(encoder, forest, parameters, classes))
+        }
+        Task::MultiLabel => {
+            let y = binary_targets(&target_columns, &options.targets)?;
+            let stat = StatTarget::MultiLabel { labels: y.as_slice().unwrap(), m: options.targets.len(), weights: label_weights.as_deref() };
+            let (encoder, x, config) = encode(stat, 0)?;
+            let forest = ClassifierForest::fit_multilabel(&x, y.view(), label_weights.as_deref(), &config, None)?;
+            let classes = options.targets.iter().map(|name| SavedValue::Text(name.clone())).collect();
+            Ok(SavedModel::classification(encoder, forest, parameters, classes))
+        }
+    }
 }
 
 pub fn fit_file(path: impl AsRef<Path>, options: &FileFitOptions) -> Result<SavedModel, ForestError> {
@@ -336,15 +379,10 @@ fn saved_values(array: &ArrayRef) -> Result<Box<dyn Fn(usize) -> Option<SavedVal
             let a = cast_to(DataType::Float64)?;
             Box::new(move |r| (!a.is_null(r)).then(|| a.as_primitive::<Float64Type>().value(r)).filter(|v| !v.is_nan()).map(SavedValue::Float))
         }
-        DataType::UInt64 => Box::new(|r| {
-            (!array.is_null(r)).then(|| {
-                let v = array.as_primitive::<UInt64Type>().value(r);
-                if v > i64::MAX as u64 { SavedValue::Float(v as f64) } else { SavedValue::Int(v as i64) }
-            })
-        }),
+        DataType::UInt64 => Box::new(|r| (!array.is_null(r)).then(|| SavedValue::Int(i128::from(array.as_primitive::<UInt64Type>().value(r))))),
         _ if dt.is_integer() => {
             let a = cast_to(DataType::Int64)?;
-            Box::new(move |r| (!a.is_null(r)).then(|| SavedValue::Int(a.as_primitive::<Int64Type>().value(r))))
+            Box::new(move |r| (!a.is_null(r)).then(|| SavedValue::Int(i128::from(a.as_primitive::<Int64Type>().value(r)))))
         }
         _ if is_text(dt) || matches!(dt, DataType::Dictionary(_, _)) => {
             let nulls = array.logical_nulls();

@@ -10,7 +10,7 @@ def _run(*args): subprocess.run(args, check=True, stdout=subprocess.DEVNULL)
 def _arrow(path, values, names):
     csv = path.with_suffix(".csv")
     np.savetxt(csv, values, delimiter=",", header=",".join(names), comments="")
-    _run("fastforest-convert", csv, "--output", path)
+    _run("fastforest", "convert", csv, "--output", path)
     return path
 
 def _bench(command, repeats):
@@ -30,9 +30,9 @@ def main(
         directory = Path(directory)
         model,output = directory/"concrete.ffm",directory/"prediction.arrow"
         train_arrow = _arrow(directory/"train.arrow", np.column_stack((X[train], y[train])), names+["strength"])
-        _run("fastforest-fit", train_arrow, "--target", "strength", "--task", "regression", "--output", model)
+        _run("fastforest", "fit", train_arrow, "--target", "strength", "--task", "regression", "--output", model)
         def predict(rows):
             path = _arrow(directory/"valid.arrow", X[rows], names)
-            return _bench(("fastforest-predict", model, path, "--output", output), repeats)
+            return _bench(("fastforest", "predict", model, path, "--output", output), repeats)
         one,all_rows = predict(valid[:1]),predict(valid)
     print(f"Concrete Strength, Arrow IPC: 1 validation row {one*1e3:.1f} ms; all {len(valid)} rows {all_rows*1e3:.1f} ms")

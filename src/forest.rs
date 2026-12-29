@@ -7,10 +7,9 @@ use std::{fmt, slice::from_ref};
 use crate::ensemble::{FittedTrees, Oob, OutputLayout, TrainingTree, combined_importance, fit_trees};
 use crate::mean_split::MeanTally;
 use crate::prediction::{PredictionTree, predict_outputs};
-use crate::preprocessing::{Encoder, Trend};
-use crate::projection::TrainingData;
+use crate::projection::EncodedData;
 use crate::split::SplitFinder;
-use crate::tree::{TreeNode, grow_tree, native_leaf, native_nodes, structure, training_leaf};
+use crate::tree::{TreeNode, grow_tree, native_leaf, native_nodes, structure, training_leaf, walk_native};
 
 const CAPPED_SQRT_CROSSOVER: usize = 180;
 
@@ -39,22 +38,32 @@ impl MaxFeatures {
             _ => Ok(()),
         }
     }
+
+    pub fn parse(value: &str, default: Self) -> Result<Self, ForestError> {
+        match value {
+            "capped_sqrt" => Ok(default), "sqrt" => Ok(Self::Sqrt), _ => value.parse::<f32>().ok().map(Self::Fraction).filter(|mf| mf.validate().is_ok())
+                .ok_or_else(|| ForestError::new("max_features must be 'capped_sqrt', 'sqrt', or a fraction in (0, 1]"))
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum MultiLabelSplit { EntropyUniform, #[default] EntropyUnweighted, GaussianNodeStd }
+pub enum MultiLabelSplit { #[default] EntropyUnweighted, GaussianNodeStd }
 
 impl MultiLabelSplit {
-    pub fn as_str(self) -> &'static str {
-        match self { Self::EntropyUniform => "entropy_uniform", Self::EntropyUnweighted => "entropy_unweighted", Self::GaussianNodeStd => "gaussian_node_std" }
-    }
+    pub fn as_str(self) -> &'static str { match self { Self::EntropyUnweighted => "entropy_unweighted", Self::GaussianNodeStd => "gaussian_node_std" } }
 
     pub fn parse(name: &str) -> Result<Self, ForestError> {
         match name {
-            "entropy_uniform" => Ok(Self::EntropyUniform), "entropy_unweighted" => Ok(Self::EntropyUnweighted),
-            "gaussian_node_std" => Ok(Self::GaussianNodeStd), _ => Err(ForestError::new(format!("unknown multilabel_split {name:?}")))
+            "entropy_unweighted" => Ok(Self::EntropyUnweighted), "gaussian_node_std" => Ok(Self::GaussianNodeStd),
+            _ => Err(ForestError::new(format!("unknown multilabel_split {name:?}")))
         }
     }
+}
+
+impl std::str::FromStr for MultiLabelSplit {
+    type Err = ForestError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> { Self::parse(s) }
 }
 
 #[derive(Clone, Debug)]
@@ -147,110 +156,54 @@ pub(crate) struct Tree<C = f32> { pub(crate) nodes: Vec<TreeNode<C, f32>> }
 impl Tree {
     fn root_value(&self) -> f32 { self.nodes[0].value }
 
-    fn predict_by(&self, value: impl Fn(usize) -> f32) -> f32 { self.predict_dyn(&value) }
-
-    fn predict_dyn(&self, value: &dyn Fn(usize) -> f32) -> f32 { native_leaf(&self.nodes, value) }
-
     fn structure(&self) -> (usize, usize, usize) { structure(&self.nodes) }
-
-    fn explain_by(&self, value: impl Fn(usize) -> f32, contributions: &mut [f32]) -> f32 { self.explain_dyn(&value, contributions) }
-
-    fn explain_dyn(&self, value: &dyn Fn(usize) -> f32, contributions: &mut [f32]) -> f32 {
-        let mut node_idx = 0;
-        loop {
-            let node = &self.nodes[node_idx];
-            if node.is_leaf() { return node.value; }
-            let value = value(node.feature());
-            let go_right = usize::from(if value.is_nan() { node.missing_right() }
-            else if node.equality() { value != node.cut_val }
-            else { value > node.cut_val });
-            let child = &self.nodes[node.child as usize + go_right];
-            contributions[node.feature()] += child.value - node.value;
-            node_idx = node.child as usize + go_right;
-        }
-    }
 }
 
 impl PredictionTree for Tree {
     fn prediction_bytes(&self) -> usize { std::mem::size_of_val(self.nodes.as_slice()) }
-    fn add_prediction_by(&self, value: impl Fn(usize) -> f32, output: &mut [f32]) { output[0] += self.predict_by(value) }
+    fn add_prediction_by(&self, value: impl Fn(usize) -> f32, output: &mut [f32]) { output[0] += native_leaf(&self.nodes, value) }
 }
 
 impl TrainingTree for Tree<u32> {
     type Native = Tree;
-    fn add_prediction(&self, x: TrainingData<'_>, row: usize, output: &mut [f32]) { output[0] += training_leaf(&self.nodes, x, row) }
-    fn into_native(self, x: TrainingData<'_>) -> Tree { Tree { nodes: native_nodes(self.nodes, x) } }
+    fn add_prediction(&self, x: &EncodedData, row: usize, output: &mut [f32]) { output[0] += training_leaf(&self.nodes, x, row) }
+    fn into_native(self, x: &EncodedData) -> Tree { Tree { nodes: native_nodes(self.nodes, x) } }
 }
 
 #[derive(Clone, Debug)]
-pub struct Forest { trees: Vec<Tree>, n_features: usize, feature_importances: Vec<f32>, pub trend: Option<Trend>, oob: Option<Oob> }
+pub struct Forest { trees: Vec<Tree>, n_features: usize, feature_importances: Vec<f32>, oob: Option<Oob> }
 
 impl Forest {
     pub(crate) fn trees(&self) -> &[Tree] { &self.trees }
 
-    pub(crate) fn from_loaded(trees: Vec<Tree>, n_features: usize, feature_importances: Vec<f32>, trend: Option<Trend>) -> Self {
-        Self { trees, n_features, feature_importances, trend, oob: None }
-    }
-    pub(crate) fn validate_loaded(&self, encoded_features: usize) -> Result<(), ForestError> {
-        if self.trees.is_empty() { return Err(ForestError::new("saved forest contains no trees")); }
-        if self.n_features != encoded_features || self.feature_importances.len() != encoded_features {
-            return Err(ForestError::new("saved forest feature dimensions are inconsistent"));
-        }
-        if let Some(trend) = self.trend
-            && (trend.feature >= encoded_features || !trend.intercept.is_finite() || !trend.slope.is_finite() || !trend.mean.is_finite()) {
-                return Err(ForestError::new("saved forest contains an invalid trend"));
-            }
-        for tree in &self.trees {
-            if tree.nodes.is_empty() { return Err(ForestError::new("saved forest contains an empty tree")); }
-            for node in &tree.nodes {
-                if !node.cut_val.is_finite() || !node.value.is_finite() { return Err(ForestError::new("saved forest contains a non-finite value")); }
-                if !node.is_leaf() && (node.feature() >= encoded_features || node.child as usize + 1 >= tree.nodes.len()) {
-                    return Err(ForestError::new("saved forest contains an invalid node index"));
-                }
-            }
-        }
-        Ok(())
+    pub(crate) fn from_loaded(trees: Vec<Tree>, n_features: usize, feature_importances: Vec<f32>) -> Self {
+        Self { trees, n_features, feature_importances, oob: None }
     }
 
-    /// Fit to `x`, the ranks `encoder` produced from its training rows. With OOB enabled, `tracking` names the rows to evaluate.
-    pub fn fit(
-        x: ArrayView2<'_, u32>, encoder: &Encoder, y: ArrayView1<'_, f32>, config: &Config, tracking: Option<&[usize]>, trend: Option<(Trend, &[f32])>
-    ) -> Result<Self, ForestError> { Ok(Self::fit_batch(x, encoder, y, from_ref(config), None, tracking, trend)?.remove(0)) }
+    /// Fit to encoded training data `x`. With OOB enabled, `tracking` names the rows to evaluate.
+    pub fn fit(x: &EncodedData, y: ArrayView1<'_, f32>, config: &Config, tracking: Option<&[usize]>) -> Result<Self, ForestError> {
+        Ok(Self::fit_batch(x, y, from_ref(config), None, tracking)?.remove(0))
+    }
 
     /// Fit one forest per configuration. With OOB enabled, each evaluates the rows in `tracking`, or else samples at most `oob_rows` of them.
     pub fn fit_batch(
-        x: ArrayView2<'_, u32>, encoder: &Encoder, y: ArrayView1<'_, f32>, configs: &[Config], oob_rows: Option<usize>, tracking: Option<&[usize]>,
-        trend: Option<(Trend, &[f32])>) -> Result<Vec<Self>, ForestError> {
+        x: &EncodedData, y: ArrayView1<'_, f32>, configs: &[Config], oob_rows: Option<usize>, tracking: Option<&[usize]>) -> Result<Vec<Self>, ForestError> {
         if y.iter().any(|v| !v.is_finite()) { return Err(ForestError::new("targets must all be finite")); }
-        let residual = match trend {
-            Some((t, values)) => {
-                if values.len() != y.len() { return Err(ForestError::new("trend length must match the training rows")); }
-                if t.feature >= encoder.n_features() || !t.intercept.is_finite() || !t.slope.is_finite() || !t.mean.is_finite()
-                    || values.iter().any(|v| !v.is_finite()) { return Err(ForestError::new("trend contains an invalid value")); }
-                Some(ndarray::Array1::from_iter(y.iter().zip(values).map(|(target, base)| target - base)))
-            }
-            None => None,
-        };
-        let fit_y = residual.as_ref().map_or(y, |r| r.view());
-        let fits =
-            fit_trees(x, encoder, fit_y.len(), OutputLayout { leaf_outputs: 1, sample_scale: 1 }, configs, oob_rows, tracking, |x, rows, config, rng| {
-                let mut finder = SplitFinder::new(x, config, MeanTally::new(fit_y, config.split_prior_rows));
-                let (nodes, gains) = grow_tree(x, rows, |rows, value| {
-                    let branch = finder.find(rows, rng);
-                    *value = if branch.is_some() { finder.tally.mean() } else { rows.iter().map(|&row| fit_y[row as usize]).sum::<f32>() / rows.len() as f32 };
-                    branch
-                });
-                (Tree { nodes }, gains)
-            })?;
-        let trend_meta = trend.map(|(t, _)| t);
-        Ok(fits.into_iter().map(|FittedTrees { trees, importances, mut oob }| {
-            if let (Some(oob), Some((_, values))) = (&mut oob, trend) { for (pred, &row) in oob.values.iter_mut().zip(&oob.indices) { *pred += values[row]; } }
-            Self { trees, n_features: importances.len(), feature_importances: importances, trend: trend_meta, oob }
-        }).collect())
+        let fits = fit_trees(x, y.len(), OutputLayout { leaf_outputs: 1, sample_scale: 1 }, configs, oob_rows, tracking, |x, rows, config, rng| {
+            let mut finder = SplitFinder::new(x, config, MeanTally::new(y, config.split_prior_rows));
+            let (nodes, gains) = grow_tree(x, rows, |rows, value| {
+                let branch = finder.find(rows, rng);
+                *value = if branch.is_some() { finder.tally.mean() } else { rows.iter().map(|&row| y[row as usize]).sum::<f32>() / rows.len() as f32 };
+                branch
+            });
+            (Tree { nodes }, gains)
+        })?;
+        Ok(fits.into_iter().map(|FittedTrees { trees, importances, oob }| Self { trees, n_features: importances.len(), feature_importances: importances, oob })
+            .collect())
     }
 
     pub fn combined(&self, other: &Self) -> Result<Self, ForestError> {
-        if self.n_features != other.n_features || self.trend != other.trend || self.oob_indices() != other.oob_indices() {
+        if self.n_features != other.n_features || self.oob().map(|o| o.indices.as_slice()) != other.oob().map(|o| o.indices.as_slice()) {
             return Err(ForestError::new("forests have incompatible feature or OOB dimensions"));
         }
         let left_trees = self.trees.len();
@@ -259,7 +212,7 @@ impl Forest {
         trees.extend(other.trees.iter().cloned());
         let feature_importances = combined_importance(&self.feature_importances, &other.feature_importances, left_trees, right_trees);
         let oob = self.oob.as_ref().zip(other.oob.as_ref()).map(|(left, right)| left.combined(right));
-        Ok(Self { trees, trend: self.trend, n_features: self.n_features, feature_importances, oob })
+        Ok(Self { trees, n_features: self.n_features, feature_importances, oob })
     }
 
     pub fn predict(&self, x: ArrayView2<'_, f32>) -> Result<Vec<f32>, ForestError> {
@@ -268,9 +221,7 @@ impl Forest {
             let prediction = self.trees.iter().map(Tree::root_value).sum::<f32>() / self.trees.len() as f32;
             return Ok(vec![prediction; x.nrows()]);
         }
-        let mut outputs = predict_outputs(&self.trees, self.n_features, 1, x);
-        if let Some(trend) = self.trend { for (output, row) in outputs.iter_mut().zip(x.rows()) { *output += trend.at(row[trend.feature] as f64); } }
-        Ok(outputs)
+        Ok(predict_outputs(&self.trees, self.n_features, 1, x))
     }
 
     pub fn predict_trees(&self, x: ArrayView2<'_, f32>) -> Result<Vec<f32>, ForestError> {
@@ -279,11 +230,7 @@ impl Forest {
         let x = x.as_standard_layout();
         let mut predictions = vec![0.0; x.nrows() * self.trees.len()];
         predictions.par_chunks_mut(self.trees.len()).zip(x.as_slice().unwrap().par_chunks_exact(self.n_features)).for_each(|(predictions, row)| {
-            let trend = self.trend.map(|trend| trend.at(row[trend.feature] as f64));
-            for (prediction, tree) in predictions.iter_mut().zip(&self.trees) {
-                *prediction = tree.predict_by(|col| row[col]);
-                if let Some(offset) = trend { *prediction += offset; }
-            }
+            for (prediction, tree) in predictions.iter_mut().zip(&self.trees) { *prediction = native_leaf(&tree.nodes, |col| row[col]); }
         });
         Ok(predictions)
     }
@@ -291,20 +238,16 @@ impl Forest {
     pub fn explain(&self, x: ArrayView2<'_, f32>) -> Result<(Vec<f32>, f32, Vec<f32>), ForestError> {
         validate_prediction_data(x, self.n_features)?;
         let n_trees = self.trees.len() as f32;
-        let mut bias = self.trees.iter().map(Tree::root_value).sum::<f32>() / n_trees;
-        if let Some(trend) = self.trend { bias += trend.mean; }
+        let bias = self.trees.iter().map(Tree::root_value).sum::<f32>() / n_trees;
         if self.n_features == 0 { return Ok((vec![bias; x.nrows()], bias, Vec::new())); }
         let mut predictions = vec![0.0; x.nrows()];
         let mut contributions = vec![0.0; x.nrows() * self.n_features];
         predictions.par_iter_mut().zip(contributions.par_chunks_mut(self.n_features)).enumerate().for_each(|(row_idx, (prediction, contributions))| {
-            for tree in &self.trees { *prediction += tree.explain_by(|col| x[[row_idx, col]], contributions); }
+            for tree in &self.trees {
+                *prediction += walk_native(&tree.nodes, |col| x[[row_idx, col]], |node, child| contributions[node.feature()] += child.value - node.value);
+            }
             *prediction /= n_trees;
             contributions.iter_mut().for_each(|value| *value /= n_trees);
-            if let Some(trend) = self.trend {
-                let offset = trend.at(x[[row_idx, trend.feature]] as f64);
-                *prediction += offset;
-                contributions[trend.feature] += offset - trend.mean;
-            }
         });
         Ok((predictions, bias, contributions))
     }
@@ -335,11 +278,7 @@ impl Forest {
 
     pub fn feature_importances(&self) -> &[f32] { &self.feature_importances }
 
-    pub fn oob_prediction(&self) -> Option<&[f32]> { self.oob.as_ref().map(|oob| &*oob.values) }
-
-    pub fn oob_counts(&self) -> Option<&[u32]> { self.oob.as_ref().map(|oob| &*oob.counts) }
-
-    pub fn oob_indices(&self) -> Option<&[usize]> { self.oob.as_ref().map(|oob| &*oob.indices) }
+    pub fn oob(&self) -> Option<&Oob> { self.oob.as_ref() }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

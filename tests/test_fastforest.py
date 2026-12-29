@@ -1,17 +1,20 @@
 import shutil,subprocess
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np,pandas as pd,pyarrow as pa,pytest
 
 from fastforest import FastForest,FastForestClassifier,drop_column_importance,feature_dependence,feature_relations,load,sklearn_preprocessor
 from fastforest.auto import AutoForest,AutoForestClassifier
 from fastforest.preprocessing import _Encoder
-from fastforest.tools import forest_suite,screen,validate
+from fastforest.tools import _prediction_loss,forest_suite,screen,validate
 
 def test_signed_zero_and_new_missing_preprocessing(tmp_path):
     X = np.array([[0.], [-0.], [1.], [-1.]], dtype=np.float32)
     tiny = FastForest(n_trees=2, seed=42).fit(X, X[:,0])
     assert tiny.replacement_ and np.isfinite(tiny.predict(X)).all()
+    large = np.array([[2.**63], [2.**64]])
+    assert np.array_equal(tiny.partial_dependence(large, "x0").grids[0], large[:,0])
     train = pd.DataFrame({"number":[1.,2.,3.,4.], "label":["001","1","1","c"]})
     missing = pd.DataFrame({"number":[np.nan,2.], "label":[None,"001"]})
     with pytest.raises(ValueError, match="had none during training"):
@@ -137,8 +140,9 @@ def test_fit_predict_oob_story(tmp_path):
     continuous_model = FastForest(n_trees=4, seed=42, target_statistics=True, frequency=True,
         min_rows_per_level=1, min_stat_agreement=0).fit(repeated_continuous, np.arange(300.))
     assert continuous_model.column_info_[0].encoded_features == ("continuous", "continuous_stat", "continuous_count")
-    stat_encoder = _Encoder(missing_values={0:"NA"}, seed=42, stats=dict(target_statistics=True, min_rows_per_level=1, min_stat_agreement=0.0, stat_components=1, frequency=True, natural_sort=False))
-    train_stats = stat_encoder.fit_transform(mixed_frame, y=np.asarray(mixed_y, dtype=np.float32))
+    stat_encoder = _Encoder(missing_values={0:"NA"}, seed=42, stats=dict(target_statistics=True, min_rows_per_level=1,
+        min_stat_agreement=0.0, stat_components=1, frequency=True, natural_sort=False))
+    stat_encoder.fit_transform(mixed_frame, y=np.asarray(mixed_y, dtype=np.float32))
     stat_column = list(stat_encoder.encoded_names).index("x2_stat")
     inference_stats = stat_encoder.transform(mixed_frame)[:,stat_column]
     groups = mixed_frame["x2"].to_numpy()
@@ -148,12 +152,12 @@ def test_fit_predict_oob_story(tmp_path):
     names = list(stat_encoder.encoded_names)
     assert set(missing_stats[:,names.index("x0_stat")]) == {np.float32(mixed_y[missing_rows].mean())} # missing is a level: it gets its own mean, not the prior
     assert set(missing_stats[:,names.index("x0_count")]) == {float(missing_rows.sum())} # and its real frequency, not zero
-    assert train_stats.shape[1] < len(stat_encoder.encoded_names) # statistics are projections, not materialized matrix columns
     times = np.repeat(np.arange(10), 12)
     levels = np.tile(np.repeat(list("abcdef"), 2), 10)
     ordered_frame = pd.DataFrame({"time":times, "level":levels})
     ordered_y = (ordered_frame.time+ordered_frame.level.map({level:i for i,level in enumerate("abcdef")})).to_numpy(dtype=np.float32)
-    ordered_encoder = _Encoder(seed=42, order="time", stats=dict(target_statistics=True, min_rows_per_level=1, min_stat_agreement=.8, stat_components=1, frequency=False, natural_sort=False))
+    ordered_encoder = _Encoder(seed=42, order="time", stats=dict(target_statistics=True, min_rows_per_level=1,
+        min_stat_agreement=.8, stat_components=1, frequency=False, natural_sort=False))
     ordered_encoder.fit_transform(ordered_frame, y=ordered_y)
     ordered_stat = list(ordered_encoder.encoded_names).index("level_stat")
     ordered_inference = ordered_encoder.transform(ordered_frame)[:,ordered_stat]
@@ -164,21 +168,10 @@ def test_fit_predict_oob_story(tmp_path):
     unstable = FastForest(n_trees=4, seed=42, order="time", min_rows_per_level=1,
         min_stat_agreement=.8).fit(ordered_frame, flipped_y)
     assert "level_stat" in agreement._encoder.encoded_names and "level_stat" not in unstable._encoder.encoded_names
+    agreement.save(tmp_path/"stat_only.ffm")
+    assert np.array_equal(load(tmp_path/"stat_only.ffm").predict(ordered_frame[:8]), agreement.predict(ordered_frame[:8]))
     ordered_without_stats = FastForest(n_trees=4, seed=42, order="time", target_statistics=False).fit(ordered_frame, ordered_y)
     assert not any(name.endswith("_stat") for name in ordered_without_stats._encoder.encoded_names)
-    future_frame = pd.DataFrame({"time":[30]*6, "level":list("abcdef")})
-    plain_ceiling = ordered_without_stats.predict(future_frame).max()
-    detrended = FastForest(n_trees=4, seed=42, order="time", target_statistics=False, detrend=True).fit(ordered_frame, ordered_y)
-    detrended_pred = detrended.predict(future_frame)
-    assert detrended_pred.min() > plain_ceiling + 10 # the linear trend extrapolates where trees cannot
-    assert np.allclose(detrended.predict_trees(future_frame).mean(axis=1), detrended_pred, atol=1e-4)
-    detrended_exp = detrended.explain(future_frame)
-    assert np.allclose(detrended_exp.prediction, detrended_pred, atol=1e-4)
-    assert np.allclose(detrended_exp.bias+detrended_exp.contributions.sum(axis=1), detrended_pred, atol=1e-4)
-    detrended.save(tmp_path/"detrended.ffm")
-    assert np.array_equal(load(tmp_path/"detrended.ffm").predict(future_frame), detrended_pred)
-    gaps = ordered_frame.assign(time=ordered_frame.time.where(ordered_frame.index % 10 > 0))
-    assert np.isfinite(FastForest(n_trees=4, seed=42, order="time", detrend=True).fit(gaps, ordered_y).predict(gaps)).all() # rows with no order value
     count_column = list(stat_encoder.encoded_names).index("x2_count")
     level_counts = mixed_frame["x2"].map(mixed_frame["x2"].value_counts()).fillna(0).to_numpy()
     assert (stat_encoder.transform(mixed_frame)[:,count_column] == level_counts).all() # counts are exact, not bucketed
@@ -251,6 +244,7 @@ def test_fit_predict_oob_story(tmp_path):
     dated_derived = FastForest(n_trees=4, seed=42, target_statistics=True, frequency=True,
         min_rows_per_level=1, min_stat_agreement=0).fit(dated.iloc[1:], dated_y.iloc[1:])
     assert {"eventMonth_stat", "eventMonth_count"}.issubset(dated_derived._encoder.encoded_names)
+    assert dated_derived._encoder.encoding_counts == (2, len(dated_derived._encoder.encoded_names)-1)
     assert dated_derived.get_params()["target_statistics"] is True
     displayed = dated_model._encoder.display(dated.iloc[:1])
     assert displayed[0,1:5].tolist() == [2023, 12, 52, 31]
@@ -266,7 +260,7 @@ def test_fit_predict_oob_story(tmp_path):
     assert categorical_model.drop_column_importance(categorical_dated, dated_y).names == ("signal", "eventDate")
     dated_model.save(tmp_path/"dated.ffm")
     loaded_dated = load(tmp_path/"dated.ffm")
-    assert loaded_dated.date_columns_ == dated_model.date_columns_
+    assert loaded_dated.date_columns_ == dated_model.date_columns_ and loaded_dated._encoder.encoding_counts is None
     assert np.array_equal(loaded_dated.predict(dated.iloc[:8]), dated_model.predict(dated.iloc[:8]))
     compact = pd.DataFrame({"compactDate":[20240113,20240229,20241231,20250816]*20,
         "dayDate":["13/01/2024","29/02/2024","31/12/2024","16/08/2025"]*20, "signal":np.arange(80)})
@@ -274,6 +268,22 @@ def test_fit_predict_oob_story(tmp_path):
     assert compact_model.date_columns_ == {"compactDate":"%Y%m%d", "dayDate":"%d/%m/%Y"}
     assert set(compact_model.partial_dependence(compact, "compactDate", grid_points=3).grids[0]) <= set(compact.compactDate)
     FastForest(n_trees=2, date_columns=dated_model.date_columns_).fit(dated.assign(eventDate=""), dated_y).save(tmp_path/"empty-date.ffm")
+    # Colliding date-part names disambiguate, explicit date_columns={} round-trips, and missing_values={col: None} works in explain/PDP.
+    collide_df = pd.DataFrame(dict(Date=["2024-01-01","2024-02-02","2024-03-03","2024-04-04"]*10, Year=np.arange(40), x=np.arange(40.)))
+    collide_m = FastForest(n_trees=4, seed=42).fit(collide_df, collide_df.x)
+    assert "Year" in collide_m.feature_names_in_ and "Date_Year" in collide_m.feature_names_in_
+    no_dates_m = FastForest(n_trees=2, seed=42, date_columns={}).fit(dated, dated_y)
+    no_dates_m.save(tmp_path/"nodates.ffm")
+    assert load(tmp_path/"nodates.ffm").date_columns == {}
+    null_mk = pd.DataFrame({"a":["", "1", "2", "3"]*10, "b":np.arange(40.)})
+    null_m = FastForest(n_trees=4, seed=42, missing_values={"a":None}).fit(null_mk, null_mk.b)
+    assert null_m.explain(null_mk.iloc[:4]).values[0,0] is None and null_m.partial_dependence(null_mk, "a").grids[0].tolist() == [1, 2, 3]
+    cli_csv,cli_ffm = tmp_path/"cli_params.csv",tmp_path/"cli_params.ffm"
+    dated.iloc[:40].assign(y=dated_y.iloc[:40]).to_csv(cli_csv, index=False)
+    subprocess.run(["fastforest", "fit", str(cli_csv), "--task", "regression", "--target", "y", "--n-trees", "4", "--min-node-size", "12",
+        "--bootstrap-fraction", "0.7", "--allow-new-missing", "--date-column", "none", "-o", str(cli_ffm)], check=True)
+    cli_loaded = load(cli_ffm)
+    assert cli_loaded.allow_new_missing and cli_loaded.min_node_size == 12 and cli_loaded.bootstrap_fraction == 0.7 and cli_loaded.date_columns == {}
 
 def test_bounded_pool_defaults_story(tmp_path):
     rng = np.random.default_rng(42)
@@ -293,6 +303,7 @@ def test_bounded_pool_defaults_story(tmp_path):
     assert report.task == "regression" and report.trees == 8 and len(report.results) == len(suite)
     assert report.results[0].label == "defaults" and report.results[0].oob_loss > report.results[0].train_loss > 0
     assert all(0 < result.coverage <= 1 and result.nodes_mean >= result.leaves_mean for result in report.results)
+    with pytest.raises(RuntimeError, match="no OOB predictions"): screen(model, X[:1], y[:1], suite[:1])
     categorical = np.column_stack([np.arange(600)%10, X[:600,1]])
     statistic = FastForest(seed=42, target_statistics=True)
     stat_suite = forest_suite(statistic)[:1]
@@ -311,6 +322,20 @@ def test_bounded_pool_defaults_story(tmp_path):
     unseen = validate(classifier, X[:20], np.where(y[:20] > 0,"high","low"), X[20:22], ["high","new"],
         classification_suite, allow_unseen_classes=True)
     assert np.isfinite(unseen.results[0].validation_loss)
+    from fastforest.core import _sample_indices
+    n_ord = 1_500
+    rare = sorted(set(_sample_indices(n_ord, 252, 42, 2).tolist()) - set(_sample_indices(n_ord, 1_000, 42, 1).tolist()))
+    ord_lvl = np.arange(n_ord)%10
+    ord_X = pd.DataFrame(dict(time=np.arange(n_ord), lvl=[f"g{v}" for v in ord_lvl], x=rng.random(n_ord).astype(np.float32)))
+    ord_y = (ord_lvl >= 5).astype(np.int64)
+    ord_y[rare[:20]] = 2
+    ord_kw = dict(n_trees=4, bootstrap_max=100, order="time", min_rows_per_level=2, min_stat_agreement=.85, seed=42)
+    ord_clf,ord_norep = FastForestClassifier(**ord_kw).fit(ord_X, ord_y),FastForestClassifier(replacement=False, **ord_kw).fit(ord_X, ord_y)
+    vx,vy = ord_X.iloc[:40],ord_y[:40]
+    ord_val = validate(ord_clf, ord_X, ord_y, vx, vy, [("defaults", ord_clf.get_params()), ("norep", ord_norep.get_params())], seed=42, trees=4)
+    pool_stub = SimpleNamespace(classes=ord_clf.classes_, multilabel=False)
+    assert ord_clf.n_classes_ == 3 and "lvl_stat" in ord_clf._encoder.encoded_names
+    assert [r.validation_loss for r in ord_val.results] == [_prediction_loss(pool_stub, m.predict_proba(vx), vy) for m in (ord_clf, ord_norep)]
 
     large_X = rng.random((10_000, 2), dtype=np.float32)
     bounded = FastForest(n_trees=2, bootstrap_max=100, seed=42, oob=True).fit(large_X, large_X[:,0])
@@ -322,11 +347,6 @@ def test_bounded_pool_defaults_story(tmp_path):
     assert len(np.unique(bounded.oob_indices_)) == 100 and bounded.oob_indices_.max() < len(large_X)
     untracked = FastForest(n_trees=2, bootstrap_max=100, seed=42).fit(large_X, large_X[:,0])
     assert np.array_equal(untracked.predict(large_X[:20]), bounded.predict(large_X[:20]))
-    trend = FastForest(n_trees=4, seed=42, bootstrap_max=100, order=0, detrend=True, oob=True).fit(large_X, large_X[:,0])
-    observed = trend.oob_counts_ > 0
-    assert np.allclose(trend.oob_prediction_[observed], large_X[trend.oob_indices_[observed],0], atol=1e-5)
-    screened = screen(trend, large_X, large_X[:,0], forest_suite(trend, {})).results[0]
-    assert screened.oob_loss < 1e-10 and screened.train_loss < 1e-10
 
     sized = AutoForest(bootstrap_max=100, seed=42).fit(X[:600], y[:600])
     assert 32 <= sized.n_trees_ <= 64 and sized.tree_history_ == () and sized.oob_prediction_ is None and sized.min_improvement == .01
@@ -382,6 +402,14 @@ def test_multiclass_prediction_oob_and_analysis_story(tmp_path):
     assert np.array_equal(restored.classes_, model.classes_)
     assert np.array_equal(restored.predict_proba(X[:20]), probabilities[:20])
     assert np.array_equal(restored.tree_node_counts_, model.tree_node_counts_)
+    ids = [0, 2**64-2, 2**64-1]
+    for labels in (ids, np.array(ids, dtype=np.uint64), [-2**63-1, 0, 1], pd.Categorical([-1, 2**64-1, 0])):
+        with pytest.raises(ValueError, match="signed 64-bit"): FastForestClassifier().fit(X[:3], labels)
+    identifiers = FastForestClassifier(n_trees=4, seed=2**64-1).fit(X[:40], np.array(ids, dtype=str)[class_id[:40]])
+    identifiers.save(tmp_path/"ids.ffm")
+    loaded = load(tmp_path/"ids.ffm")
+    assert loaded.seed == 2**64-1 and loaded.classes_.tolist() == list(map(str, ids))
+    assert np.array_equal(loaded.predict(X[:10]), identifiers.predict(X[:10]))
     pd.DataFrame(X[:25], columns=[f"x{i}" for i in range(X.shape[1])]).to_csv(tmp_path/"classes.csv", index=False)
     restored.predict_file(tmp_path/"classes.csv", tmp_path/"class-probabilities.csv", batch_size=9, proba=True)
     assert np.allclose(pd.read_csv(tmp_path/"class-probabilities.csv"), probabilities[:25], atol=1e-6)
@@ -484,7 +512,7 @@ def test_multilabel_classification_and_bundle_safety_story(tmp_path):
     # Arrow table and integer multi-label targets work directly, and alternative split strategies produce valid probabilities.
     arrow_ml = FastForestClassifier(n_trees=8, seed=42).fit(X, pa.Table.from_pandas(Y.astype(np.int64), preserve_index=False))
     assert arrow_ml.classes_.tolist() == list(Y.columns) and arrow_ml.predict_proba(X[:4]).shape == (4, 5)
-    for strategy in ("entropy_uniform", "entropy_unweighted", "gaussian_node_std"):
+    for strategy in ("entropy_unweighted", "gaussian_node_std"):
         alt = FastForestClassifier(n_trees=8, seed=42, max_labels=3, multilabel_split=strategy).fit(X, Y)
         alt_p = alt.predict_proba(X[:8])
         assert alt_p.shape == (8, 5) and np.all((alt_p >= 0) & (alt_p <= 1))
@@ -574,7 +602,7 @@ def test_missing_validation_class(allow_unseen):
         validate(FastForestClassifier(), X, [0,1,0,1], X, [0,1,None,1], allow_unseen_classes=allow_unseen)
 
 def test_validation_errors():
-    for command in ("fastforest-fit", "fastforest-predict", "fastforest-convert", "fastforest-compile", "viewcsv"):
+    for command in ("fastforest", "viewcsv"):
         executable = Path(shutil.which(command))
         assert b"\0" in executable.read_bytes()[:1024]
         result = subprocess.run([command, "--help"], capture_output=True, text=True)
@@ -604,7 +632,6 @@ def test_validation_errors():
     check(lambda: FastForest().fit(X, y[:-1]), "X has 4 rows but y has 3 values")
     check(lambda: FastForest().fit(np.array([[1, np.nan]]), [1]), "non-finite numeric value")
     check(lambda: FastForest(bootstrap_max=0).fit(X, y), "bootstrap_max must be greater than zero")
-    check(lambda: FastForest(detrend=True).fit(X, y), "detrend requires an order column")
     check(lambda: FastForest(bootstrap_fraction=1.1, replacement=False).fit(X, y), "cannot exceed 1 without replacement")
     assert FastForest(bootstrap_fraction=1.1, replacement=True).fit(X, y).predict(X).shape == y.shape
     check(lambda: FastForest(max_features=0).fit(X, y), "max_features must be")
