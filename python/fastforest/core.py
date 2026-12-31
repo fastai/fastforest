@@ -6,6 +6,9 @@ from ._core import _fit_plan,_load_model,_sample_indices
 from ._core import __version__
 from .preprocessing import ColumnInfo,_Encoder,_take_rows,_take_xy
 from .sklearn import sklearn_hist_preprocessor,sklearn_preprocessor
+from .analysis import (Explanation, FeatureDependence, FeatureRelations, Importance, PartialDependence,
+    _average_precision, _binary_codes, drop_column_importance, feature_dependence, feature_relations, partial_dependence, permutation_importance,
+    prediction_importance)
 
 _REG_DEFAULTS,_CLASS_DEFAULTS = _native_defaults(False),_native_defaults(True)
 
@@ -110,21 +113,21 @@ class _TrainingPool:
         self.classes,self.sample_scale = None,1
         if not isinstance(model, FastForestClassifier):
             self.target = _target(y, regression=True)
-            fit_kw = dict(y=self.target)
+            fit_target = self.target
         elif _is_multilabel(y):
             self.multilabel = True
             self.classes,self.target = _multilabel_matrix(y)
             self.label_weights = _label_weights(model.label_weights, self.classes)
-            fit_kw = dict(y_multilabel=(self.target, self.label_weights))
+            fit_target = self.target,self.label_weights
         else:
             if model.label_weights is not None: raise ValueError("label_weights requires multi-label targets")
             self.classes,self.target = _class_vector(y)
             self.sample_scale = len(self.classes)-1
-            fit_kw = dict(y_class=(self.target, len(self.classes)))
+            fit_target = self.target,len(self.classes)
         self.plan = None if plan is None else plan(self.sample_scale)
         sample_rows = None if self.plan is None else self.plan[1]
         self.encoder = _Encoder(model.missing_values, model.date_columns, model.allow_new_missing, seed, stats, model.order, sample_rows)
-        self.encoded = self.encoder.fit_transform(X, **fit_kw)
+        self.encoded = self.encoder.fit_transform(X, fit_target)
         self.tracking_rows = min(len(self.target), 40_000*self.sample_scale)
 
     def fit(self, configs, *, oob_rows=None, tracking=None):
@@ -245,16 +248,8 @@ class _ForestFacade:
         values = np.asarray(self.feature_importances_)
         return Importance(names, values, np.zeros_like(values), np.nan, "split-gain")
 
-    def feature_importance(self, X=None, y=None, method="permutation", **kwargs):
-        "Measure feature importance by validation permutation, prediction movement, or split gain."
-        if method == "split": return self.split_importance(kwargs.pop("feature_names", None))
-        if method == "prediction":
-            if X is None: raise ValueError("prediction importance requires X")
-            if y is not None: raise ValueError("prediction importance does not take y")
-            return prediction_importance(self, X, **kwargs)
-        if method != "permutation": raise ValueError("method must be 'permutation', 'prediction', or 'split'")
-        if X is None or y is None: raise ValueError("permutation importance requires X and y")
-        return permutation_importance(self, X, y, **kwargs)
+    permutation_importance = permutation_importance
+    prediction_importance = prediction_importance
 
     def drop_column_importance(self, X_train, y_train, X_valid=None, y_valid=None, **kwargs):
         "Measure importance by refitting without each feature or feature group."
@@ -316,7 +311,7 @@ class FastForest(_ForestFacade):
     def predict_trees(self, X):
         "Return one prediction per `(row, tree)`."
         if self._model is None: raise RuntimeError("FastForest must be fitted before prediction")
-        return self._model.predict_trees(self._encoder.transform(X))
+        return np.asarray(self._model.predict_trees(self._encoder._native, self._encoder._batch(X)))
 
     def predict_std(self, X):
         "Return the standard deviation of the trees' predictions for each row."
@@ -325,10 +320,10 @@ class FastForest(_ForestFacade):
     def explain(self, X, feature_names=None):
         "Decompose predictions into the forest bias and additive feature contributions."
         if self._model is None: raise RuntimeError("FastForest must be fitted before explanation")
-        native = self._encoder.transform(X)
-        prediction,bias,contributions = self._model.explain(native)
+        batch = self._encoder._batch(X)
+        prediction,bias,contributions = self._model.explain(self._encoder._native, batch)
         contributions = self._encoder.aggregate(contributions)
-        values = self._encoder.display(X)
+        values = self._encoder.display(batch)
         names = tuple(str(name) for name in feature_names) if feature_names is not None else self.feature_names_in_
         if len(names) != self.n_features_in_: raise ValueError("feature_names must have one name per column")
         return Explanation(prediction, bias, contributions, values, names)
@@ -367,7 +362,3 @@ class FastForestClassifier(_ForestFacade):
         "Stream class predictions or probabilities with bounded memory."
         if self._model is None: raise RuntimeError("FastForestClassifier must be fitted before prediction")
         self._model.predict_file(self._encoder._native, str(input), str(output), batch_size, proba, self._saved_classes())
-
-from .analysis import (Explanation, FeatureDependence, FeatureRelations, Importance, PartialDependence,
-    _average_precision, _binary_codes, drop_column_importance, feature_dependence, feature_relations, partial_dependence, permutation_importance,
-    prediction_importance)

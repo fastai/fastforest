@@ -12,11 +12,11 @@ ashrae,ASHRAE Great Energy Predictor III,https://www.kaggle.com/competitions/ash
 covertype_bin,Covertype,https://archive.ics.uci.edu/dataset/31/covertype,581012,,,binary,covertype
 adult,Adult Census Income,https://www.openml.org/d/1590,48842,14,,mixed,amlb_adult
 bank,Bank Marketing,https://www.openml.org/d/1461,45211,16,,mixed,bank_marketing
-click,Click Prediction Small,https://www.openml.org/d/42733,39948,11,,mixed,
-shuttle,Statlog Shuttle,https://www.openml.org/d/40685,58000,9,,numeric,
-airlines,Airlines Delay,https://www.openml.org/d/41672,539383,7,,mixed,
-higgs,HIGGS,https://www.openml.org/d/42769,1000000,28,,numeric,
-kddcup99,KDD Cup 1999,https://www.openml.org/d/42746,4898431,41,,mixed,
+click,Click Prediction Small,,39948,11,,mixed,
+shuttle,Statlog Shuttle,,58000,9,,numeric,
+airlines,Airlines Delay,,539383,7,,mixed,
+higgs,HIGGS,,1000000,28,,numeric,
+kddcup99,KDD Cup 1999,,4898431,41,,mixed,
 sf_police,SF Crime,https://www.kaggle.com/competitions/sf-crime,878049,6,,mixed,
 emotions,Emotions,https://huggingface.co/datasets/imodels/multitask-tabular-datasets/blob/main/emotions.csv,593,72,6,numeric,
 birds,Birds,https://huggingface.co/datasets/imodels/multitask-tabular-datasets/blob/main/birds.csv,645,260,19,numeric,

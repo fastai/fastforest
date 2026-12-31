@@ -4,7 +4,7 @@ use arrow_array::cast::AsArray;
 use arrow_array::types::{Float32Type, Float64Type, Int32Type};
 use arrow_array::{Array, ArrayRef, Float32Array, Int32Array, LargeStringArray, RecordBatch, StringArray, StringViewArray};
 use arrow_cast::cast;
-use arrow_cast::display::{ArrayFormatter, FormatOptions, array_value_to_string};
+use arrow_cast::display::array_value_to_string;
 use arrow_schema::DataType;
 use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, NaiveTime, Timelike};
 use ndarray::Array2;
@@ -41,40 +41,47 @@ fn date_formats() -> Vec<String> {
     formats
 }
 
-enum StrCol<'a> { Utf8(&'a StringArray), Large(&'a LargeStringArray), View(&'a StringViewArray), Owned(Vec<Option<String>>) }
+enum StrData<'a> { Utf8(&'a StringArray), Large(LargeStringArray), View(&'a StringViewArray) }
 
-impl StrCol<'_> {
-    fn len(&self) -> usize {
-        match self { Self::Utf8(a) => a.len(), Self::Large(a) => a.len(), Self::View(a) => a.len(), Self::Owned(v) => v.len() }
+struct StrCol<'a> { data: StrData<'a>, marker: &'a SavedValue }
+
+impl<'a> StrCol<'a> {
+    fn new(array: &'a ArrayRef, marker: &'a SavedValue) -> Result<Self, ForestError> {
+        let data = match array.data_type() {
+            DataType::Utf8 => StrData::Utf8(array.as_string::<i32>()), DataType::LargeUtf8 => StrData::Large(array.as_string::<i64>().clone()),
+            DataType::Utf8View => StrData::View(array.as_string_view()),
+            _ => StrData::Large(cast_array(array.as_ref(), DataType::LargeUtf8)?.as_string::<i64>().clone())
+        };
+        Ok(Self { data, marker })
     }
+
+    fn len(&self) -> usize { match &self.data { StrData::Utf8(a) => a.len(), StrData::Large(a) => a.len(), StrData::View(a) => a.len() } }
 
     #[inline]
-    fn get(&self, r: usize, mk: Option<&SavedValue>) -> Option<&str> {
-        let val = match self {
-            Self::Utf8(a) => (!a.is_null(r)).then(|| a.value(r)), Self::Large(a) => (!a.is_null(r)).then(|| a.value(r)),
-            Self::View(a) => (!a.is_null(r)).then(|| a.value(r)), Self::Owned(v) => v[r].as_deref()
-        };
-        val.filter(|v| mk.is_none_or(|m| !marker_matches(v, m)))
+    fn get(&self, r: usize) -> Option<&str> {
+        match &self.data {
+            StrData::Utf8(a) => (!a.is_null(r)).then(|| a.value(r)), StrData::Large(a) => (!a.is_null(r)).then(|| a.value(r)),
+            StrData::View(a) => (!a.is_null(r)).then(|| a.value(r))
+        }.filter(|v| !marker_matches(v, self.marker))
     }
+
+    fn iter(&self) -> impl Iterator<Item = Option<&str>> + '_ { (0..self.len()).map(|r| self.get(r)) }
 }
 
 #[inline]
 fn f32_at(a: &Float32Array, mk: Option<f64>, r: usize) -> Option<f32> { (!a.is_null(r)).then(|| a.value(r)).filter(|&v| !numeric_missing(v as f64, mk)) }
 
-fn f32_iter(array: &ArrayRef, mk: Option<f64>) -> impl Iterator<Item = Option<f32>> + Clone + '_ {
-    let a = array.as_primitive::<Float32Type>();
-    (0..a.len()).map(move |r| f32_at(a, mk, r))
-}
+fn f32_iter(a: &Float32Array, mk: Option<f64>) -> impl Iterator<Item = Option<f32>> + Clone + '_ { (0..a.len()).map(move |r| f32_at(a, mk, r)) }
 
 #[inline]
 fn dict_at<'a, T>(keys: &Int32Array, values: &'a [Option<T>], row: usize) -> Option<&'a T> {
     (!keys.is_null(row)).then(|| keys.value(row)).and_then(|k| values.get(usize::try_from(k).ok()?)?.as_ref())
 }
 
-enum ArrowCol<'a> { F32(ArrayRef, Option<f64>), Str(StrCol<'a>, Option<&'a SavedValue>), Dict { keys: ArrayRef, values: Vec<Option<String>> } }
+enum ArrowCol<'a> { F32(Float32Array, Option<f64>), Str(StrCol<'a>), Dict { keys: Int32Array, values: StrCol<'a> } }
 
 impl ArrowCol<'_> {
-    fn len(&self) -> usize { match self { Self::F32(a, _) => a.len(), Self::Str(s, _) => s.len(), Self::Dict { keys, .. } => keys.len() } }
+    fn len(&self) -> usize { match self { Self::F32(a, _) => a.len(), Self::Str(s) => s.len(), Self::Dict { keys, .. } => keys.len() } }
 
     fn to_numeric(&self, name: &str, non_numeric_err: impl FnOnce() -> ForestError) -> Result<Vec<Option<f32>>, ForestError> {
         let non_finite = || ForestError::new(format!("column {name:?} contains a non-finite numeric value"));
@@ -82,10 +89,10 @@ impl ArrowCol<'_> {
             Self::F32(a, mk) => f32_iter(a, *mk).map(|v| match v {
                 None => Ok(None), Some(v) if !v.is_finite() => Err(non_finite()), Some(v) => Ok(Some(v))
             }).collect(),
-            Self::Str(s, mk) => try_parse_numeric(s, *mk, name)?.ok_or_else(non_numeric_err),
+            Self::Str(s) => try_parse_numeric(s, name)?.ok_or_else(non_numeric_err),
             Self::Dict { keys, values } => {
-                let parsed: Vec<_> = values.iter().map(|v| v.as_deref().map(|s| s.parse::<f32>().ok())).collect();
-                let (keys, mut err) = (keys.as_primitive::<Int32Type>(), Some(non_numeric_err));
+                let parsed: Vec<_> = values.iter().map(|v| v.map(|s| s.parse::<f32>().ok())).collect();
+                let mut err = Some(non_numeric_err);
                 (0..keys.len()).map(|r| match dict_at(keys, &parsed, r).copied() {
                     None => Ok(None), Some(None) => Err(err.take().unwrap()()), Some(Some(v)) if !v.is_finite() => Err(non_finite()),
                     Some(Some(v)) => Ok(Some(v))
@@ -198,13 +205,8 @@ pub(crate) fn marker_matches(value: &str, marker: &SavedValue) -> bool {
 
 /// Whether a column holds text, or dates and times that are read as text.
 pub(crate) fn is_text(data_type: &DataType) -> bool {
-    data_type.is_string() || matches!(data_type, DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, _) | DataType::Time32(_) | DataType::Time64(_))
-}
-
-fn text_values(array: &dyn Array, marker: &SavedValue) -> Result<Vec<Option<String>>, ForestError> {
-    let text = ArrayFormatter::try_new(array, &FormatOptions::default()).map_err(|error| ForestError::new(format!("could not read Arrow value: {error}")))?;
-    let value = |row| (!array.is_null(row)).then(|| text.value(row).to_string()).filter(|value| !marker_matches(value, marker));
-    Ok((0..array.len()).map(value).collect())
+    data_type.is_string()
+        || matches!(data_type, DataType::Utf8View | DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, _) | DataType::Time32(_) | DataType::Time64(_))
 }
 
 #[inline]
@@ -218,26 +220,23 @@ fn arrow_col<'a>(array: &'a ArrayRef, marker: &'a SavedValue, as_text: bool) -> 
     Ok(match array.data_type() {
         DataType::Dictionary(_, _) => {
             let dict = array.as_any_dictionary();
-            ArrowCol::Dict { keys: cast_array(dict.keys(), DataType::Int32)?, values: text_values(dict.values(), marker)? }
+            ArrowCol::Dict { keys: cast_array(dict.keys(), DataType::Int32)?.as_primitive::<Int32Type>().clone(), values: StrCol::new(dict.values(), marker)? }
         }
-        DataType::Utf8 => ArrowCol::Str(StrCol::Utf8(array.as_string::<i32>()), Some(marker)),
-        DataType::LargeUtf8 => ArrowCol::Str(StrCol::Large(array.as_string::<i64>()), Some(marker)),
-        DataType::Utf8View => ArrowCol::Str(StrCol::View(array.as_string_view()), Some(marker)),
-        dt if as_text || is_text(dt) => ArrowCol::Str(StrCol::Owned(text_values(array.as_ref(), marker)?), None),
-        DataType::Null => ArrowCol::F32(Arc::new(Float32Array::new_null(array.len())), None),
+        dt if as_text || is_text(dt) => ArrowCol::Str(StrCol::new(array, marker)?),
+        DataType::Null => ArrowCol::F32(Float32Array::new_null(array.len()), None),
         DataType::Boolean => {
             let missing = ["false", "true"].map(|v| marker_matches(v, marker));
             let vals = array.as_boolean().iter().map(|v| v.filter(|&b| !missing[usize::from(b)]).map(f32::from));
-            ArrowCol::F32(Arc::new(Float32Array::from_iter(vals)), None)
+            ArrowCol::F32(Float32Array::from_iter(vals), None)
         }
-        DataType::Float32 => ArrowCol::F32(Arc::clone(array), numeric_marker(marker)),
+        DataType::Float32 => ArrowCol::F32(array.as_primitive::<Float32Type>().clone(), numeric_marker(marker)),
         dt if dt.is_integer() || dt.is_floating() => match numeric_marker(marker) {
             Some(mk) => {
                 let f64s = cast_array(array.as_ref(), DataType::Float64)?;
                 let vals = f64s.as_primitive::<Float64Type>().iter().map(|v| v.filter(|&v| !numeric_missing(v, Some(mk))).map(|v| v as f32));
-                ArrowCol::F32(Arc::new(Float32Array::from_iter(vals)), None)
+                ArrowCol::F32(Float32Array::from_iter(vals), None)
             }
-            None => ArrowCol::F32(cast_array(array.as_ref(), DataType::Float32)?, None),
+            None => ArrowCol::F32(cast_array(array.as_ref(), DataType::Float32)?.as_primitive::<Float32Type>().clone(), None),
         },
         dt => return Err(ForestError::new(format!("unsupported Arrow column type {dt}"))),
     })
@@ -261,12 +260,8 @@ fn binary_sample_bits(column: &ArrowCol<'_>, sample: &[usize]) -> Option<(Vec<u6
         Some((bits, count))
     };
     match column {
-        ArrowCol::F32(a, mk) => { let a = a.as_primitive::<Float32Type>(); check(&|r| f32_at(a, *mk, r).and_then(indicator_bit)) }
-        ArrowCol::Str(s, mk) => check(&|r| text_bit(s.get(r, *mk))),
-        ArrowCol::Dict { keys, values } => {
-            let (bits, keys) = (values.iter().map(|v| text_bit(v.as_deref())).collect::<Vec<_>>(), keys.as_primitive::<Int32Type>());
-            check(&|r| dict_at(keys, &bits, r).copied())
-        }
+        ArrowCol::F32(a, mk) => check(&|r| f32_at(a, *mk, r).and_then(indicator_bit)), ArrowCol::Str(s) => check(&|r| text_bit(s.get(r))),
+        ArrowCol::Dict { keys, values } => { let bits: Vec<_> = values.iter().map(text_bit).collect(); check(&|r| dict_at(keys, &bits, r).copied()) }
     }
 }
 
@@ -329,19 +324,6 @@ fn automatic_bundles<'a>(
     bundles
 }
 
-/// Replace grouped columns with their `bundles` and date `parts`, after the columns used directly.
-fn input_layout(
-    names: &[String], bundles: Vec<(InputColumn, String)>, parts: Vec<(InputColumn, String)>, dates: &[(usize, String)]
-) -> Result<(Vec<InputColumn>, Vec<String>), ForestError> {
-    let grouped: HashSet<_> = bundles.iter().chain(&parts).flat_map(|(source, _)| source.indices(dates)).copied().collect();
-    let direct = names.iter().cloned().enumerate().filter(|(index, _)| !grouped.contains(index)).map(|(index, name)| (InputColumn::Direct(index), name));
-    let (input_columns, logical_names): (Vec<_>, Vec<_>) = direct.chain(bundles).chain(parts).unzip();
-    if logical_names.iter().collect::<HashSet<_>>().len() != logical_names.len() {
-        return Err(ForestError::new("automatic bundle and feature names must be unique"));
-    }
-    Ok((input_columns, logical_names))
-}
-
 fn date_layout(names: &[String], date_columns: &[(usize, String)]) -> Result<Vec<(InputColumn, String)>, ForestError> {
     let mut seen = HashSet::with_capacity(date_columns.len());
     for &(index, _) in date_columns {
@@ -384,10 +366,10 @@ fn detect_dates(batch: &RecordBatch, markers: &[SavedValue], seed: Option<u64>) 
     Ok(detected?.into_iter().flatten().collect())
 }
 
-fn try_parse_numeric(values: &StrCol<'_>, marker: Option<&SavedValue>, name: &str) -> Result<Option<Vec<Option<f32>>>, ForestError> {
+fn try_parse_numeric(values: &StrCol<'_>, name: &str) -> Result<Option<Vec<Option<f32>>>, ForestError> {
     let mut parsed = Vec::with_capacity(values.len());
-    for r in 0..values.len() {
-        let Some(value) = values.get(r, marker) else { parsed.push(None); continue; };
+    for value in values.iter() {
+        let Some(value) = value else { parsed.push(None); continue; };
         let Ok(value) = value.parse::<f32>() else { return Ok(None); };
         if !value.is_finite() { return Err(ForestError::new(format!("column {name:?} contains a non-finite numeric value"))); }
         parsed.push(Some(value));
@@ -395,12 +377,12 @@ fn try_parse_numeric(values: &StrCol<'_>, marker: Option<&SavedValue>, name: &st
     Ok(Some(parsed))
 }
 
-fn collapse_bundle(columns: &[&ArrowCol<'_>], categories: &[String], name: &str) -> Result<(Vec<Option<u32>>, Vec<String>), ForestError> {
+fn collapse_bundle(columns: &[&ArrowCol<'_>], name: &str) -> Result<Vec<Option<u32>>, ForestError> {
     let indicators: Vec<_> = columns.iter()
         .map(|column| column.to_numeric(name, || ForestError::new(format!("bundle {name:?} must contain only numeric indicator columns"))))
         .collect::<Result<_, _>>()?;
     let rows = indicators.first().map_or(0, Vec::len);
-    let codes: Result<Vec<_>, _> = (0..rows).into_par_iter().map(|row| {
+    (0..rows).into_par_iter().map(|row| {
         let mut active = None;
         let mut missing = false;
         for (member, values) in indicators.iter().enumerate() {
@@ -410,11 +392,7 @@ fn collapse_bundle(columns: &[&ArrowCol<'_>], categories: &[String], name: &str)
             }
         }
         Ok(active.or((!missing).then_some(0)))
-    }).collect();
-    let mut values = Vec::with_capacity(categories.len() + 1);
-    values.push("(none)".to_owned());
-    values.extend(categories.iter().cloned());
-    Ok((codes?, values))
+    }).collect()
 }
 
 fn parse_date(value: &str, format: &str) -> Option<NaiveDateTime> {
@@ -424,14 +402,14 @@ fn parse_date(value: &str, format: &str) -> Option<NaiveDateTime> {
     (!(format.contains("%Y") || format.contains("%y")) || (1900..=2100).contains(&parsed.year())).then_some(parsed)
 }
 
-fn parse_dates(raw: &ArrowCol<'_>, format: &str, name: &str) -> Result<Vec<Option<NaiveDateTime>>, ForestError> {
+fn parse_dates(raw: &ArrowCol<'_>, format: &str) -> Vec<Option<NaiveDateTime>> {
     match raw {
-        ArrowCol::Str(s, mk) => Ok((0..s.len()).into_par_iter().map(|r| s.get(r, *mk).and_then(|v| parse_date(v, format))).collect()),
+        ArrowCol::Str(s) => (0..s.len()).into_par_iter().map(|r| s.get(r).and_then(|v| parse_date(v, format))).collect(),
         ArrowCol::Dict { keys, values } => {
-            let (parsed, keys): (Vec<_>, _) = (values.iter().map(|v| parse_date(v.as_deref()?, format)).collect(), keys.as_primitive::<Int32Type>());
-            Ok((0..keys.len()).into_par_iter().map(|r| dict_at(keys, &parsed, r).copied()).collect())
+            let parsed: Vec<_> = values.iter().map(|v| parse_date(v?, format)).collect();
+            (0..keys.len()).into_par_iter().map(|r| dict_at(keys, &parsed, r).copied()).collect()
         }
-        ArrowCol::F32(_, _) => Err(ForestError::new(format!("date column {name:?} must contain strings"))),
+        ArrowCol::F32(_, _) => unreachable!(),
     }
 }
 
@@ -567,6 +545,17 @@ impl Default for EncoderOptions {
     }
 }
 
+impl EncoderOptions {
+    pub fn validate(&self) -> Result<(), ForestError> {
+        if self.min_rows_per_level == 0 { return Err(ForestError::new("min_rows_per_level must be positive")); }
+        if !self.min_stat_agreement.is_finite() || !(0.0..=1.0).contains(&self.min_stat_agreement) {
+            return Err(ForestError::new("min_stat_agreement must be between zero and one"));
+        }
+        if self.stat_components == 0 || self.stat_components > 256 { return Err(ForestError::new("stat_components must be between 1 and 256")); }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct FitOptions<'a> {
     pub markers: Option<&'a [SavedValue]>, pub allow_new_missing: bool, pub date_columns: Option<&'a [(usize, String)]>, pub order_column: Option<usize>,
@@ -574,12 +563,8 @@ pub struct FitOptions<'a> {
 }
 
 impl FitOptions<'_> {
-    fn validate(&self) -> Result<(), ForestError> {
-        if self.stats.min_rows_per_level == 0 { return Err(ForestError::new("min_rows_per_level must be positive")); }
-        if !self.stats.min_stat_agreement.is_finite() || !(0.0..=1.0).contains(&self.stats.min_stat_agreement) {
-            return Err(ForestError::new("min_stat_agreement must be between zero and one"));
-        }
-        if self.stats.stat_components == 0 || self.stats.stat_components > 256 { return Err(ForestError::new("stat_components must be between 1 and 256")); }
+    pub fn validate(&self) -> Result<(), ForestError> {
+        self.stats.validate()?;
         if self.agreement_sample_rows == Some(0) { return Err(ForestError::new("agreement_sample_rows must be positive")); }
         Ok(())
     }
@@ -834,24 +819,21 @@ fn class_agrees(
 }
 
 fn regression_stats(
-    codes: &FitCodes, counts: &[u32], y: &[f32], floor: u32, agreement: Option<(&[usize], &[usize], u32)>, options: &EncoderOptions
-) -> (Vec<Vec<f32>>, Vec<f32>, Vec<bool>) {
-    let prior = y.iter().sum::<f32>() / y.len().max(1) as f32;
+    codes: &FitCodes, counts: &[u32], y: &[f32], floor: u32, agreement: Option<(&[usize], &[usize], u32)>, options: &EncoderOptions) -> Vec<(Vec<f32>, f32)> {
     let levels = counts.len();
-    let mut sums = vec![0f64; levels];
-    let mut sumsqs = vec![0f64; levels];
+    if let Some((early, later, gate_floor)) = agreement && !stat_agrees(codes, y, levels, gate_floor, early, later, options.min_stat_agreement) {
+        return Vec::new();
+    }
+    let (mut sums, mut sumsqs) = (vec![0f64; levels], vec![0f64; levels]);
     for (row, &val) in y.iter().enumerate() {
-        let value = val as f64;
-        let code = codes.at(row) as usize;
+        let (value, code) = (val as f64, codes.at(row) as usize);
         sums[code] += value;
         sumsqs[code] += value * value;
     }
-    let means: Vec<f32> = counts.iter().zip(&sums).map(|(&count, &sum)| if count >= floor { (sum / count as f64) as f32 } else { prior }).collect();
-    let agreeing = match agreement {
-        None => signal_reliability(counts, &sums, &sumsqs, floor) >= options.min_stat_agreement,
-        Some((early, later, gate_floor)) => stat_agrees(codes, y, levels, gate_floor, early, later, options.min_stat_agreement),
-    };
-    (vec![means], vec![prior], vec![agreeing])
+    if agreement.is_none() && signal_reliability(counts, &sums, &sumsqs, floor) < options.min_stat_agreement { return Vec::new(); }
+    let prior = y.iter().sum::<f32>() / y.len().max(1) as f32;
+    let means = counts.iter().zip(&sums).map(|(&count, &sum)| if count >= floor { (sum / count as f64) as f32 } else { prior }).collect();
+    vec![(means, prior)]
 }
 
 fn reliability_from_noise(supported: &[(f64, f64)], ss_within: f64, dof: Option<f64>) -> f32 {
@@ -882,24 +864,23 @@ fn signal_reliability(counts: &[u32], sums: &[f64], sumsqs: &[f64], floor: u32) 
 
 fn class_stats(
     codes: &FitCodes, counts: &[u32], target: StatTarget<'_>, floor: u32, agreement: Option<(&[usize], &[usize], u32)>, reliability_sample: Option<&[usize]>,
-    options: &EncoderOptions) -> (Vec<Vec<f32>>, Vec<f32>, Vec<bool>) {
+    options: &EncoderOptions) -> Vec<(Vec<f32>, f32)> {
     let max_components = match target {
         StatTarget::Classes { k, .. } => k.saturating_sub(1),
         StatTarget::MultiLabel { m, weights, .. } => weights.map_or(m, |w| w.iter().filter(|&&v| v > 0.0).count()), StatTarget::Regression(_) => unreachable!()
     };
     let components = options.stat_components.min(max_components);
-    if components == 0 { return (Vec::new(), Vec::new(), Vec::new()); }
+    if components == 0 { return Vec::new(); }
+    let era_pass = (options.min_stat_agreement > 0.0).then_some(agreement).flatten()
+        .map(|gate| class_agrees(codes, target, counts.len(), gate, components, options.min_stat_agreement));
+    let needed = match &era_pass { Some(pass) => pass.iter().rposition(|&ok| ok).map_or(0, |i| i + 1), None => components };
+    if needed == 0 { return Vec::new(); }
     let profiles = ClassProfiles::fit(codes, target, counts.len(), 0..codes.len());
-    let axes = profiles.axes(components);
-    let values: Vec<Vec<f32>> = axes.iter().map(|axis| profiles.project(floor, axis)).collect();
-    let passing = if options.min_stat_agreement == 0.0 { vec![true; axes.len()] } else {
-        match agreement {
-            None => axes.iter().map(|axis| profiles.reliability(codes, target, floor, axis, reliability_sample) >= options.min_stat_agreement).collect(),
-            Some(gate) => class_agrees(codes, target, counts.len(), gate, axes.len(), options.min_stat_agreement),
-        }
-    };
-    let priors = vec![0.0; axes.len()];
-    (values, priors, passing)
+    let axes = profiles.axes(needed);
+    axes.into_iter().enumerate().filter(|(i, axis)| match &era_pass {
+        Some(pass) => pass[*i],
+        None => options.min_stat_agreement == 0.0 || profiles.reliability(codes, target, floor, axis, reliability_sample) >= options.min_stat_agreement,
+    }).map(|(_, axis)| (profiles.project(floor, &axis), 0.0)).collect()
 }
 
 fn derived_features(
@@ -913,12 +894,12 @@ fn derived_features(
         let sampled = early.len() + later.len();
         (early.as_slice(), later.as_slice(), (floor as usize * sampled).div_ceil(codes.len()).max(1) as u32)
     });
-    let (values, priors, passing) = match target {
+    let stats = match target {
         Some(StatTarget::Regression(y)) => regression_stats(codes, &fitted.counts, y, floor, agreement, options),
         Some(&target @ (StatTarget::Classes { .. } | StatTarget::MultiLabel { .. })) => {
             class_stats(codes, &fitted.counts, target, floor, agreement, reliability_sample, options)
         }
-        None => (Vec::new(), Vec::new(), Vec::new()),
+        None => Vec::new(),
     };
     let mut encodings = Vec::new();
     let mut push_derived = |kind, values: &[f32]| {
@@ -928,8 +909,8 @@ fn derived_features(
         true
     };
     let (mut kept_values, mut kept_priors) = (Vec::new(), Vec::new());
-    for ((component_values, prior), pass) in values.into_iter().zip(priors).zip(passing) {
-        if pass && push_derived(Encoding::Statistic(kept_values.len() as u8), &component_values) {
+    for (component_values, prior) in stats {
+        if push_derived(Encoding::Statistic(kept_values.len() as u8), &component_values) {
             kept_values.push(component_values);
             kept_priors.push(prior);
         }
@@ -980,18 +961,17 @@ fn fit_text(distinct: HashSet<&str>, name: String, natural: bool, encode: impl F
 fn fit_column(col: &ArrowCol<'_>, name: String, natural: bool) -> Result<FittedColumn, ForestError> {
     match col {
         ArrowCol::F32(a, mk) => fit_numeric(f32_iter(a, *mk), name),
-        ArrowCol::Str(s, mk) => {
-            if let Some(parsed) = try_parse_numeric(s, *mk, &name)? { return fit_numeric(parsed.iter().copied(), name); }
-            let distinct = (0..s.len()).filter_map(|r| s.get(r, *mk)).collect();
-            Ok(fit_text(distinct, name, natural, |levels| level_codes((0..s.len()).map(|r| s.get(r, *mk)), levels.len(), |l| levels[l])))
+        ArrowCol::Str(s) => {
+            if let Some(parsed) = try_parse_numeric(s, &name)? { return fit_numeric(parsed.iter().copied(), name); }
+            let distinct = s.iter().flatten().collect();
+            Ok(fit_text(distinct, name, natural, |levels| level_codes(s.iter(), levels.len(), |l| levels[l])))
         }
         ArrowCol::Dict { keys, values } => {
-            let keys = keys.as_primitive::<Int32Type>();
             let mut seen = vec![false; values.len()];
             for r in 0..keys.len() { if !keys.is_null(r) && let Ok(k) = usize::try_from(keys.value(r)) && k < seen.len() { seen[k] = true; } }
-            let distinct = values.iter().zip(&seen).filter_map(|(v, &used)| used.then_some(v.as_deref()).flatten()).collect();
+            let distinct = values.iter().zip(&seen).filter_map(|(v, &used)| used.then_some(v).flatten()).collect();
             Ok(fit_text(distinct, name, natural, |levels| {
-                let map: Vec<_> = values.iter().map(|v| v.as_deref().and_then(|s| levels.get(s).copied())).collect();
+                let map: Vec<_> = values.iter().map(|v| v.and_then(|s| levels.get(s).copied())).collect();
                 level_codes((0..keys.len()).map(|r| dict_at(keys, &map, r).copied()), levels.len(), |i| i)
             }))
         }
@@ -1053,6 +1033,7 @@ impl Encoder {
         let rows = batch.num_rows();
         if rows == 0 || names.is_empty() { return Err(ForestError::new("X must contain at least one row")); }
         if rows > u32::MAX as usize { return Err(ForestError::new("training data cannot exceed 2^32-1 rows")); }
+        if names.iter().collect::<HashSet<_>>().len() != names.len() { return Err(ForestError::new("feature names must be unique")); }
         let markers: Vec<SavedValue> = match options.markers {
             Some(markers) if markers.len() != names.len() => return Err(ForestError::new("missing_values must have one value per column")),
             Some(markers) => markers.to_vec(), None => vec![SavedValue::Text(String::new()); names.len()]
@@ -1065,21 +1046,24 @@ impl Encoder {
         let date_indices: Vec<_> = date_columns.iter().map(|(index, _)| *index).collect();
         let columns: Vec<ArrowCol<'_>> = batch.columns().par_iter().zip(&markers).enumerate()
             .map(|(index, (array, marker))| arrow_col(array, marker, date_indices.contains(&index))).collect::<Result<_, _>>()?;
-        let reserved: Vec<_> = date_indices.into_iter().chain(options.order_column).collect();
+        let reserved: Vec<_> = date_indices.iter().copied().chain(options.order_column).collect();
         let bundles = automatic_bundles(&columns, &names, &reserved, date_parts.iter().map(|(_, name)| name.as_str()), options.seed);
-        let (input_columns, logical_names) = input_layout(&names, bundles, date_parts, &date_columns)?;
+        let grouped: HashSet<_> = bundles.iter().flat_map(|(source, _)| source.indices(&[])).copied().chain(date_indices).collect();
+        let direct = names.iter().cloned().enumerate().filter(|(i, _)| !grouped.contains(i)).map(|(i, name)| (InputColumn::Direct(i), name));
+        let (input_columns, logical_names): (Vec<_>, Vec<_>) = direct.chain(bundles).chain(date_parts).unzip();
         // A date's last part is its elapsed seconds.
         let order = options.order_column.map(|index| input_columns.iter().rposition(|source| source.indices(&date_columns) == [index]).unwrap());
         let dates: Vec<DateBase> = date_columns.iter().map(|(index, format)| {
-            let (codes, distinct) = date_base_codes(&parse_dates(&columns[*index], format, &names[*index])?);
-            Ok(DateBase { codes: codes.into(), distinct: distinct.into() })
-        }).collect::<Result<_, ForestError>>()?;
+            let (codes, distinct) = date_base_codes(&parse_dates(&columns[*index], format));
+            DateBase { codes: codes.into(), distinct: distinct.into() }
+        }).collect();
         let natural_sort = options.stats.natural_sort;
         let mut fitted: Vec<FittedColumn> = input_columns.par_iter().zip(logical_names).map(|(source, name)| match source {
             InputColumn::Direct(index) => fit_column(&columns[*index], name, natural_sort),
             InputColumn::Bundle { indices, categories } => {
                 let members: Vec<_> = indices.iter().map(|&i| &columns[i]).collect();
-                let (codes, labels) = collapse_bundle(&members, categories, &name)?;
+                let codes = collapse_bundle(&members, &name)?;
+                let labels: Vec<_> = std::iter::once("(none)".to_owned()).chain(categories.iter().cloned()).collect();
                 let (codes, counts) = level_codes(codes.into_iter(), labels.len(), |code| code as usize);
                 Ok(finish_column(name, Values::Categorical(labels), codes, counts, false))
             }
@@ -1117,7 +1101,7 @@ impl Encoder {
         Ok((encoder, encoded))
     }
 
-    fn validate_batch(&self, batch: &RecordBatch) -> Result<(), ForestError> {
+    pub(crate) fn validate_batch(&self, batch: &RecordBatch) -> Result<(), ForestError> {
         let schema = batch.schema();
         if schema.fields().len() != self.input_names.len() || schema.fields().iter().zip(&self.input_names).any(|(field, name)| field.name() != name) {
             return Err(ForestError::new("prediction columns must match training columns"));
@@ -1152,7 +1136,7 @@ impl Encoder {
             let allow_missing = column.had_missing || self.allow_new_missing || matches!(source, InputColumn::DatePart { .. });
             let src = match source {
                 InputColumn::Direct(idx) => prepare_direct(batch.column(*idx), &self.markers[*idx], column, self.natural_sort)?,
-                InputColumn::Bundle { indices, categories } => Prepared::Bundle(self.collapse_bundle_arrow(batch, indices, categories, &column.name)?.0),
+                InputColumn::Bundle { indices, .. } => Prepared::Bundle(self.collapse_bundle_arrow(batch, indices, &column.name)?),
                 InputColumn::DatePart { date, part } => Prepared::DatePart(&dates[*date], *part),
             };
             Ok(ActiveColumn { offset, column, allow_missing, natural: self.natural_sort, src })
@@ -1208,7 +1192,8 @@ impl Encoder {
                 Encoding::Statistic(component) => Some(*component as usize + 1), _ => None
             }).max().unwrap_or(0);
             let has_counter = column.encodings.iter().any(|encoding| matches!(encoding, Encoding::Counter));
-            let expected_levels = column.cardinality() + usize::from(column.had_missing);
+            let expected_levels =
+                column.cardinality().checked_add(usize::from(column.had_missing)).ok_or_else(|| ForestError::new("saved level table is invalid"))?;
             match &column.stats {
                 None if statistic_components > 0 || has_counter => return Err(ForestError::new("saved statistic encoding has no level table")), Some(stats)
                     if stats.counts.len() != if has_counter { expected_levels } else { 0 } || stats.values.len() != stats.priors.len()
@@ -1246,15 +1231,14 @@ impl Encoder {
         self.date_columns.par_iter().enumerate().map(|(date, (index, format))| {
             if !used[date] { return Ok(Vec::new()); }
             let raw = arrow_col(batch.column(*index), &self.markers[*index], true)?;
-            parse_dates(&raw, format, &self.input_names[*index])
+            Ok(parse_dates(&raw, format))
         }).collect()
     }
 
-    fn collapse_bundle_arrow(
-        &self, batch: &RecordBatch, indices: &[usize], categories: &[String], name: &str) -> Result<(Vec<Option<u32>>, Vec<String>), ForestError> {
+    fn collapse_bundle_arrow(&self, batch: &RecordBatch, indices: &[usize], name: &str) -> Result<Vec<Option<u32>>, ForestError> {
         let members: Vec<_> = indices.par_iter().map(|&i| arrow_col(batch.column(i), &self.markers[i], false)).collect::<Result<_, _>>()?;
         let refs: Vec<_> = members.iter().collect();
-        collapse_bundle(&refs, categories, name)
+        collapse_bundle(&refs, name)
     }
 
     /// Display values for the selected logical columns (or all when `columns` is `None`), with missing values as `SavedValue::Null`.
@@ -1274,8 +1258,9 @@ impl Encoder {
         indices.par_iter().map(|&i| {
             let (column, source) = (&self.columns[i], &self.input_columns[i]);
             match source {
-                InputColumn::Bundle { indices, categories } => {
-                    let (codes, labels) = self.collapse_bundle_arrow(batch, indices, categories, &column.name)?;
+                InputColumn::Bundle { indices, .. } => {
+                    let Values::Categorical(labels) = &column.values else { unreachable!() };
+                    let codes = self.collapse_bundle_arrow(batch, indices, &column.name)?;
                     Ok(codes.into_iter().map(|c| c.map_or(SavedValue::Null, |c| SavedValue::Text(labels[c as usize].clone()))).collect())
                 }
                 InputColumn::DatePart { date, part } => {
@@ -1288,10 +1273,10 @@ impl Encoder {
                         return Ok(nums.into_iter().map(|v| v.map_or(SavedValue::Null, |v| saved_float(v, column.all_int))).collect());
                     }
                     Ok(match col {
-                        ArrowCol::Str(s, mk) => (0..rows).map(|r| s.get(r, mk).map_or(SavedValue::Null, |v| SavedValue::Text(v.to_owned()))).collect(),
+                        ArrowCol::Str(s) => s.iter().map(|v| v.map_or(SavedValue::Null, |v| SavedValue::Text(v.to_owned()))).collect(),
                         ArrowCol::Dict { keys, values } => {
-                            let keys = keys.as_primitive::<Int32Type>();
-                            (0..rows).map(|r| dict_at(keys, &values, r).map_or(SavedValue::Null, |s| SavedValue::Text(s.clone()))).collect()
+                            let vals: Vec<_> = values.iter().map(|v| v.map(|s| SavedValue::Text(s.to_owned()))).collect();
+                            (0..rows).map(|r| dict_at(&keys, &vals, r).cloned().unwrap_or(SavedValue::Null)).collect()
                         }
                         ArrowCol::F32(_, _) => unreachable!(),
                     })
@@ -1310,8 +1295,8 @@ fn saved_float(value: f32, all_int: bool) -> SavedValue {
 }
 
 enum Prepared<'a> {
-    F32(ArrayRef, Option<f64>), Str(StrCol<'a>, Option<&'a SavedValue>), Dict { keys: ArrayRef, lookup: Vec<Option<(f32, Option<usize>)>> },
-    Bundle(Vec<Option<u32>>), DatePart(&'a [Option<NaiveDateTime>], u8)
+    F32(Float32Array, Option<f64>), Str(StrCol<'a>), Dict { keys: Int32Array, lookup: Vec<Option<(f32, Option<usize>)>> }, Bundle(Vec<Option<u32>>),
+    DatePart(&'a [Option<NaiveDateTime>], u8)
 }
 
 fn prepare_direct<'a>(array: &'a ArrayRef, marker: &'a SavedValue, column: &Column, natural: bool) -> Result<Prepared<'a>, ForestError> {
@@ -1319,16 +1304,14 @@ fn prepare_direct<'a>(array: &'a ArrayRef, marker: &'a SavedValue, column: &Colu
     match &column.values {
         Values::Numeric(_) => match col {
             ArrowCol::F32(a, mk) => Ok(Prepared::F32(a, mk)),
-            ArrowCol::Str(_, _) | ArrowCol::Dict { .. } => {
+            ArrowCol::Str(_) | ArrowCol::Dict { .. } => {
                 let raw = col.to_numeric(&column.name, || ForestError::new(format!("column {:?} was numeric during training", column.name)))?;
-                Ok(Prepared::F32(Arc::new(Float32Array::from(raw)), None))
+                Ok(Prepared::F32(Float32Array::from(raw), None))
             }
         },
         Values::Text(unique) => match col {
-            ArrowCol::Str(s, mk) => Ok(Prepared::Str(s, mk)),
-            ArrowCol::Dict { keys, values } => {
-                Ok(Prepared::Dict { keys, lookup: values.into_iter().map(|opt| opt.map(|s| text_pair(unique, &s, natural))).collect() })
-            }
+            ArrowCol::Str(s) => Ok(Prepared::Str(s)),
+            ArrowCol::Dict { keys, values } => Ok(Prepared::Dict { keys, lookup: values.iter().map(|v| v.map(|s| text_pair(unique, s, natural))).collect() }),
             ArrowCol::F32(_, _) => unreachable!(),
         },
         Values::Categorical(_) => Err(ForestError::new(format!("column {:?} expected bundled input", column.name))),
@@ -1377,7 +1360,6 @@ impl ActiveColumn<'_> {
     fn write(&self, tile: &mut [f32], stride: usize, start: usize, end: usize) -> Result<(), ForestError> {
         match &self.src {
             Prepared::F32(arr, marker) => {
-                let arr = arr.as_primitive::<Float32Type>();
                 if marker.is_none() && arr.null_count() == 0 && matches!(self.column.encodings.as_slice(), [Encoding::Ordered]) {
                     for (i, &v) in arr.values()[start..end].iter().enumerate() {
                         if !v.is_finite() { return Err(ForestError::new(format!("column {:?} contains a non-finite numeric value", self.column.name))); }
@@ -1388,14 +1370,11 @@ impl ActiveColumn<'_> {
                 let unique = numeric_unique(self.column);
                 self.write_rows(tile, stride, start, end, |row| num_pair(&self.column.name, unique, f32_at(arr, *marker, row)))
             }
-            Prepared::Str(arr, marker) => {
+            Prepared::Str(arr) => {
                 let Values::Text(unique) = &self.column.values else { unreachable!() };
-                self.write_rows(tile, stride, start, end, |row| Ok(arr.get(row, *marker).map(|s| text_pair(unique, s, self.natural))))
+                self.write_rows(tile, stride, start, end, |row| Ok(arr.get(row).map(|s| text_pair(unique, s, self.natural))))
             }
-            Prepared::Dict { keys, lookup } => {
-                let keys = keys.as_primitive::<Int32Type>();
-                self.write_rows(tile, stride, start, end, |row| Ok(dict_at(keys, lookup, row).copied()))
-            }
+            Prepared::Dict { keys, lookup } => self.write_rows(tile, stride, start, end, |row| Ok(dict_at(keys, lookup, row).copied())),
             Prepared::Bundle(codes) => self.write_rows(tile, stride, start, end, |row| Ok(codes[row].map(|c| (c as f32, Some(c as usize))))),
             Prepared::DatePart(values, part) => {
                 let unique = numeric_unique(self.column);

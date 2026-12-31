@@ -6,7 +6,7 @@ import numpy as np,pandas as pd
 from fastcore.script import call_parse
 
 from fastforest.bench import _call_timed,_make_forest
-from fastforest.datasets import _read_amlb,_select_tasks,amlb_slug,beyond_manifest,valid_parquet
+from fastforest.datasets import AmlbDataset,_select_tasks,amlb_slug,beyond_manifest
 from fastforest.tools import _max_features,_replacement,forest_params,forest_suite,sweep,sweep_rows
 
 def amlb_manifest(path, data_home):
@@ -17,7 +17,8 @@ def amlb_manifest(path, data_home):
     tasks["dataset_name"] = tasks.name
     tasks["source_group"] = tasks.dataset
     tasks["collection"] = "amlb"
-    available = tasks.data_path.map(lambda name: valid_parquet(Path(data_home)/"amlb"/name/"data.pq"))
+    root = Path(data_home)/"amlb"
+    available = [AmlbDataset(root/row.data_path).ready(getattr(row, "target", None)) for row in tasks.itertuples()]
     return tasks[available].reset_index(drop=True)
 
 def _date_columns(X):
@@ -34,7 +35,7 @@ def _split(rows, seed):
 
 def _load_task(task, data_home, seed):
     if task["collection"] == "amlb":
-        X,y = _read_amlb(Path(data_home)/"amlb"/task["data_path"], task.get("target"))
+        X,y = AmlbDataset(Path(data_home)/"amlb"/task["data_path"]).load(task.get("target"))
         X,dates = _date_columns(X)
         train_idx,valid_idx = _split(len(X), seed)
         return X,y,train_idx,valid_idx,dates,"random 80/20"

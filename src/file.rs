@@ -160,13 +160,14 @@ impl<'a> Table<'a> {
     }
 }
 
-fn validate_options(names: &[String], options: &FileFitOptions) -> Result<Option<Vec<f32>>, ForestError> {
+fn validate_options(options: &FileFitOptions) -> Result<Option<Vec<f32>>, ForestError> {
+    options.stat_options.validate()?;
+    Config { n_trees: options.n_trees.unwrap_or(1), replacement: options.replacement.unwrap_or(true), sample_rows: None, ..options.config.clone() }.validate()?;
     if options.targets.is_empty() { return Err(ForestError::new("at least one target column is required")); }
     if options.task != Task::MultiLabel && options.targets.len() != 1 {
         return Err(ForestError::new("single-target regression and classification accept exactly one target column"));
     }
     if options.targets.iter().collect::<BTreeSet<_>>().len() != options.targets.len() { return Err(ForestError::new("target column names must be unique")); }
-    for target in &options.targets { if !names.contains(target) { return Err(ForestError::new(format!("target column {target:?} was not found"))); } }
     if options.task != Task::Regression && options.config.split_prior_rows != Config::default().split_prior_rows {
         return Err(ForestError::new("split_prior_rows applies only to regression"));
     }
@@ -191,6 +192,7 @@ fn validate_options(names: &[String], options: &FileFitOptions) -> Result<Option
 struct Predictors { names: Vec<String>, markers: Vec<SavedValue>, date_columns: Option<Vec<(usize, String)>>, order: Option<usize> }
 
 fn predictor_layout(names: &[String], options: &FileFitOptions) -> Result<Predictors, ForestError> {
+    for target in &options.targets { if !names.contains(target) { return Err(ForestError::new(format!("target column {target:?} was not found"))); } }
     let names: Vec<_> = names.iter().filter(|name| !options.targets.contains(name)).cloned().collect();
     if names.is_empty() { return Err(ForestError::new("at least one feature column is required")); }
     let position =
@@ -250,8 +252,8 @@ fn binary_targets(columns: &[ArrayRef], names: &[String]) -> Result<Array2<u8>, 
 }
 
 fn fit_table(table: Table<'_>, options: &FileFitOptions) -> Result<SavedModel, ForestError> {
+    let label_weights = validate_options(options)?;
     let names = table.names()?;
-    let label_weights = validate_options(&names, options)?;
     let predictors = predictor_layout(&names, options)?;
     let (rows, classes) = if options.task == Task::Classification {
         let mut rng = StdRng::seed_from_u64(options.config.seed.unwrap_or_else(rand::random) ^ 0x517c_c1b7_2722_0a95);
@@ -323,8 +325,11 @@ pub fn fit_file(path: impl AsRef<Path>, options: &FileFitOptions) -> Result<Save
 }
 
 fn positions<'a, 'b>(names: impl Iterator<Item = &'a str>, available: impl Iterator<Item = &'b str>) -> Result<Vec<usize>, ForestError> {
-    let lookup: HashMap<_, _> = available.enumerate().map(|(index, name)| (name, index)).collect();
-    names.map(|name| lookup.get(name).copied().ok_or_else(|| ForestError::new(format!("prediction column {name:?} is missing")))).collect()
+    let mut lookup = HashMap::new();
+    for (index, name) in available.enumerate() {
+        if lookup.insert(name, index).is_some() { return Err(ForestError::new("column names must be present and unique")); }
+    }
+    names.map(|name| lookup.get(name).copied().ok_or_else(|| ForestError::new(format!("missing column {name:?}")))).collect()
 }
 
 /// Pass the columns of `schema` to `consume`. An empty field is null in a nullable column.
@@ -450,13 +455,9 @@ fn predict_table(model: ModelRef<'_>, input: Table<'_>, output: Table<'_>, batch
         let x = model.encoder().transform_arrow(&batch)?;
         let columns = match model {
             ModelRef::Regression { forest, .. } => vec![floats(forest.predict(x.view())?)],
-            ModelRef::Classification { forest, classes, .. } if proba => {
-                let probabilities = forest.predict_proba(x.view())?;
-                (0..classes.len()).map(|class| floats(probabilities.iter().skip(class).step_by(classes.len()).copied().collect())).collect()
-            }
-            ModelRef::Classification { forest, classes, .. } if forest.is_multilabel() => {
-                let predicted = forest.predict_multilabel(x.view())?;
-                (0..classes.len()).map(|label| bytes(predicted.iter().skip(label).step_by(classes.len()).copied().collect())).collect()
+            ModelRef::Classification { forest, .. } if proba => forest.predict_proba(x.view())?.columns().into_iter().map(|col| floats(col.to_vec())).collect(),
+            ModelRef::Classification { forest, .. } if forest.is_multilabel() => {
+                forest.predict_multilabel(x.view())?.columns().into_iter().map(|col| bytes(col.to_vec())).collect()
             }
             ModelRef::Classification { forest, classes, .. } => {
                 vec![Arc::new(StringArray::from_iter_values(forest.predict(x.view())?.iter().map(|&class| class_text(&classes[class as usize])))) as ArrayRef]

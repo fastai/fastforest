@@ -13,8 +13,6 @@ pub(crate) trait Tally {
 
     /// The numbers held in each bin.
     fn bin_width(&self) -> usize;
-    /// Whether `rows` leave nothing to separate.
-    fn pure(&self, rows: &[u32]) -> bool;
     /// Take `rows` as the whole that later sides are part of, and return its score uncut.
     fn begin(&mut self, rows: &[u32], full_node: bool, rng: &mut StdRng) -> f32;
     fn clear_bins(&mut self, bins: usize);
@@ -23,9 +21,6 @@ pub(crate) trait Tally {
     fn empty(&self) -> Self::Side;
     fn clear(&self, side: &mut Self::Side);
     fn add_row(&self, side: &mut Self::Side, row: usize, pos: usize);
-    /// Add `rows` to an empty side.
-    #[inline(always)]
-    fn fill(&self, side: &mut Self::Side, rows: &[RankedRow]) { for row in rows { self.add_row(side, row.row as usize, row.pos as usize); } }
     fn add_bin(&self, side: &mut Self::Side, bin: usize);
     fn count(&self, side: &Self::Side) -> usize;
     /// The score with `left`, neither empty nor everything, on one side of the cut.
@@ -87,7 +82,7 @@ impl SampledFeature<'_> {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct RankedRow { rank: u32, pub row: u32, pub pos: u32 }
+struct RankedRow { rank: u32, row: u32, pos: u32 }
 
 /// The rows of a node that share a rank, either added up already or listed.
 #[derive(Clone, Copy)]
@@ -117,17 +112,18 @@ impl<'a, T: Tally> SplitFinder<'a, T> {
     pub(crate) fn find(&mut self, rows: &[u32], rng: &mut StdRng) -> Option<Branch> {
         let n_features = self.x.features.len();
         let n_rows = rows.len().min(self.config.max_node_samples);
-        if n_features == 0 || rows.len() < self.config.min_node_size || self.tally.pure(&rows[..n_rows]) { return None; }
-        let features = rand::seq::index::sample(rng, n_features, self.config.max_features.resolve(n_features)).into_vec();
-        if self.config.random_splitter { self.draw_cutoffs(rows, n_rows, &features, rng); }
+        if n_features == 0 || rows.len() < self.config.min_node_size { return None; }
         let full_node = n_rows == rows.len();
         let start = if full_node { 0 } else { rng.random_range(0..=rows.len() - n_rows) };
-        let rows = &rows[start..start + n_rows];
-        let impurity = self.tally.begin(rows, full_node, rng);
+        let window = &rows[start..start + n_rows];
+        let impurity = self.tally.begin(window, full_node, rng);
         if impurity >= 0.0 { return None; }
+        let features = rand::seq::index::sample(rng, n_features, self.config.max_features.resolve(n_features)).into_vec();
         let mut best = Best { n_rows, full_node, impurity, score: impurity, branch: None };
-        if self.config.random_splitter { self.try_cutoffs(rows, &mut best) }
-        else { self.try_every_cut(rows, features, &mut best, rng) }
+        if self.config.random_splitter {
+            self.draw_cutoffs(rows, n_rows, &features, rng);
+            self.try_cutoffs(window, &mut best);
+        } else { self.try_every_cut(window, features, &mut best, rng) }
         best.branch
     }
 
@@ -264,29 +260,27 @@ impl<'a, T: Tally> SplitFinder<'a, T> {
         let missing_rank = self.x.features[cut_col].missing;
         let observed = self.x.observed(cut_col);
         let missing_right = missing.map(|_| true);
-        let set = |side: &mut T::Side, level| {
-            tally.clear(side);
-            match level { Level::Counted(bin) => tally.add_bin(side, bin), Level::Sorted(rows) => tally.fill(side, rows) }
-        };
-        let advance = |left: &mut T::Side, level| match level {
-            Level::Counted(bin) => tally.add_bin(left, bin),
-            Level::Sorted(rows) => { for row in rows { tally.add_row(left, row.row as usize, row.pos as usize) } }
+        let add = |side: &mut T::Side, level| match level {
+            Level::Counted(bin) => tally.add_bin(side, bin),
+            Level::Sorted(rows) => { for row in rows { tally.add_row(side, row.row as usize, row.pos as usize) } }
         };
         tally.clear(left);
         for (rank, level) in levels() {
             best.offer(tally, left, (cut_col, rank), false, missing_right);
             if rank > 0 && (rank as usize) + 1 < observed && (!best.full_node || level.count(tally) > 1) {
-                set(equal, level);
+                tally.clear(equal);
+                add(equal, level);
                 best.offer(tally, equal, (cut_col, rank), true, missing_right);
             }
-            advance(left, level);
+            add(left, level);
         }
         let Some(missing) = missing else { return };
         best.offer(tally, left, (cut_col, missing_rank), false, missing_right);
-        set(left, missing);
+        tally.clear(left);
+        add(left, missing);
         for (index, (rank, level)) in levels().enumerate() {
             if index > 0 { best.offer(tally, left, (cut_col, rank), false, Some(false)); }
-            advance(left, level);
+            add(left, level);
         }
     }
 }

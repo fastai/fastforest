@@ -9,6 +9,19 @@ from fastforest.auto import AutoForest,AutoForestClassifier
 from fastforest.preprocessing import _Encoder
 from fastforest.tools import _prediction_loss,forest_suite,screen,validate
 
+def test_amlb_cache(tmp_path):
+    from fastforest.datasets import amlb,load_amlb
+    d = amlb("click", tmp_path)
+    d.folder.mkdir(parents=True)
+    pd.DataFrame(dict(x=[1,2], click=[0,1])).to_parquet(d.folder/"data.pq")
+    assert not d.ready() and d.ready("x")
+    (d.folder/"metadata.json").write_text('{"data_set_description":{"default_target_attribute":"click"}}')
+    assert d.ready() and not d.ready("missing")
+    X,y = load_amlb("click", tmp_path)
+    assert list(X) == ["x"] and list(y) == [0,1]
+    assert d.load("x")[1].name == "x"
+    assert set(d.missing()) == {"features.json","qualities.json"}
+
 def test_signed_zero_and_new_missing_preprocessing(tmp_path):
     X = np.array([[0.], [-0.], [1.], [-1.]], dtype=np.float32)
     tiny = FastForest(n_trees=2, seed=42).fit(X, X[:,0])
@@ -81,9 +94,9 @@ def test_fit_predict_oob_story(tmp_path):
     assert explanation.row()[0][0] == "x0"
     split_importance = model.split_importance()
     assert np.isclose(split_importance.values.sum(), 1)
-    importance = model.feature_importance(X, y, n_repeats=2, n_samples=None)
+    importance = model.permutation_importance(X, y, n_repeats=2, n_samples=None)
     assert importance.sorted().names[0] == "x0"
-    assert model.feature_importance(X, method="prediction", n_repeats=2, n_samples=100).sorted().names[0] == "x0"
+    assert model.prediction_importance(X, n_repeats=2, n_samples=100).sorted().names[0] == "x0"
     dropped = model.drop_column_importance(X, y, features=["x0"], seed=model.seed)
     assert dropped.values[0] > 0 and dropped.baseline == importance.baseline
 
@@ -142,7 +155,7 @@ def test_fit_predict_oob_story(tmp_path):
     assert continuous_model.column_info_[0].encoded_features == ("continuous", "continuous_stat", "continuous_count")
     stat_encoder = _Encoder(missing_values={0:"NA"}, seed=42, stats=dict(target_statistics=True, min_rows_per_level=1,
         min_stat_agreement=0.0, stat_components=1, frequency=True, natural_sort=False))
-    stat_encoder.fit_transform(mixed_frame, y=np.asarray(mixed_y, dtype=np.float32))
+    stat_encoder.fit_transform(mixed_frame, np.asarray(mixed_y, dtype=np.float32))
     stat_column = list(stat_encoder.encoded_names).index("x2_stat")
     inference_stats = stat_encoder.transform(mixed_frame)[:,stat_column]
     groups = mixed_frame["x2"].to_numpy()
@@ -158,7 +171,7 @@ def test_fit_predict_oob_story(tmp_path):
     ordered_y = (ordered_frame.time+ordered_frame.level.map({level:i for i,level in enumerate("abcdef")})).to_numpy(dtype=np.float32)
     ordered_encoder = _Encoder(seed=42, order="time", stats=dict(target_statistics=True, min_rows_per_level=1,
         min_stat_agreement=.8, stat_components=1, frequency=False, natural_sort=False))
-    ordered_encoder.fit_transform(ordered_frame, y=ordered_y)
+    ordered_encoder.fit_transform(ordered_frame, ordered_y)
     ordered_stat = list(ordered_encoder.encoded_names).index("level_stat")
     ordered_inference = ordered_encoder.transform(ordered_frame)[:,ordered_stat]
     assert all(len(set(ordered_inference[ordered_frame.level == level])) == 1 for level in set(levels))
@@ -220,7 +233,7 @@ def test_fit_predict_oob_story(tmp_path):
     assert len(mixed_model.tree_node_counts_) == mixed_model.n_trees_
     assert np.array_equal(mixed_model.tree_node_counts_, 2*mixed_model.tree_leaf_counts_-1)
     assert (mixed_model.tree_depths_ > 0).all()
-    mixed_importance = mixed_model.feature_importance(mixed, mixed_y, n_repeats=1, n_samples=100)
+    mixed_importance = mixed_model.permutation_importance(mixed, mixed_y, n_repeats=1, n_samples=100)
     assert mixed_importance.values.shape == (mixed.shape[1],)
     numeric_pdp = mixed_model.partial_dependence(mixed, "x0", grid_points=6, n_samples=30)
     category_pdp = mixed_model.partial_dependence(mixed, "x1", grid_points=6, n_samples=30)
@@ -244,7 +257,6 @@ def test_fit_predict_oob_story(tmp_path):
     dated_derived = FastForest(n_trees=4, seed=42, target_statistics=True, frequency=True,
         min_rows_per_level=1, min_stat_agreement=0).fit(dated.iloc[1:], dated_y.iloc[1:])
     assert {"eventMonth_stat", "eventMonth_count"}.issubset(dated_derived._encoder.encoded_names)
-    assert dated_derived._encoder.encoding_counts == (2, len(dated_derived._encoder.encoded_names)-1)
     assert dated_derived.get_params()["target_statistics"] is True
     displayed = dated_model._encoder.display(dated.iloc[:1])
     assert displayed[0,1:5].tolist() == [2023, 12, 52, 31]
@@ -260,7 +272,7 @@ def test_fit_predict_oob_story(tmp_path):
     assert categorical_model.drop_column_importance(categorical_dated, dated_y).names == ("signal", "eventDate")
     dated_model.save(tmp_path/"dated.ffm")
     loaded_dated = load(tmp_path/"dated.ffm")
-    assert loaded_dated.date_columns_ == dated_model.date_columns_ and loaded_dated._encoder.encoding_counts is None
+    assert loaded_dated.date_columns_ == dated_model.date_columns_
     assert np.array_equal(loaded_dated.predict(dated.iloc[:8]), dated_model.predict(dated.iloc[:8]))
     compact = pd.DataFrame({"compactDate":[20240113,20240229,20241231,20250816]*20,
         "dayDate":["13/01/2024","29/02/2024","31/12/2024","16/08/2025"]*20, "signal":np.arange(80)})
@@ -414,17 +426,17 @@ def test_multiclass_prediction_oob_and_analysis_story(tmp_path):
     restored.predict_file(tmp_path/"classes.csv", tmp_path/"class-probabilities.csv", batch_size=9, proba=True)
     assert np.allclose(pd.read_csv(tmp_path/"class-probabilities.csv"), probabilities[:25], atol=1e-6)
     assert np.isclose(model.feature_importances_.sum(), 1)
-    assert model.feature_importance(X, y, n_repeats=1, n_samples=300).values[:4].max() > 0
+    assert model.permutation_importance(X, y, n_repeats=1, n_samples=300).values[:4].max() > 0
     for bad_X,bad_y in ((X, y), (X[class_id < 2], class_id[class_id < 2])):
         with pytest.raises(ValueError, match="binary or multi-label"):
-            model.feature_importance(bad_X, bad_y, n_repeats=1, n_samples=100, metric="average_precision")
+            model.permutation_importance(bad_X, bad_y, n_repeats=1, n_samples=100, metric="average_precision")
     bin_str = np.where(class_id[:60] == 0, "a", "b")
     with pytest.raises(ValueError, match="binary or multi-label"):
-        FastForestClassifier(n_trees=4, seed=42).fit(X[:60], bin_str).feature_importance(X[:60], bin_str, n_repeats=1, metric="average_precision")
+        FastForestClassifier(n_trees=4, seed=42).fit(X[:60], bin_str).permutation_importance(X[:60], bin_str, n_repeats=1, metric="average_precision")
     assert model.drop_column_importance(X, y, features=["x0"]).values[0] > 0
     mc_pdp = model.partial_dependence(X, "x0", target="canopy", grid_points=6, n_samples=80)
     assert mc_pdp.average.shape == (6,) and mc_pdp.average[-1] > mc_pdp.average[0] and np.all((mc_pdp.average >= 0) & (mc_pdp.average <= 1))
-    assert model.feature_importance(X, y, n_repeats=1, n_samples=200, metric="average_precision", target="canopy").values[:2].max() > 0
+    assert model.permutation_importance(X, y, n_repeats=1, n_samples=200, metric="average_precision", target="canopy").values[:2].max() > 0
     with pytest.raises(ValueError, match="target is required"): model.partial_dependence(X, "x0", grid_points=4, n_samples=40)
     again = FastForestClassifier(n_trees=32, min_node_size=6, max_node_samples=120, seed=42, oob=True, max_features=.75).fit(X, y)
     assert np.array_equal(probabilities, again.predict_proba(X))
@@ -537,13 +549,13 @@ def test_multilabel_classification_and_bundle_safety_story(tmp_path):
     only_b = FastForestClassifier(n_trees=16, seed=42, label_weights=dict(primary=0., aux_a=10., aux_b=0., rare=0., const_zero=0.)).fit(X, Y)
     assert weighted.predict_proba(X[:5]).shape == (5, 5)
     assert only_b.feature_importances_[1] > .8 and weighted.feature_importances_[0] > only_b.feature_importances_[0]
-    assert model.feature_importance(X, Y, n_repeats=1, n_samples=200).values.shape == (4,)
-    assert model.feature_importance(X, Y, n_repeats=1, n_samples=200, target="aux_a").sorted().names[0] == "b"
+    assert model.permutation_importance(X, Y, n_repeats=1, n_samples=200).values.shape == (4,)
+    assert model.permutation_importance(X, Y, n_repeats=1, n_samples=200, target="aux_a").sorted().names[0] == "b"
     drop_primary = model.drop_column_importance(X, Y, features=["a", "b"], target="primary")
     assert drop_primary.values[0] > drop_primary.values[1]
     reordered_Y = Y[["aux_a", "primary", "aux_b", "rare", "const_zero"]]
     for bad_Y in (reordered_Y, pa.Table.from_pandas(reordered_Y, preserve_index=False)):
-        with pytest.raises(ValueError, match="target columns must match training labels"): model.feature_importance(X, bad_Y, n_repeats=1, n_samples=50)
+        with pytest.raises(ValueError, match="target columns must match training labels"): model.permutation_importance(X, bad_Y, n_repeats=1, n_samples=50)
         with pytest.raises(ValueError, match="target columns must match training labels"): model.drop_column_importance(X, bad_Y, features=["a"])
     # Named outputs in multi-label partial dependence (1D + 2D) and label-free prediction importance.
     ml_pdp = model.partial_dependence(X, "a", target="primary", grid_points=6, n_samples=100)
@@ -552,15 +564,14 @@ def test_multilabel_classification_and_bundle_safety_story(tmp_path):
     assert ml_surf.average.shape == (4, 4) and ml_surf.individual is None and ml_surf.average[-1,-1] > ml_surf.average[0,0]
     with pytest.raises(ValueError, match="target is required"): model.partial_dependence(X, "a", grid_points=4, n_samples=40)
     with pytest.raises(ValueError, match="unknown target"): model.partial_dependence(X, "a", target="nope", grid_points=4, n_samples=40)
-    pred_imp = model.feature_importance(X, method="prediction", n_repeats=2, n_samples=200)
+    pred_imp = model.prediction_importance(X, n_repeats=2, n_samples=200)
     assert pred_imp.values.shape == (4, 5) and pred_imp.targets == tuple(Y.columns) and np.isnan(pred_imp.baseline)
     assert pred_imp["primary"].sorted().names[0] == "a" and pred_imp["aux_a"].sorted().names[0] == "b"
     assert pred_imp.sorted(target="rare").names[0] == "c" and np.allclose(pred_imp["const_zero"].values, 0)
-    assert model.feature_importance(X, method="prediction", n_repeats=2, n_samples=200, target="aux_a").values.shape == (4,)
-    grp_pred = model.feature_importance(X, method="prediction", features=dict(ab=["a", "b"], c="c"), n_repeats=2, n_samples=200)
+    assert model.prediction_importance(X, n_repeats=2, n_samples=200, target="aux_a").values.shape == (4,)
+    grp_pred = model.prediction_importance(X, features=dict(ab=["a", "b"], c="c"), n_repeats=2, n_samples=200)
     assert grp_pred.names == ("ab", "c") and grp_pred["aux_b"].values[0] > grp_pred["aux_b"].values[1]
     with pytest.raises(ValueError, match="select a target"): pred_imp.sorted()
-    with pytest.raises(ValueError, match="does not take y"): model.feature_importance(X, Y, method="prediction")
     weighted.save(tmp_path/"weighted.ffm") # dict label_weights does not break portable .ffm metadata
     assert np.array_equal(load(tmp_path/"weighted.ffm").predict_proba(X[:10]), weighted.predict_proba(X[:10]))
 
