@@ -1,6 +1,6 @@
 use arrow_array::RecordBatch;
 use arrow_pyarrow::PyArrowType;
-use ndarray::{Array2, ArrayView2};
+use ndarray::Array2;
 
 use numpy::{IntoPyArray, PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2};
 use pyo3::exceptions::{PyTypeError, PyValueError};
@@ -11,27 +11,6 @@ use fastforest::{
     ClassifierForest, Config, EncodedData, Encoder, EncoderOptions, Encoding, FileFitOptions, FitOptions, Forest, ForestError, MaxFeatures, ModelRef,
     MultiLabelSplit, SavedModel, SavedValue, StatTarget, Task, plan_fit,
 };
-const PREDICTION_BLOCK_BYTES: usize = 64 << 20;
-
-fn prediction_block_rows(rows: usize, features: usize, outputs: usize) -> usize {
-    let bytes_per_row = 4 * (features + outputs).max(1);
-    (PREDICTION_BLOCK_BYTES / bytes_per_row).max(1_024).min(rows.max(1))
-}
-
-fn predict_encoded<T>(
-    encoder: &Encoder, batch: &RecordBatch, outputs: usize, predict: impl Fn(ArrayView2<'_, f32>) -> Result<Vec<T>, ForestError>
-) -> Result<Vec<T>, ForestError> {
-    let rows = batch.num_rows();
-    if rows == 0 { return Err(ForestError::new("X must contain at least one row")); }
-    let block_rows = prediction_block_rows(rows, encoder.n_features(), outputs);
-    let mut result = Vec::with_capacity(rows * outputs);
-    for start in (0..rows).step_by(block_rows) {
-        let n_rows = block_rows.min(rows - start);
-        let block = encoder.transform_arrow(&batch.slice(start, n_rows))?;
-        result.extend(predict(block.view())?);
-    }
-    Ok(result)
-}
 
 struct PySaved(SavedValue);
 
@@ -129,22 +108,24 @@ fn parse_max_features(obj: &Bound<'_, PyAny>, default: MaxFeatures) -> PyResult<
     val.map(|v| v as f32).filter(|v| v.is_finite() && *v > 0.0 && *v <= 1.0).map(MaxFeatures::Fraction).ok_or_else(err)
 }
 
-#[derive(FromPyObject)]
-#[pyo3(from_item_all)]
-struct PyEncoderOptions {
-    target_statistics: bool, min_rows_per_level: usize, min_stat_agreement: f32, stat_components: usize, frequency: bool, natural_sort: bool
-}
-
 #[pyclass(name = "EncodedData", frozen)]
 struct PyEncodedData { inner: EncodedData }
 
 #[pymethods]
-impl PyEncodedData {
-    #[getter]
-    fn n_columns(&self) -> usize { self.inner.n_columns() }
+impl PyEncodedData { fn counts(&self) -> (usize, usize) { (self.inner.n_columns(), self.inner.n_projected()) } }
 
-    #[getter]
-    fn n_projected(&self) -> usize { self.inner.n_projected() }
+#[derive(FromPyObject)]
+#[pyo3(from_item_all)]
+struct PyFitOptions {
+    markers: Vec<PySaved>, allow_new_missing: bool, date_columns: Option<Vec<(usize, String)>>, order_column: Option<usize>,
+    agreement_sample_rows: Option<usize>, seed: Option<u64>, target_statistics: bool, min_rows_per_level: usize, min_stat_agreement: f32,
+    stat_components: usize, frequency: bool, natural_sort: bool
+}
+
+#[derive(FromPyObject)]
+enum PyStatTarget<'py> {
+    Regression(PyReadonlyArray1<'py, f32>), Classes(PyReadonlyArray1<'py, u32>, usize),
+    MultiLabel(PyReadonlyArray2<'py, u8>, Option<PyReadonlyArray1<'py, f32>>)
 }
 
 #[derive(FromPyObject)]
@@ -177,30 +158,27 @@ struct PyEncoder { inner: Encoder }
 #[pymethods]
 impl PyEncoder {
     #[staticmethod]
-    #[pyo3(signature = (batch, markers, allow_new_missing, date_columns, seed, y=None, y_class=None, y_multilabel=None, *, stats=None, order_column=None, agreement_sample_rows=None))]
-    #[allow(clippy::too_many_arguments)]
-    fn fit(
-        py: Python<'_>, batch: PyArrowType<RecordBatch>, markers: Vec<PySaved>, allow_new_missing: bool, date_columns: Option<Vec<(usize, String)>>,
-        seed: Option<u64>, y: Option<PyReadonlyArray1<'_, f32>>, y_class: Option<(PyReadonlyArray1<'_, u32>, usize)>,
-        y_multilabel: Option<(PyReadonlyArray2<'_, u8>, Option<PyReadonlyArray1<'_, f32>>)>, stats: Option<PyEncoderOptions>, order_column: Option<usize>,
-        agreement_sample_rows: Option<usize>) -> PyResult<(Self, PyEncodedData)> {
-        let markers = unwrap_saved(markers);
-        let y_slice = y.as_ref().map(PyReadonlyArray1::as_slice).transpose()?;
-        let y_class_slice = y_class.as_ref().map(|(y, k)| y.as_slice().map(|s| (s, *k))).transpose()?;
-        let y_ml_view = y_multilabel.as_ref().map(|(y, _)| y.as_array());
-        let y_ml_std = y_ml_view.as_ref().map(|a| a.as_standard_layout());
-        let y_ml_weights = y_multilabel.as_ref().and_then(|(_, w)| w.as_ref()).map(PyReadonlyArray1::as_slice).transpose()?;
-        let target = match (y_slice, y_class_slice, &y_ml_std) {
-            (Some(y), _, _) => Some(StatTarget::Regression(y)), (None, Some((codes, k)), _) => Some(StatTarget::Classes { codes, k }),
-            (None, None, Some(arr)) => Some(StatTarget::MultiLabel { labels: arr.as_slice().unwrap(), m: arr.ncols(), weights: y_ml_weights }),
-            (None, None, None) => None
+    #[pyo3(signature = (batch, options, target=None))]
+    fn fit(py: Python<'_>, batch: PyArrowType<RecordBatch>, options: PyFitOptions, target: Option<PyStatTarget<'_>>) -> PyResult<(Self, PyEncodedData)> {
+        let markers = unwrap_saved(options.markers);
+        let (ml_view, ml_std);
+        let stat_target = match &target {
+            None => None,
+            Some(PyStatTarget::Regression(y)) => Some(StatTarget::Regression(y.as_slice()?)),
+            Some(PyStatTarget::Classes(y, k)) => Some(StatTarget::Classes { codes: y.as_slice()?, k: *k }),
+            Some(PyStatTarget::MultiLabel(y, weights)) => {
+                ml_view = y.as_array();
+                ml_std = ml_view.as_standard_layout();
+                let weights = weights.as_ref().map(PyReadonlyArray1::as_slice).transpose()?;
+                Some(StatTarget::MultiLabel { labels: ml_std.as_slice().unwrap(), m: ml_std.ncols(), weights })
+            }
         };
-        let stats = stats.map_or_else(EncoderOptions::default, |s| EncoderOptions { target_statistics: s.target_statistics,
-            min_rows_per_level: s.min_rows_per_level, min_stat_agreement: s.min_stat_agreement, stat_components: s.stat_components, frequency: s.frequency,
-            natural_sort: s.natural_sort });
-        let options =
-            FitOptions { markers: Some(&markers), allow_new_missing, date_columns: date_columns.as_deref(), order_column, agreement_sample_rows, seed, stats };
-        let (inner, encoded) = py.detach(|| Encoder::fit_arrow(&batch.0, target, &options)).map_err(value_error)?;
+        let stats = EncoderOptions { target_statistics: options.target_statistics, min_rows_per_level: options.min_rows_per_level,
+            min_stat_agreement: options.min_stat_agreement, stat_components: options.stat_components, frequency: options.frequency,
+            natural_sort: options.natural_sort };
+        let fit_options = FitOptions { markers: Some(&markers), allow_new_missing: options.allow_new_missing, date_columns: options.date_columns.as_deref(),
+            order_column: options.order_column, agreement_sample_rows: options.agreement_sample_rows, seed: options.seed, stats };
+        let (inner, encoded) = py.detach(|| Encoder::fit_arrow(&batch.0, stat_target, &fit_options)).map_err(value_error)?;
         Ok((Self { inner }, PyEncodedData { inner: encoded }))
     }
 
@@ -318,45 +296,31 @@ impl PyForest {
 
     fn predict_encoded<'py>(&self, py: Python<'py>, encoder: &PyEncoder, batch: PyArrowType<RecordBatch>) -> PyResult<Bound<'py, PyAny>> {
         Ok(match &self.inner {
-            NativeForest::Regression(f) => {
-                py.detach(|| predict_encoded(&encoder.inner, &batch.0, 1, |block| f.predict(block))).map_err(value_error)?.into_pyarray(py).into_any()
-            }
-            NativeForest::Classification(f) => {
-                py.detach(|| predict_encoded(&encoder.inner, &batch.0, 1, |block| f.predict(block))).map_err(value_error)?.into_pyarray(py).into_any()
-            }
+            NativeForest::Regression(f) => py.detach(|| f.predict_arrow(&encoder.inner, &batch.0)).map_err(value_error)?.into_pyarray(py).into_any(),
+            NativeForest::Classification(f) => py.detach(|| f.predict_arrow(&encoder.inner, &batch.0)).map_err(value_error)?.into_pyarray(py).into_any(),
         })
     }
 
-    fn predict_trees<'py>(&self, py: Python<'py>, x: PyReadonlyArray2<'_, f32>) -> PyResult<Bound<'py, PyArray2<f32>>> {
+    fn predict_trees<'py>(&self, py: Python<'py>, encoder: &PyEncoder, batch: PyArrowType<RecordBatch>) -> PyResult<Bound<'py, PyArray2<f32>>> {
         let forest = self.regression()?;
-        let x = x.as_array();
-        let predictions = py.detach(|| forest.predict_trees(x)).map_err(value_error)?;
-        let predictions = Array2::from_shape_vec((x.nrows(), forest.n_trees()), predictions).expect("prediction matrix has the wrong size");
-        Ok(predictions.into_pyarray(py))
+        Ok(py.detach(|| forest.predict_trees_arrow(&encoder.inner, &batch.0)).map_err(value_error)?.into_pyarray(py))
     }
 
-    fn explain<'py>(&self, py: Python<'py>, x: PyReadonlyArray2<'_, f32>) -> PyResult<PyExplanation<'py>> {
+    fn explain<'py>(&self, py: Python<'py>, encoder: &PyEncoder, batch: PyArrowType<RecordBatch>) -> PyResult<PyExplanation<'py>> {
         let forest = self.regression()?;
-        let x = x.as_array();
-        let (predictions, bias, contributions) = py.detach(|| forest.explain(x)).map_err(value_error)?;
-        let contributions = Array2::from_shape_vec((x.nrows(), forest.n_features()), contributions).expect("contribution matrix has the wrong size");
+        let (predictions, bias, contributions) = py.detach(|| forest.explain_arrow(&encoder.inner, &batch.0)).map_err(value_error)?;
         Ok((predictions.into_pyarray(py), bias, contributions.into_pyarray(py)))
     }
 
     fn predict_proba<'py>(&self, py: Python<'py>, x: PyReadonlyArray2<'_, f32>) -> PyResult<Bound<'py, PyArray2<f32>>> {
         let forest = self.classifier()?;
         let x = x.as_array();
-        let probabilities = py.detach(|| forest.predict_proba(x)).map_err(value_error)?;
-        let probabilities = Array2::from_shape_vec((x.nrows(), forest.n_classes()), probabilities).expect("probability matrix has the wrong size");
-        Ok(probabilities.into_pyarray(py))
+        Ok(py.detach(|| forest.predict_proba(x)).map_err(value_error)?.into_pyarray(py))
     }
 
     fn predict_proba_encoded<'py>(&self, py: Python<'py>, encoder: &PyEncoder, batch: PyArrowType<RecordBatch>) -> PyResult<Bound<'py, PyArray2<f32>>> {
         let forest = self.classifier()?;
-        let classes = forest.n_classes();
-        let probabilities = py.detach(|| predict_encoded(&encoder.inner, &batch.0, classes, |block| forest.predict_proba(block))).map_err(value_error)?;
-        let probabilities = Array2::from_shape_vec((probabilities.len() / classes, classes), probabilities).expect("probability matrix has the wrong size");
-        Ok(probabilities.into_pyarray(py))
+        Ok(py.detach(|| forest.predict_proba_arrow(&encoder.inner, &batch.0)).map_err(value_error)?.into_pyarray(py))
     }
 
     #[pyo3(signature = (path, encoder, parameters, classes=Vec::new()))]

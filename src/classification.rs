@@ -1,16 +1,17 @@
-use ndarray::{ArrayView1, ArrayView2};
+use arrow_array::RecordBatch;
+use ndarray::{Array2, ArrayView1, ArrayView2};
 use rand::rngs::StdRng;
 use rayon::prelude::*;
 use std::slice::from_ref;
 
 use crate::class_split::{ClassTally, MultiLabelTally, ProjectionTally};
-use crate::ensemble::{FittedTrees, Oob, OutputLayout, TrainingTree, combined_importance, fit_trees};
+use crate::ensemble::{FittedTrees, Oob, OutputLayout, TrainingTree, fit_trees};
 use crate::forest::validate_prediction_data;
-use crate::prediction::{PredictionTree, add_block, predict_outputs, row_block_size, trees_per_batch};
+use crate::prediction::{PredictionTree, append_matrix, arrow_blocks, row_block_size};
 use crate::projection::EncodedData;
 use crate::split::{SplitFinder, Tally};
 use crate::tree::{TreeNode, grow_tree, native_leaf, native_nodes, structure, training_leaf};
-use crate::{Config, ForestError, MultiLabelSplit};
+use crate::{Config, Encoder, ForestError, MultiLabelSplit};
 
 pub(crate) fn validate_label_weights(weights: &[f32], n_labels: usize) -> Result<(), ForestError> {
     if weights.len() != n_labels { return Err(ForestError::new(format!("expected {n_labels} label weights, got {}", weights.len()))); }
@@ -63,15 +64,9 @@ fn grow_class_tree<T: Tally>(
 }
 
 #[derive(Clone, Debug)]
-pub struct ClassifierForest { trees: Vec<ClassTree>, n_features: usize, n_classes: usize, multilabel: bool, feature_importances: Vec<f32>, oob: Option<Oob> }
+pub struct ClassifierForest { pub(crate) fitted: FittedTrees<ClassTree>, pub(crate) n_classes: usize, pub(crate) multilabel: bool }
 
 impl ClassifierForest {
-    pub(crate) fn trees(&self) -> &[ClassTree] { &self.trees }
-
-    pub(crate) fn from_loaded(trees: Vec<ClassTree>, n_features: usize, n_classes: usize, multilabel: bool, feature_importances: Vec<f32>) -> Self {
-        Self { trees, n_features, n_classes, multilabel, feature_importances, oob: None }
-    }
-
     fn class_index(probabilities: &[f32]) -> u32 {
         probabilities.iter().enumerate().reduce(|best, item| if item.1 > best.1 { item } else { best }).unwrap().0 as u32
     }
@@ -94,8 +89,7 @@ impl ClassifierForest {
                     for &row in rows { leaf[y[row as usize] as usize] += 1.0; }
                 })
             })?;
-        Ok(fits.into_iter().map(|FittedTrees { trees, importances, oob }| Self { trees, n_features: importances.len(), n_classes, multilabel: false,
-                feature_importances: importances, oob }).collect())
+        Ok(fits.into_iter().map(|fitted| Self { fitted, n_classes, multilabel: false }).collect())
     }
 
     /// Fit to encoded training data `x` and binary label matrix `y` of shape `(n_rows, n_labels)` with values 0 or 1.
@@ -134,32 +128,24 @@ impl ClassifierForest {
                 }
             }
         })?;
-        Ok(fits.into_iter().map(|FittedTrees { trees, importances, oob }| Self { trees, n_features: importances.len(), n_classes: n_labels, multilabel: true,
-                feature_importances: importances, oob }).collect())
+        Ok(fits.into_iter().map(|fitted| Self { fitted, n_classes: n_labels, multilabel: true }).collect())
     }
 
     pub fn combined(&self, other: &Self) -> Result<Self, ForestError> {
-        if self.n_features != other.n_features || self.n_classes != other.n_classes || self.multilabel != other.multilabel
-            || self.oob().map(|o| o.indices.as_slice()) != other.oob().map(|o| o.indices.as_slice()) {
-                return Err(ForestError::new("forests have incompatible class, feature, or OOB dimensions"));
-            }
-        let left_trees = self.trees.len();
-        let right_trees = other.trees.len();
-        let mut trees = self.trees.clone();
-        trees.extend(other.trees.iter().cloned());
-        let feature_importances = combined_importance(&self.feature_importances, &other.feature_importances, left_trees, right_trees);
-        let oob = self.oob.as_ref().zip(other.oob.as_ref()).map(|(left, right)| left.combined(right));
-        Ok(Self { trees, n_features: self.n_features, n_classes: self.n_classes, multilabel: self.multilabel, feature_importances, oob })
+        if self.n_classes != other.n_classes || self.multilabel != other.multilabel {
+            return Err(ForestError::new("forests have incompatible class dimensions"));
+        }
+        Ok(Self { fitted: self.fitted.combined(&other.fitted)?, n_classes: self.n_classes, multilabel: self.multilabel })
     }
 
-    pub fn predict_proba(&self, x: ArrayView2<'_, f32>) -> Result<Vec<f32>, ForestError> {
-        validate_prediction_data(x, self.n_features)?;
-        Ok(predict_outputs(&self.trees, self.n_features, self.n_classes, x))
+    pub fn predict_proba(&self, x: ArrayView2<'_, f32>) -> Result<Array2<f32>, ForestError> {
+        validate_prediction_data(x, self.n_features())?;
+        Ok(Array2::from_shape_vec((x.nrows(), self.n_classes), self.fitted.predict_outputs(self.n_classes, x)).unwrap())
     }
 
     pub fn predict(&self, x: ArrayView2<'_, f32>) -> Result<Vec<u32>, ForestError> {
         if self.multilabel { return Err(ForestError::new("use predict_multilabel or predict_proba for a multi-label classifier")); }
-        validate_prediction_data(x, self.n_features)?;
+        validate_prediction_data(x, self.n_features())?;
         let mut predictions = vec![0; x.nrows()];
         if x.nrows() == 0 { return Ok(predictions); }
         let x = x.as_standard_layout();
@@ -168,7 +154,7 @@ impl ClassifierForest {
         let trees_per_batch = self.prediction_trees_per_batch();
         predictions.par_chunks_mut(block_rows).enumerate().for_each_init(|| vec![0.0; block_rows * self.n_classes], |probabilities, (block, predictions)| {
             let output = &mut probabilities[..predictions.len() * self.n_classes];
-            add_block(&self.trees, self.n_features, self.n_classes, &data[block * block_rows * self.n_features..], output, trees_per_batch);
+            self.fitted.add_block(self.n_classes, &data[block * block_rows * self.n_features()..], output, trees_per_batch);
             for (prediction, probabilities) in predictions.iter_mut().zip(output.chunks_exact(self.n_classes)) {
                 *prediction = Self::class_index(probabilities);
             }
@@ -176,18 +162,27 @@ impl ClassifierForest {
         Ok(predictions)
     }
 
-    pub fn predict_multilabel(&self, x: ArrayView2<'_, f32>) -> Result<Vec<u8>, ForestError> {
+    pub fn predict_multilabel(&self, x: ArrayView2<'_, f32>) -> Result<Array2<u8>, ForestError> {
         if !self.multilabel { return Err(ForestError::new("predict_multilabel requires a multi-label classifier")); }
-        Ok(self.predict_proba(x)?.into_iter().map(|p| u8::from(p >= 0.5)).collect())
+        Ok(self.predict_proba(x)?.mapv(|p| u8::from(p >= 0.5)))
     }
 
-    pub fn n_features(&self) -> usize { self.n_features }
-    pub fn n_trees(&self) -> usize { self.trees.len() }
+    pub fn predict_arrow(&self, encoder: &Encoder, batch: &RecordBatch) -> Result<Vec<u32>, ForestError> {
+        if self.multilabel { return Err(ForestError::new("use predict_multilabel or predict_proba for a multi-label classifier")); }
+        arrow_blocks(encoder, batch, self.n_features(), 1, |x| self.predict(x), |mut a, b| { a.extend(b); a })
+    }
+
+    pub fn predict_proba_arrow(&self, encoder: &Encoder, batch: &RecordBatch) -> Result<Array2<f32>, ForestError> {
+        arrow_blocks(encoder, batch, self.n_features(), self.n_classes, |x| self.predict_proba(x), append_matrix)
+    }
+
+    pub fn n_features(&self) -> usize { self.fitted.n_features() }
+    pub fn n_trees(&self) -> usize { self.fitted.trees.len() }
     pub fn is_multilabel(&self) -> bool { self.multilabel }
 
-    pub fn tree_structures(&self) -> Vec<(usize, usize, usize)> { self.trees.iter().map(|tree| structure(&tree.nodes)).collect() }
+    pub fn tree_structures(&self) -> Vec<(usize, usize, usize)> { self.fitted.trees.iter().map(|tree| structure(&tree.nodes)).collect() }
     pub fn n_classes(&self) -> usize { self.n_classes }
-    pub fn prediction_trees_per_batch(&self) -> usize { trees_per_batch(&self.trees) }
-    pub fn feature_importances(&self) -> &[f32] { &self.feature_importances }
-    pub fn oob(&self) -> Option<&Oob> { self.oob.as_ref() }
+    pub fn prediction_trees_per_batch(&self) -> usize { self.fitted.trees_per_batch() }
+    pub fn feature_importances(&self) -> &[f32] { &self.fitted.importances }
+    pub fn oob(&self) -> Option<&Oob> { self.fitted.oob.as_ref() }
 }

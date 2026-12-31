@@ -3,10 +3,12 @@ use std::fs::File;
 use std::hash::{Hash, Hasher};
 use std::io::{Read, Write};
 use std::path::Path;
+use std::slice;
 
 use serde::{Deserialize, Serialize};
 
 use crate::classification::ClassTree;
+use crate::ensemble::FittedTrees;
 use crate::forest::Tree;
 use crate::tree::TreeNode;
 use crate::{ClassifierForest, Encoder, Forest, ForestError};
@@ -85,34 +87,43 @@ fn encode_trees<'a, P: Copy + 'a>(trees: impl IntoIterator<Item = &'a [TreeNode<
     SavedTrees { tags, feats, cuts }
 }
 
+struct TreeDecoder<'a, F> { tags: slice::Iter<'a, u8>, feats: slice::Iter<'a, u32>, cuts: slice::Iter<'a, f32>, n_features: usize, on_node: F }
+
+impl<F> TreeDecoder<'_, F> {
+    fn decode_tree<P: Default>(&mut self, work: &mut Vec<usize>) -> Result<Vec<TreeNode<f32, P>>, ForestError> where
+        F: FnMut(bool, u32) -> Result<P, ForestError> {
+        let (mut nodes, mut leaf_idx) = (vec![TreeNode::new()], 0u32);
+        work.push(0);
+        while let Some(idx) = work.pop() {
+            match *self.tags.next().ok_or_else(malformed)? {
+                0 => {
+                    nodes[idx].value = (self.on_node)(true, leaf_idx)?;
+                    leaf_idx += 1;
+                }
+                tag if tag & 1 != 0 && tag <= 7 => {
+                    let (&feat, &cut) = (self.feats.next().ok_or_else(malformed)?, self.cuts.next().ok_or_else(malformed)?);
+                    if feat as usize >= self.n_features { return Err(malformed()); }
+                    if !cut.is_finite() { return Err(ForestError::new("saved forest contains a non-finite value")); }
+                    let left = u32::try_from(nodes.len()).map_err(|_| malformed())?;
+                    nodes[idx] = TreeNode::split(feat as usize, cut, (self.on_node)(false, 0)?, left, tag & 2 != 0, tag & 4 != 0).ok_or_else(malformed)?;
+                    nodes.extend([TreeNode::new(), TreeNode::new()]);
+                    work.extend([left as usize + 1, left as usize]);
+                }
+                _ => return Err(malformed()),
+            }
+        }
+        Ok(nodes)
+    }
+}
+
 fn decode_trees<P: Default>(
-    saved: SavedTrees, n_trees: usize, n_features: usize, mut on_node: impl FnMut(bool, u32) -> Result<P, ForestError>
+    saved: SavedTrees, n_trees: usize, n_features: usize, on_node: impl FnMut(bool, u32) -> Result<P, ForestError>
 ) -> Result<Vec<Vec<TreeNode<f32, P>>>, ForestError> {
     if n_trees == 0 { return Err(ForestError::new("saved forest contains no trees")); }
-    let (mut tags, mut feats, mut cuts) = (saved.tags.into_iter(), saved.feats.into_iter(), saved.cuts.into_iter());
-    let (mut trees, mut work) = (Vec::with_capacity(n_trees.min(tags.len())), Vec::new());
-    for _ in 0..n_trees {
-        let (mut nodes, mut leaf_idx) = (vec![TreeNode::new()], 0u32);
-        work.push(0usize);
-        while let Some(idx) = work.pop() {
-            let tag = tags.next().ok_or_else(malformed)?;
-            if tag == 0 {
-                nodes[idx].value = on_node(true, leaf_idx)?;
-                leaf_idx += 1;
-            } else if tag & 1 != 0 && tag <= 7 {
-                let feat = feats.next().ok_or_else(malformed)? as usize;
-                let cut_val = cuts.next().ok_or_else(malformed)?;
-                if feat >= n_features { return Err(malformed()); }
-                if !cut_val.is_finite() { return Err(ForestError::new("saved forest contains a non-finite value")); }
-                let left = u32::try_from(nodes.len()).map_err(|_| malformed())?;
-                nodes[idx] = TreeNode::split(feat, cut_val, on_node(false, 0)?, left, tag & 2 != 0, tag & 4 != 0).ok_or_else(malformed)?;
-                nodes.extend([TreeNode::new(), TreeNode::new()]);
-                work.extend([left as usize + 1, left as usize]);
-            } else { return Err(malformed()); }
-        }
-        trees.push(nodes);
-    }
-    if tags.next().is_some() || feats.next().is_some() || cuts.next().is_some() { return Err(malformed()); }
+    let mut dec = TreeDecoder { tags: saved.tags.iter(), feats: saved.feats.iter(), cuts: saved.cuts.iter(), n_features, on_node };
+    let (mut trees, mut work) = (Vec::with_capacity(n_trees.min(saved.tags.len())), Vec::new());
+    for _ in 0..n_trees { trees.push(dec.decode_tree(&mut work)?); }
+    if dec.tags.next().is_some() || dec.feats.next().is_some() || dec.cuts.next().is_some() { return Err(malformed()); }
     Ok(trees)
 }
 
@@ -145,11 +156,11 @@ impl<'a> ModelRef<'a> {
         let (n_trees, feature_importances, trees, payload) = match self {
             Self::Regression { forest, .. } => {
                 let mut values = Vec::new();
-                let trees = encode_trees(forest.trees().iter().map(|t| t.nodes.as_slice()), |_, n| values.push(n.value));
+                let trees = encode_trees(forest.fitted.trees.iter().map(|t| t.nodes.as_slice()), |_, n| values.push(n.value));
                 (forest.n_trees(), forest.feature_importances(), trees, SavedPayload::Regression { values })
             }
             Self::Classification { forest, classes, .. } => {
-                let (src, n_classes) = (forest.trees(), forest.n_classes());
+                let (src, n_classes) = (&forest.fitted.trees, forest.n_classes());
                 let (mut gaps, mut values, mut gap) = (Vec::new(), Vec::new(), 0u64);
                 let trees = encode_trees(src.iter().map(|t| t.nodes.as_slice()), |ti, n| {
                     if !n.is_leaf() { return; }
@@ -238,7 +249,7 @@ impl SavedModel {
                     Ok(val)
                 })?;
                 if vals.next().is_some() { return Err(malformed()); }
-                let forest = Forest::from_loaded(trees.into_iter().map(|nodes| Tree { nodes }).collect(), n_features, file.feature_importances);
+                let forest = Forest { fitted: FittedTrees::new(trees.into_iter().map(|nodes| Tree { nodes }), file.feature_importances, None) };
                 Ok(Self::Regression { encoder: file.encoder, forest, parameters: file.parameters })
             }
             SavedPayload::Classification { multilabel, classes, gaps, values } => {
@@ -263,7 +274,7 @@ impl SavedModel {
                     trees[t].probabilities[off] = val;
                     off += 1;
                 }
-                let forest = ClassifierForest::from_loaded(trees, n_features, n_classes, multilabel, file.feature_importances);
+                let forest = ClassifierForest { fitted: FittedTrees::new(trees, file.feature_importances, None), n_classes, multilabel };
                 Ok(Self::Classification { encoder: file.encoder, forest, parameters: file.parameters, classes })
             }
         }

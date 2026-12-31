@@ -4,7 +4,7 @@ import numpy as np
 
 from .core import FastForest,FastForestClassifier,_TrainingPool,_estimated_sample_scale,_sample_indices,_REG_DEFAULTS,_CLASS_DEFAULTS
 from .preprocessing import _take_xy
-from .tools import _trial,_oob_loss,validate
+from .tools import _oob_loss,validate
 
 __all__ = ["AutoForest", "AutoForestClassifier"]
 
@@ -79,16 +79,16 @@ class _Auto:
         params = super().get_params()
         configs = [("defaults", params)]
         if not row_sizing: params = params | {"target_statistics":False}
-        probes = [(name,value) for name,values in levels.items() for value in values]
-        configs.extend(_trial(params, *probe) for probe in probes)
+        configs.extend((axis, params | {axis:value}) for axis,values in levels.items() for value in values)
         tracking = np.sort(_sample_indices(len(X), tracking_rows, self.seed_, 5))
         rest = np.delete(np.arange(len(X)), tracking)
         report = validate(self, *_take_xy(X, y, rest), *_take_xy(X, y, tracking),
             configs, seed=self.seed_, trees=8, allow_unseen_classes=True, score_train=False)
         baseline = report.results[0].validation_loss
         losses = {name:{} for name in levels}
-        for (name,value),result in zip(probes, report.results[1:]):
-            losses[name][value] = result.validation_loss
+        for result in report.results[1:]:
+            axis = result.label
+            losses[axis][result.params[axis]] = result.validation_loss
         stats_losses = losses.pop("target_statistics")
         if stats_candidate:
             off_loss = stats_losses[False]

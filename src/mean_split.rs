@@ -46,14 +46,15 @@ impl Tally for MeanTally<'_> {
 
     fn bin_width(&self) -> usize { 1 }
 
-    fn pure(&self, rows: &[u32]) -> bool {
-        let first = self.y[rows[0] as usize];
-        rows[1..].iter().all(|&row| (self.y[row as usize] - first).abs() <= 1.0e-8 + 1.0e-5 * first.abs())
-    }
-
     fn begin(&mut self, rows: &[u32], _full_node: bool, _rng: &mut StdRng) -> f32 {
-        let mut total = Sums::default();
-        for (pos, &row) in rows.iter().enumerate() { self.add_row(&mut total, row as usize, pos); }
+        let (first, mut total, mut pure) = (self.y[rows[0] as usize], Sums::default(), true);
+        let tol = 1.0e-8 + 1.0e-5 * first.abs();
+        for &row in rows {
+            let target = self.y[row as usize];
+            pure &= (target - first).abs() <= tol;
+            total.add(target, target * target, 1);
+        }
+        if pure { return 0.0; }
         self.total = total;
         self.mean = total.target / total.count as f32;
         self.loss(total)

@@ -346,7 +346,7 @@ def permutation_importance(model, X, y, features=None, n_repeats=5, n_samples=50
     baseline,drops = _permutation_drops(model, X, y, groups, _metric(metric), n_repeats, seed, predict=lambda Z: pred(model, Z))
     return Importance(labels, drops.mean(axis=1), drops.std(axis=1), float(baseline), "permutation")
 
-def prediction_importance(model, X, features=None, n_repeats=5, n_samples=5000, seed=42, feature_names=None, target=None):
+def prediction_importance(model, X, *, features=None, n_repeats=5, n_samples=5000, seed=42, feature_names=None, target=None):
     "Measure label-free importance as mean absolute prediction or probability movement under feature permutation."
     features,_ = _importance_defaults(model, features)
     if n_repeats < 1: raise ValueError("n_repeats must be at least 1")

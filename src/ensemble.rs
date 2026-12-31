@@ -1,6 +1,7 @@
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 use rayon::prelude::*;
+use std::sync::Arc;
 
 use crate::forest::{oob_rows, sample_rows, validate_fits};
 use crate::prediction::row_block_size;
@@ -9,7 +10,7 @@ use crate::{Config, ForestError};
 
 /// A tree that reads training ranks, until its cutoffs become native values.
 pub(crate) trait TrainingTree: Send + Sync + Sized {
-    type Native: Send;
+    type Native: Send + Sync;
     fn add_prediction(&self, x: &EncodedData, row: usize, output: &mut [f32]);
     fn into_native(self, x: &EncodedData) -> Self::Native;
 }
@@ -20,13 +21,10 @@ pub struct Oob { pub values: Vec<f32>, pub counts: Vec<u32>, pub indices: Vec<us
 
 impl Oob {
     /// Pool two forests' predictions for the same rows.
-    pub(crate) fn combined(&self, other: &Self) -> Self {
+    fn combined(&self, other: &Self) -> Self {
         let counts: Vec<_> = self.counts.iter().zip(&other.counts).map(|(a, b)| a + b).collect();
         let outputs = self.values.len() / counts.len();
-        let share = |oob: &Self, index: usize| {
-            let count = oob.counts[index / outputs];
-            if count == 0 { 0.0 } else { oob.values[index] * count as f32 }
-        };
+        let share = |oob: &Self, index: usize| { let count = oob.counts[index / outputs]; if count == 0 { 0.0 } else { oob.values[index] * count as f32 } };
         let values = (0..self.values.len()).map(|index| {
             let count = counts[index / outputs];
             if count == 0 { f32::NAN } else { (share(self, index) + share(other, index)) / count as f32 }
@@ -38,7 +36,27 @@ impl Oob {
 #[derive(Clone, Copy)]
 pub(crate) struct OutputLayout { pub leaf_outputs: usize, pub sample_scale: usize }
 
-pub(crate) struct FittedTrees<T> { pub trees: Vec<T>, pub importances: Vec<f32>, pub oob: Option<Oob> }
+#[derive(Clone, Debug)]
+pub(crate) struct FittedTrees<T> { pub trees: Vec<Arc<T>>, pub importances: Vec<f32>, pub oob: Option<Oob> }
+
+impl<T> FittedTrees<T> {
+    pub fn new(trees: impl IntoIterator<Item = T>, importances: Vec<f32>, oob: Option<Oob>) -> Self {
+        Self { trees: trees.into_iter().map(Arc::new).collect(), importances, oob }
+    }
+
+    pub fn n_features(&self) -> usize { self.importances.len() }
+
+    pub fn combined(&self, other: &Self) -> Result<Self, ForestError> {
+        if self.n_features() != other.n_features() || self.oob.as_ref().map(|o| &o.indices) != other.oob.as_ref().map(|o| &o.indices) {
+            return Err(ForestError::new("forests have incompatible feature or OOB dimensions"));
+        }
+        let (n, m) = (self.trees.len(), other.trees.len());
+        let importances = self.importances.iter().zip(&other.importances).map(|(a, b)| (a * n as f32 + b * m as f32) / (n + m) as f32).collect();
+        let trees = self.trees.iter().chain(&other.trees).cloned().collect();
+        let oob = self.oob.as_ref().zip(other.oob.as_ref()).map(|(left, right)| left.combined(right));
+        Ok(Self { trees, importances, oob })
+    }
+}
 
 /// Fit one ensemble per configuration to encoded training data `x`. `grow` returns a tree and the gain of each feature.
 #[allow(clippy::too_many_arguments)]
@@ -81,11 +99,6 @@ pub(crate) fn fit_trees<T: TrainingTree>(
         for ((_, gains), _) in &grown { for (total, gain) in importances.iter_mut().zip(gains) { *total += gain; } }
         let total = importances.iter().sum::<f32>();
         if total > 0.0 { for value in &mut importances { *value /= total; } }
-        FittedTrees { trees: grown.into_iter().map(|((tree, _), _)| tree.into_native(x)).collect(), importances, oob }
+        FittedTrees::new(grown.into_iter().map(|((tree, _), _)| tree.into_native(x)), importances, oob)
     }).collect())
-}
-
-pub(crate) fn combined_importance(left: &[f32], right: &[f32], left_trees: usize, right_trees: usize) -> Vec<f32> {
-    let total = (left_trees + right_trees) as f32;
-    left.iter().zip(right).map(|(left, right)| (left * left_trees as f32 + right * right_trees as f32) / total).collect()
 }

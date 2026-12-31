@@ -22,6 +22,7 @@ from sklearn.ensemble import HistGradientBoostingClassifier,HistGradientBoosting
 from sklearn.metrics import f1_score,log_loss,mean_squared_error,r2_score
 from sklearn.pipeline import make_pipeline
 
+from fastcore.basics import store_attr
 from fastcore.script import is_cli
 from .analysis import _average_precision,_binary_ap
 from .preprocessing import _take_xy
@@ -235,7 +236,7 @@ def _forest_stats(model, task):
         stats["feature_names"] = tuple(map(str, model.feature_names_in_))
         stats["encoded_feature_names"] = tuple(model._encoder.encoded_names)
         stats.update(n_logical_features=len(model.feature_names_in_), n_encoded_features=len(model._encoder.encoded_names))
-        if counts := model._encoder.encoding_counts: stats["n_physical_features"],stats["n_projected_features"] = counts
+        if counts := model._encoder._encoding_counts: stats["n_physical_features"],stats["n_projected_features"] = counts
         stats["bundles"] = [(column.name,column.members) for column in model.column_info_ if column.members]
         if (counts := getattr(model._model, "split_counts_by_depth", None)) is not None:
             splits,equality = np.asarray(counts, dtype=np.int64).reshape(-1, stats["max_depth"]+1, 2).transpose(2,0,1)
@@ -456,22 +457,35 @@ def _cached_timeout(key, timeout, db_path):
     finally: db.close()
 
 # %% #43a1b5d9
-def _apply_order(dataset, ff_kwargs):
-    ff_kwargs = ff_kwargs or {}
-    if "order" not in ff_kwargs and (column := order_column(dataset)) is not None: return {**ff_kwargs, "order": column}
-    return ff_kwargs
+class _Prepared:
+    def __init__(self, dataset, X, y, missing, task): store_attr()
+
+    def options(self, ff_kwargs):
+        ff_kwargs = ff_kwargs or {}
+        if "order" not in ff_kwargs and (column := order_column(self.dataset)) is not None: return {**ff_kwargs, "order":column}
+        return ff_kwargs
+
+    def split(self, max_rows, seed, *, split_seed=None):
+        labels = self.y if self.task=="classification" else None
+        train,valid,method = split_indices(self.dataset, self.X, labels, seed, max_rows=max_rows, split_seed=split_seed)
+        rows = len(self.X) if max_rows is None else min(len(self.X), max_rows)
+        return _Split(self, seed, method, rows, _take_xy(self.X, self.y, train), _take_xy(self.X, self.y, valid))
+
+class _Split:
+    def __init__(self, data, seed, method, rows, train, valid): store_attr()
+
+    def score(self, model, rf_trees, ff_kwargs):
+        data = self.data
+        result = fit_score(model, data.task, *self.train, *self.valid, data.missing, rf_trees, data.options(ff_kwargs),
+            dataset=data.dataset, seed=self.seed)
+        result["split"] = self.method
+        return result
 
 def _load_prepared(dataset, data_home):
-    dataset,data_home = Dataset(dataset),Path(data_home)
-    _,X,y,missing_values,task = load_data(dataset, data_home)
+    dataset = Dataset(dataset)
+    _,X,y,missing,task = load_data(dataset, Path(data_home))
     if task != "multilabel": y = np.asarray(y, dtype=np.float32 if task == "regression" else None)
-    return dataset,X,y,missing_values,task
-
-def _split_prepared(prepared, max_rows, seed, *, split_seed=None):
-    dataset,X,y,_,task = prepared
-    train,test,split = split_indices(dataset, X, y if task=="classification" else None, seed, max_rows=max_rows, split_seed=split_seed)
-    rows = len(X) if max_rows is None else min(len(X), max_rows)
-    return (*_take_xy(X, y, train), *_take_xy(X, y, test), split, rows, X.shape[1])
+    return _Prepared(dataset, X, y, missing, task)
 
 # %% #bfe9a899
 def fit_dataset(
@@ -484,17 +498,8 @@ def fit_dataset(
     seed=42, # Random seed for splitting and fitting
 ):
     "Load, canonically split, and score one model/dataset pair."
-    prepared = _load_prepared(dataset, data_home)
-    split = _split_prepared(prepared, max_rows, seed)
-    return _score_split(model, prepared, split, rf_trees, ff_kwargs, seed)
-
-def _score_split(model, prepared, split, rf_trees, ff_kwargs, seed):
-    dataset,_,_,missing_values,task = prepared
-    X_tr,y_tr,X_te,y_te,method,_,_ = split
-    result = fit_score(model, task, X_tr, y_tr, X_te, y_te, missing_values, rf_trees, _apply_order(dataset, ff_kwargs),
-        dataset=dataset, seed=seed)
-    result["split"] = method
-    return result
+    data = _load_prepared(dataset, data_home)
+    return data.split(max_rows, seed).score(model, rf_trees, ff_kwargs)
 
 def _benchmark(dataset, timeout, runs, retry_timeouts, db_path):
     dataset,results,mach,task = Dataset(dataset),FitResults(),_machine(),dataset_task(dataset)
@@ -549,13 +554,13 @@ def benchmark_configs(
     merged = [(label, {**base, **overrides}) for label,overrides in configs.items()]
     collected = FitResults()
     for ds in datasets:
-        if in_process: prepared = _load_prepared(ds, kwargs.get("data_home", ".data"))
+        if in_process: data = _load_prepared(ds, kwargs.get("data_home", ".data"))
         for seed in seed_list:
             if in_process:
-                split = _split_prepared(prepared, kwargs.get("max_rows"), seed)
+                split = data.split(kwargs.get("max_rows"), seed)
                 batch = FitResults()
                 for label,ff_kw in merged:
-                    result = _score_split(model, prepared, split, kwargs.get("rf_trees", 100), ff_kw, seed)
+                    result = split.score(model, kwargs.get("rf_trees", 100), ff_kw)
                     result.model = label
                     batch.append(result)
             else:
@@ -596,15 +601,14 @@ def benchmark_datasets(
 
 # %% #dd2c7a0e
 def _sweep_worker(dataset, levels, screen_trees, seed, max_rows, data_home):
-    prepared = _load_prepared(dataset, data_home)
-    dataset,_,_,missing,task = prepared
-    X_train,y_train,X_valid,y_valid,split,rows,features = _split_prepared(prepared, max_rows, seed, split_seed=42)
+    data = _load_prepared(dataset, data_home)
+    split = data.split(max_rows, seed, split_seed=42)
     baseline = {name:values[0] for name,values in (levels or {}).items()}
-    model = _make_forest("FastForest", task, missing, seed, _apply_order(dataset, baseline))
-    suite = forest_suite(model, levels, multilabel=task == "multilabel")
-    yield dict(dataset=dataset, source_group=dataset, rows=rows, features=features, train_rows=len(X_train),
-        validation_rows=len(X_valid), validation_split=split)
-    yield from sweep(model, X_train, y_train, X_valid, y_valid, suite, screen_trees, seed)
+    model = _make_forest("FastForest", data.task, data.missing, seed, data.options(baseline))
+    suite = forest_suite(model, levels, multilabel=data.task == "multilabel")
+    yield dict(dataset=data.dataset, source_group=data.dataset, rows=split.rows, features=data.X.shape[1],
+        train_rows=len(split.train[0]), validation_rows=len(split.valid[0]), validation_split=split.method)
+    yield from sweep(model, *split.train, *split.valid, suite, screen_trees, seed)
 
 def sweep_dataset(
     dataset, # Dataset member or string id
@@ -694,14 +698,13 @@ _IDLE_FRAMES = ("__psynch_cvwait", "kevent", "mach_msg", "semaphore_wait", "swtc
     "workq_kernreturn", "__ulock_wait", "sched_yield", "wait_and_reset")
 
 def _profile_worker(dataset, model, seconds, loops, ff_kwargs, max_rows, data_home, seed):
-    prepared = _load_prepared(dataset, data_home)
-    ds,_,_,missing,task = prepared
-    X_tr,y_tr = _split_prepared(prepared, max_rows, seed)[:2]
-    ff_kw = _apply_order(ds, ff_kwargs)
+    data = _load_prepared(dataset, data_home)
+    X_tr,y_tr = data.split(max_rows, seed).train
+    ff_kw = data.options(ff_kwargs)
     yield None
     start,i = time.monotonic(),0
     while i == 0 or (i < loops if loops else time.monotonic() - start < seconds + 0.5):
-        make_model(model, task, X_tr, missing, seed+i, 100, ff_kw).fit(X_tr, y_tr)
+        make_model(model, data.task, X_tr, data.missing, seed+i, 100, ff_kw).fit(X_tr, y_tr)
         i += 1
     yield None  # The parent checks for completion or a fit error when sampling ends.
 

@@ -9,8 +9,8 @@ use arrow_array::{
 use arrow_ipc::{reader::FileReader, writer::FileWriter};
 use arrow_schema::{Field, Schema};
 use fastforest::{
-    ClassifierForest, Config, CsvSample, CsvViewOptions, Encoder, FileFitOptions, FitOptions, SavedModel, SavedValue, StatTarget, Task, compile_model,
-    convert_csv_to_arrow, fit_file, predict_file, view_csv,
+    ClassifierForest, Config, CsvSample, CsvViewOptions, Encoder, EncoderOptions, FileFitOptions, FitOptions, SavedModel, SavedValue, StatTarget, Task,
+    compile_model, convert_csv_to_arrow, fit_file, predict_file, view_csv,
 };
 use ndarray::Array2;
 
@@ -62,6 +62,11 @@ fn mixed_file_and_model_story() {
         "dataset,fit_seconds\na,1.23\nb,2.35\n"
     );
 
+    let base = options(Task::Regression, "target", 4);
+    for (opts, needle) in [
+        (FileFitOptions { stat_options: EncoderOptions { stat_components: 0, ..EncoderOptions::default() }, ..base.clone() }, "stat_components"),
+        (FileFitOptions { config: Config { max_cuts: Some(0), ..base.config.clone() }, ..base }, "max_cuts"),
+    ] { assert!(fit_file(directory.path().join("missing.csv"), &opts).unwrap_err().to_string().contains(needle)); }
     let unknown = fit_file(&data, &FileFitOptions { order: Some("nope".into()), ..options(Task::Regression, "target", 12) });
     assert!(unknown.unwrap_err().to_string().contains("unknown order column"));
     let regression = fit_file(&data, &FileFitOptions { order: Some("label".into()), ..options(Task::Regression, "target", 12) }).unwrap();
@@ -108,8 +113,12 @@ fn mixed_file_and_model_story() {
     let model = fit_file(&numeric_arrow, &options(Task::Regression, "target", 8)).unwrap();
     let output = directory.path().join("predictions.arrow");
     predict_file(&model, &numeric_arrow, &output, 17, false).unwrap();
-    let reader = FileReader::try_new(File::open(output).unwrap(), None).unwrap();
+    let reader = FileReader::try_new(File::open(&output).unwrap(), None).unwrap();
     assert_eq!(reader.map(|batch| batch.unwrap().num_rows()).sum::<usize>(), 211);
+    let (dup_csv, dup_arrow) = (directory.path().join("dup.csv"), directory.path().join("dup.arrow"));
+    fs::write(&dup_csv, "x0,x0,x1\n1,2,3\n").unwrap();
+    write_arrow(&dup_arrow, ["x0", "x0", "x1"].into_iter().map(|n| (n, Arc::new(Int64Array::from(vec![1])) as ArrayRef)).collect());
+    for path in [&dup_csv, &dup_arrow] { assert!(predict_file(&model, path, &output, 17, false).unwrap_err().to_string().contains("unique")); }
 
     // Typed integer classes sort numerically (2 before 10) and fit_file auto-detects dates unless explicitly overridden.
     let typed_arrow = directory.path().join("typed.arrow");
@@ -248,7 +257,7 @@ fn compact_ffm_roundtrip_and_edge_cases() {
     ]);
     let ((p1, b1, c1), (p2, b2, c2)) =
         (f1.explain(e1.transform_arrow(&batch).unwrap().view()).unwrap(), f2.explain(e2.transform_arrow(&batch).unwrap().view()).unwrap());
-    assert!(b1.to_bits() == b2.to_bits() && eq_bits(&p1, &p2) && eq_bits(&c1, &c2));
+    assert!(b1.to_bits() == b2.to_bits() && eq_bits(&p1, &p2) && eq_bits(c1.as_slice().unwrap(), c2.as_slice().unwrap()));
 
     let const_csv = dir.path().join("const.csv");
     fs::write(&const_csv, "x,y\n1,10\n1,20\n1,30\n1,40\n").unwrap();
@@ -263,7 +272,7 @@ fn compact_ffm_roundtrip_and_edge_cases() {
         let (SavedModel::Classification { encoder: e1, forest: f1, .. }, SavedModel::Classification { encoder: e2, forest: f2, .. }) = (model, &back) else {
             panic!()
         };
-        assert!(eq_bits(&f1.predict_proba(e1.transform_arrow(x).unwrap().view()).unwrap(), &f2.predict_proba(e2.transform_arrow(x).unwrap().view()).unwrap()));
+        assert!(eq_bits(f1.predict_proba_arrow(e1, x).unwrap().as_slice().unwrap(), f2.predict_proba_arrow(e2, x).unwrap().as_slice().unwrap()));
     };
     let cls_arrow = dir.path().join("cls.arrow");
     let cls_batch = write_arrow(

@@ -90,24 +90,24 @@ class _Encoder:
     def __init__(self, missing_values=None, date_columns=None, allow_new_missing=False, seed=None, stats=None, order=None, agreement_sample_rows=None):
         self.missing_values,self.date_columns = missing_values,date_columns
         self.allow_new_missing,self.seed,self.stats,self.order = allow_new_missing,seed,stats,order
-        self.agreement_sample_rows = agreement_sample_rows
-        self.encoding_counts = None
+        self.agreement_sample_rows,self._encoding_counts = agreement_sample_rows,None
 
     def _set_inputs(self, names):
         self.input_names = names
         self.markers = _markers(self.missing_values, names)
 
-    def fit_transform(self, X, *, y=None, y_class=None, y_multilabel=None):
-        from ._core import Encoder as _NativeEncoder
+    def fit_transform(self, X, target=None):
+        from ._core import Encoder as _NativeEncoder,_defaults
         batch,names = _arrow_batch(X)
         self._set_inputs(names)
-        dates = None if self.date_columns is None else _date_columns(self.date_columns, self.input_names)
-        order = _column_index(self.order, self.input_names, "order")
-        agreement_sample_rows = None if self.agreement_sample_rows is None else min(len(X), self.agreement_sample_rows)
-        native,encoded = _NativeEncoder.fit(batch, self.markers, self.allow_new_missing, dates,
-            self.seed, y, y_class, y_multilabel, stats=self.stats, order_column=order, agreement_sample_rows=agreement_sample_rows)
+        options = dict(_defaults(False) if self.stats is None else self.stats)
+        options.update(markers=self.markers, allow_new_missing=self.allow_new_missing,
+            date_columns=None if self.date_columns is None else _date_columns(self.date_columns, names),
+            order_column=_column_index(self.order, names, "order"),
+            agreement_sample_rows=None if self.agreement_sample_rows is None else min(len(X), self.agreement_sample_rows), seed=self.seed)
+        native,encoded = _NativeEncoder.fit(batch, options, target)
         self._set_native(native)
-        self.encoding_counts = encoded.n_columns,encoded.n_projected
+        self._encoding_counts = encoded.counts()
         return encoded
 
     def _set_native(self, native):
@@ -143,19 +143,17 @@ class _Encoder:
         result._set_native(native)
         return result
 
-    def transform(self, X):
-        batch,_ = _arrow_batch(X, self.input_names)
-        return np.asarray(self._native.transform(batch))
+    def _batch(self, X): return _arrow_batch(X, self.input_names)[0]
+
+    def transform(self, X): return np.asarray(self._native.transform(self._batch(X)))
 
     def predict(self, model, X, proba=False):
         "Transform and predict in bounded native row blocks."
-        batch,_ = _arrow_batch(X, self.input_names)
         method = model.predict_proba_encoded if proba else model.predict_encoded
-        return np.asarray(method(self._native, batch))
+        return np.asarray(method(self._native, self._batch(X)))
 
     def display(self, X, columns=None):
-        batch,_ = _arrow_batch(X, self.input_names)
-        return np.asarray(self._native.display(batch, None if columns is None else list(columns)), dtype=object).T
+        return np.asarray(self._native.display(self._batch(X), None if columns is None else list(columns)), dtype=object).T
 
     def aggregate(self, values):
         result = np.zeros(values.shape[:-1]+(len(self.names),), dtype=values.dtype)

@@ -310,6 +310,9 @@ def load_datasets(path):
     "Load the shared dataset catalogue keyed by its stable name."
     rows = _read_csv(path)
     for row in rows:
+        if not row["url"]:
+            from .datasets import amlb
+            row["url"] = f"https://www.openml.org/d/{amlb(row['dataset']).openml_id}"
         for key in ("rows","features","labels"): row[key] = int(row[key]) if row[key] else None
     return {row["dataset"]:row for row in rows}
 

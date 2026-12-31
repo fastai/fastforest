@@ -283,7 +283,7 @@ preds
 ```
 
 ```output
-array([2.952725 , 2.2711973, 1.0992529, 2.8754704, 3.4063995],
+array([2.997059 , 2.250127 , 1.0858006, 2.909391 , 3.413265 ],
       dtype=float32)
 ```
 
@@ -323,7 +323,7 @@ Pass a two-dimensional binary target (`0`/`1` integers or booleans as a NumPy ar
 
 `label_weights` accepts a per-label sequence or a dict keyed by label name or index (omitted labels default to `1.0`). Zero weights keep leaf probabilities calibrated for passive labels without steering splits. `label_weights` affects training only and is omitted from `.ffm` files. Loaded models report `label_weights=None` and produce identical predictions. `class_weight_power` applies only to single-target classification and raises `ValueError` if changed from its default on multi-label targets.
 
-With `oob=True`, `oob_score_` reports macro average precision over non-constant labels. `feature_importance` and `drop_column_importance` also default to `metric="average_precision"`. Pass `target=` to `feature_importance`, `drop_column_importance`, or `partial_dependence` to inspect one label, or pass `method="prediction"` to `feature_importance` for label-free probability movement across all outputs. For rare labels where `0.5` is too high, tune per-label cutoffs from `oob_decision_function_`:
+With `oob=True`, `oob_score_` reports macro average precision over non-constant labels. `permutation_importance` and `drop_column_importance` also default to `metric="average_precision"`. To inspect one label, pass `target=` to either method or to `partial_dependence`. Use `prediction_importance(X)` to measure probability changes across all outputs without labels. For rare labels where `0.5` is too high, tune per-label cutoffs from `oob_decision_function_`:
 
 ```python
 valid = ml.oob_counts_ > 0
@@ -1132,7 +1132,16 @@ For the full tables, install CatBoost and XGBoost (`pip install catboost xgboost
 - `ashrae/`: `train.csv`, `building_metadata.csv`, `weather_train.csv`
 - `sf_police/sf-crime.zip` (keep the archive intact)
 
-For each of the five AMLB datasets, take the dataset ID from its OpenML link in the classification table. Download `metadata.json` and `tables/data.pq` from `https://gitlab.com/data/d/openml/<id>/-/raw/master/dataset/`. Save both files directly in `.data/meta_benchmark/amlb/<name>/` as `metadata.json` and `data.pq`. The directory names are `click_prediction_small`, `shuttle`, `airlines`, `higgs` and `kddcup99`.
+Fetch the five AMLB datasets before running the classification benchmarks. `fetch()` fills gaps in the OpenML metadata and Parquet cache under `.data/meta_benchmark/amlb/`. The benchmarks only read local files:
+
+```python
+from fastforest.datasets import amlb
+
+for name in ("click", "shuttle", "airlines", "higgs", "kddcup99"): amlb(name).fetch()
+X,y = amlb("click").load()
+```
+
+Pass `data_home` to `amlb` to use a different data directory. `load(target="...")` overrides OpenML's default target column.
 
 Run both suites to reproduce the tables:
 
@@ -1262,28 +1271,28 @@ concrete = FastForest(seed=42, oob=True).fit(Xc_train, yc_train)
 Use validation-set permutation importance by default. It measures the drop in model score after shuffling a feature without retraining:
 
 ```python
-importance = concrete.feature_importance(Xc_valid, yc_valid)
+importance = concrete.permutation_importance(Xc_valid, yc_valid)
 importance.plot();
 ```
 
-![](index_files/c0d140ce480e.png)
+![](index_files/778f360e232b.png)
 
 Correlated features can substitute for one another and therefore look individually unimportant. Permute them together to measure their joint importance:
 
 ```python
-importance = model.feature_importance(X_valid, y_valid,
+importance = model.permutation_importance(X_valid, y_valid,
     features={"location": ["latitude", "longitude"]})
 ```
 
-`model.drop_column_importance(X_train, y_train, X_valid, y_valid)` performs the slower complementary analysis: it refits the forest without each feature. It accepts the same `features` groups. `model.split_importance()` returns the nearly free, normalized training-time split-gain measure, but permutation or grouped permutation is preferable because split importance is biased by the available cutoffs and correlated predictors.
+`model.drop_column_importance(X_train, y_train, X_valid, y_valid)` refits the forest without each feature or group. It accepts the same `features` groups but takes longer. `model.split_importance()` returns normalized split gains from training at almost no extra cost. The available cutoffs and correlated predictors can bias split gains, so prefer permutation importance.
 
-On classifiers, `feature_importance` and `drop_column_importance` accept `target=` (a class or label from `classes_`, or a zero-based index for non-numeric names) to score a single output column. For multi-label models, DataFrame and Arrow target column names and order are checked against `classes_` before scoring.
+On classifiers, `permutation_importance` and `drop_column_importance` accept `target=` (a class or label from `classes_`, or a zero-based index for non-numeric names) to score a single output column. For multi-label models, the target column names and order in a DataFrame or Arrow table must match `classes_`.
 
-Pass `method="prediction"` (or call `prediction_importance(model, X)`) for label-free importance without `y`: each feature or feature group is permuted and scored by its mean absolute change in predicted value or class probability across all outputs in one pass. On classifiers, `values` and `std` have shape `(n_groups, n_outputs)` unless `target=` is given; select one output with `imp[target]` or pass `target=` to `sorted()` and `plot()`.
+Without validation labels, use `model.prediction_importance(X)`. It permutes each feature or group and measures the mean absolute change in predicted value or class probability across all outputs in one pass. On classifiers, `values` and `std` have shape `(n_groups, n_outputs)` unless you pass `target=`. Select one output with `imp[target]` or pass `target=` to `sorted()` and `plot()`.
 
 ```python
-ml_perm = ml.feature_importance(X, Y_multi, target=0)
-ml_move = ml.feature_importance(X, method="prediction")
+ml_perm = ml.permutation_importance(X, Y_multi, target=0)
+ml_move = ml.prediction_importance(X)
 ml_move[0].sorted().names[:2]
 ```
 
@@ -1299,21 +1308,21 @@ explanation.row(0)
 ```
 
 ```output
-[('age', 365, 8.81724739074707),
- ('fine_aggregate', 670.0, 6.011025428771973),
- ('water', 228.0, -3.4606237411499023),
- ('blast_furnace_slag', 114.0, 2.198570728302002),
- ('superplasticizer', 0.0, -1.018214464187622),
- ('cement', 266.0, 0.3840467631816864),
- ('coarse_aggregate', 932.0, 0.28139832615852356),
- ('fly_ash', 0.0, 0.07041895389556885)]
+[('age', 365, 9.042807579040527),
+ ('fine_aggregate', 670.0, 6.506850242614746),
+ ('water', 228.0, -2.9605917930603027),
+ ('blast_furnace_slag', 114.0, 2.0488455295562744),
+ ('superplasticizer', 0.0, -1.0815889835357666),
+ ('coarse_aggregate', 932.0, 0.9697086215019226),
+ ('cement', 266.0, -0.5427666902542114),
+ ('fly_ash', 0.0, -0.013201236724853516)]
 ```
 
 ```python
 explanation.plot(0);
 ```
 
-![](index_files/9aa1e5a259ec.png)
+![](index_files/dd34be75a6b0.png)
 
 ```python
 tree_predictions = concrete.predict_trees(Xc_valid)
@@ -1322,7 +1331,7 @@ prediction_std[:5]
 ```
 
 ```output
-array([5.1853623, 9.64372  , 8.760039 , 3.6438859, 5.01135  ],
+array([ 3.6144652, 10.594451 ,  8.52855  ,  4.0676174,  4.369835 ],
       dtype=float32)
 ```
 
@@ -1335,20 +1344,20 @@ age = concrete.partial_dependence(Xc_train, "age")
 age.plot();
 ```
 
-![](index_files/ead748fe8697.png)
+![](index_files/c9d9f071a359.png)
 
 ```python
 age.plot(clusters=5);
 ```
 
-![](index_files/ccfa2650c534.png)
+![](index_files/0da0dffeb2ec.png)
 
 ```python
 interaction = concrete.partial_dependence(Xc_train, ["cement", "water"])
 interaction.plot();
 ```
 
-![](index_files/9264e1e8b474.png)
+![](index_files/41642df56ca1.png)
 
 Partial dependence repeatedly replaces the selected feature values and averages the resulting predictions. ICE retains the individual prediction lines. These plots describe the fitted model rather than a causal intervention, and highly correlated features can produce unrealistic synthetic rows.
 
@@ -1416,14 +1425,14 @@ dependence.predictability
 ```
 
 ```output
-array([ 0.91704249,  0.88416713,  0.93452752,  0.91132116,  0.92933518,
-        0.90558445,  0.92497158, -0.01941597])
+array([ 0.92151737,  0.87865835,  0.9358449 ,  0.90207523,  0.93036425,
+        0.90836215,  0.93424958, -0.00746286])
 ```
 
 ```python
 dependence.plot();
 ```
 
-![](index_files/d1e5af97ebae.png)
+![](index_files/21a367726e6a.png)
 
 `feature_dependence` detects nonlinear redundancy by treating each feature in turn as a target, fitting a small forest from the remaining features, and measuring grouped prediction and permutation dependence.

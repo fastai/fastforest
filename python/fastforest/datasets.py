@@ -19,11 +19,11 @@ def _openml(data_id, as_frame=True):
     return partial(fetch_openml, data_id=data_id, return_X_y=True, as_frame=as_frame)
 
 _amlb = {
-    Dataset.click:("click_prediction_small", "Click Prediction Small"),
-    Dataset.shuttle:("shuttle", "Statlog Shuttle"),
-    Dataset.airlines:("airlines", "Airlines Delay"),
-    Dataset.higgs:("higgs", "HIGGS"),
-    Dataset.kddcup99:("kddcup99", "KDD Cup 1999"),
+    Dataset.click:("click_prediction_small", "Click Prediction Small", 42733),
+    Dataset.shuttle:("shuttle", "Statlog Shuttle", 40685),
+    Dataset.airlines:("airlines", "Airlines Delay", 41672),
+    Dataset.higgs:("higgs", "HIGGS", 42769),
+    Dataset.kddcup99:("kddcup99", "KDD Cup 1999", 42746),
 }
 
 _multilabel = {Dataset.emotions:("emotions", "Emotions"), Dataset.foodtruck:("foodtruck", "Foodtruck"),
@@ -127,16 +127,58 @@ def valid_parquet(path):
     try: pq.read_metadata(path); return True
     except (OSError,ValueError): return False
 
-def _read_amlb(folder, target=None):
-    frame = pd.read_parquet(folder/"data.pq")
-    if not isinstance(target,str) or not target:
-        with open(folder/"metadata.json") as handle: target = json.load(handle)["data_set_description"].get("default_target_attribute")
-    if not target or target not in frame: raise ValueError(f"invalid target {target!r}")
-    return frame.drop(columns=target),frame[target]
+class AmlbDataset:
+    "An OpenML table in the local AMLB cache. Only fetch() accesses the network."
+    def __init__(self, folder, openml_id=None):
+        self.folder,self.openml_id = Path(folder),openml_id
+        self.data = self.folder/"data.pq"
+        self.task = self.folder/"task.json"
+
+    def missing(self):
+        "Mirror files needed to complete the cache, including feature and quality metadata."
+        def absent(name):
+            path = self.folder/name
+            return not path.is_file() or not path.stat().st_size
+        files = [name for name in ("metadata.json", "features.json", "qualities.json") if absent(name)]
+        if not valid_parquet(self.data): files.append("tables/data.pq")
+        return files
+
+    def fetch(self):
+        "Download missing files from the OpenML mirror, leaving valid cached Parquet in place."
+        if self.openml_id is None: raise ValueError("an OpenML dataset ID is required to fetch")
+        self.folder.mkdir(parents=True, exist_ok=True)
+        base = f"https://gitlab.com/data/d/openml/{self.openml_id}/-/raw/master/dataset"
+        for name in self.missing():
+            path = self.folder/Path(name).name
+            part = _download_stream(f"{base}/{name}", path, timeout=60)
+            if path == self.data and not valid_parquet(part): raise ValueError("mirror file is not valid Parquet")
+            part.replace(path)
+
+    def _target(self, target):
+        if isinstance(target, str) and target: return target
+        with (self.folder/"metadata.json").open() as f: return json.load(f)["data_set_description"].get("default_target_attribute")
+
+    def ready(self, target=None):
+        "Can the cached table supply this target or the default column in metadata.json?"
+        try: return self._target(target) in pq.read_schema(self.data).names
+        except (OSError, ValueError, KeyError): return False
+
+    def load(self, target=None):
+        "Read local features and target. An explicit column overrides the metadata."
+        target = self._target(target)
+        frame = pd.read_parquet(self.data)
+        if not target or target not in frame: raise ValueError(f"invalid target {target!r}")
+        y = frame.pop(target)
+        return frame,y
+
+def amlb(dataset, data_home=".data"):
+    "Return an AMLB cache handle for a named benchmark dataset."
+    slug,_,openml_id = _amlb[dataset]
+    return AmlbDataset(Path(data_home)/"meta_benchmark"/"amlb"/slug, openml_id)
 
 def load_amlb(dataset, data_home):
     "Load one locally cached AMLB table with its OpenML target metadata."
-    return _read_amlb(Path(data_home)/"meta_benchmark"/"amlb"/_amlb[dataset][0])
+    return amlb(dataset, data_home).load()
 
 def _download_stream(url, path, timeout=180):
     part = Path(path).with_suffix(Path(path).suffix + ".part")
@@ -252,7 +294,7 @@ def _load_sf_police(data_home):
     return X,y
 
 _loaders = {
-    **{dataset:(name, partial(load_amlb, dataset)) for dataset,(_,name) in _amlb.items()},
+    **{dataset:(name, partial(load_amlb, dataset)) for dataset,(_,name,_) in _amlb.items()},
     **{dataset:(name, partial(load_multilabel, dataset)) for dataset,(_,name) in _multilabel.items()},
     Dataset.concrete:("Concrete Compressive Strength", _openml(44959, as_frame=False)),
     Dataset.diamonds:("Diamonds", _openml(42225)),

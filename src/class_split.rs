@@ -4,7 +4,7 @@ use rand::rngs::StdRng;
 
 use crate::Config;
 use crate::mean_split::{Sums, std_loss};
-use crate::split::{RankedRow, Tally};
+use crate::split::Tally;
 
 /// The rows on one side of a cut, with the sum over classes of `mass * ln(mass)` on both sides of it.
 #[derive(Default)]
@@ -51,12 +51,11 @@ impl Tally for ClassTally<'_> {
 
     fn bin_width(&self) -> usize { self.weights.len() }
 
-    fn pure(&self, rows: &[u32]) -> bool { rows[1..].iter().all(|&row| self.y[row as usize] == self.y[rows[0] as usize]) }
-
     fn begin(&mut self, rows: &[u32], _full_node: bool, _rng: &mut StdRng) -> f32 {
         self.totals.clear();
         self.totals.resize(self.weights.len(), 0);
         for &row in rows { self.totals[self.y[row as usize] as usize] += 1; }
+        if self.totals[self.y[rows[0] as usize] as usize] == rows.len() as u32 { return 0.0; }
         self.total_score = self.totals.iter().zip(&self.weights).map(|(&count, &weight)| mass_score(count as f64 * weight)).sum();
         self.total_mass = self.totals.iter().zip(&self.weights).map(|(&count, weight)| count as f64 * weight).sum();
         self.entropy(0.0, self.total_score)
@@ -80,13 +79,6 @@ impl Tally for ClassTally<'_> {
 
     fn add_row(&self, side: &mut ClassSide, row: usize, _pos: usize) { self.add(side, self.y[row] as usize, 1); }
 
-    /// Adding by class, not by row, gives the same last bit as `add_bin`.
-    fn fill(&self, side: &mut ClassSide, rows: &[RankedRow]) {
-        if let [row] = rows { return self.add_row(side, row.row as usize, row.pos as usize); }
-        for row in rows { side.classes[self.y[row.row as usize] as usize] += 1; }
-        for class in 0..self.weights.len() { let count = std::mem::take(&mut side.classes[class]); if count > 0 { self.add(side, class, count); } }
-    }
-
     fn add_bin(&self, side: &mut ClassSide, bin: usize) {
         for (class, &count) in self.counts(bin).iter().enumerate() { if count > 0 { self.add(side, class, count); } }
     }
@@ -107,15 +99,6 @@ impl<'a> LabelTargets<'a> {
     }
 
     fn row(&self, row: u32) -> &'a [u8] { &self.y[row as usize * self.m..(row as usize + 1) * self.m] }
-
-    fn pure(&self, rows: &[u32]) -> bool {
-        let first = self.row(rows[0]);
-        if self.active_tree.len() == self.m { return rows[1..].iter().all(|&row| self.row(row) == first); }
-        rows[1..].iter().all(|&row| {
-            let current = self.row(row);
-            self.active_tree.iter().all(|&label| current[label] == first[label])
-        })
-    }
 
     fn collect_active(&self, rows: &[u32], full_node: bool, totals: &mut [u32], active: &mut Vec<usize>) {
         let n = rows.len() as u32;
@@ -187,8 +170,6 @@ impl Tally for MultiLabelTally<'_> {
     type Side = MultiLabelSide;
 
     fn bin_width(&self) -> usize { self.active.len() + 1 }
-
-    fn pure(&self, rows: &[u32]) -> bool { self.targets.pure(rows) }
 
     fn begin(&mut self, rows: &[u32], full_node: bool, rng: &mut StdRng) -> f32 {
         self.n_rows = rows.len();
@@ -268,16 +249,6 @@ impl Tally for MultiLabelTally<'_> {
     }
 
     #[inline(always)]
-    fn fill(&self, side: &mut MultiLabelSide, rows: &[RankedRow]) {
-        if self.packed {
-            let mut packed = side.packed;
-            for row in rows { packed += self.packed_rows[row.pos as usize]; }
-            side.packed = packed;
-            side.count += rows.len();
-        } else { for row in rows { self.add_row(side, row.row as usize, row.pos as usize); } }
-    }
-
-    #[inline(always)]
     fn add_bin(&self, side: &mut MultiLabelSide, bin: usize) {
         side.count += self.bin_counts[bin] as usize;
         if self.packed { side.packed += self.packed_bins[bin]; } else {
@@ -297,10 +268,7 @@ impl Tally for MultiLabelTally<'_> {
         let tbl = self.n_log_n.as_slice();
         let base = tbl[left_count] + tbl[right_count];
         let (totals, weights) = (&self.active_totals[..k], &self.active_weights[..k]);
-        let term = |lp: usize, tot: u32| {
-            let rp = tot as usize - lp;
-            tbl[lp] + tbl[left_count - lp] + tbl[rp] + tbl[right_count - rp]
-        };
+        let term = |lp: usize, tot: u32| { let rp = tot as usize - lp; tbl[lp] + tbl[left_count - lp] + tbl[rp] + tbl[right_count - rp] };
         let mut sum = 0.0;
         if self.packed {
             let mut bits = left.packed;
@@ -399,8 +367,6 @@ impl Tally for ProjectionTally<'_> {
     type Side = ProjSide;
 
     fn bin_width(&self) -> usize { 2 * self.dim + 1 }
-
-    fn pure(&self, rows: &[u32]) -> bool { self.targets.pure(rows) }
 
     fn begin(&mut self, rows: &[u32], full_node: bool, rng: &mut StdRng) -> f32 {
         self.n_rows = rows.len();

@@ -3,7 +3,7 @@ from pathlib import Path
 
 from fastcore.parallel import parallel_async
 from fastcore.script import call_parse
-from fastforest.datasets import amlb_slug,valid_parquet
+from fastforest.datasets import AmlbDataset,_download_stream,amlb_slug
 from fastforest.tools import _read_csv,write_csv
 
 OPENML_TASK_API = "https://www.openml.org/api/v1/json/task"
@@ -15,30 +15,19 @@ def _number(value):
     try: return int(float(value))
     except (TypeError,ValueError): return None
 
-def _fetch(url, path):
-    if path.suffix != ".pq" and path.exists() and path.stat().st_size: return
-    part = path.with_suffix(path.suffix+".part")
-    with urllib.request.urlopen(url, timeout=60) as response, open(part, "wb") as output:
-        while chunk := response.read(1024*1024): output.write(chunk)
-    part.replace(path)
-
-def _download(item, output_dir, task_metadata):
-    path = Path(output_dir)/amlb_slug(item["name"])
-    path.mkdir(parents=True, exist_ok=True)
-    dataset_id = int(float(item["openml_id"])) if item.get("openml_id") else None
-    if task_metadata or dataset_id is None:
-        task, url = path/"task.json", f"{OPENML_TASK_API}/{item['task_id']}"
-        if task_metadata: _fetch(url, task)
-        if dataset_id is None:
-            with task.open() if task.exists() else urllib.request.urlopen(url, timeout=60) as handle:
-                dataset_id = int(_task_inputs(handle)["source_data"]["data_set"]["data_set_id"])
-    if not valid_parquet(path/"data.pq"):
-        base = f"https://gitlab.com/data/d/openml/{dataset_id}/-/raw/master/dataset"
-        for name in ("metadata.json","features.json","qualities.json"): _fetch(f"{base}/{name}", path/name)
-        _fetch(f"{base}/tables/data.pq", path/"data.pq")
-        if not valid_parquet(path/"data.pq"): raise ValueError("mirror file is not valid Parquet")
-    print(f"ready {item['name']}", flush=True)
-    return dataset_id
+def _download(job, task_metadata):
+    row,d = job
+    if task_metadata or d.openml_id is None:
+        url = f"{OPENML_TASK_API}/{row['task_id']}"
+        if task_metadata and not d.task.exists():
+            d.folder.mkdir(parents=True, exist_ok=True)
+            _download_stream(url, d.task, timeout=60).replace(d.task)
+        if d.openml_id is None:
+            with d.task.open() if d.task.exists() else urllib.request.urlopen(url, timeout=60) as handle:
+                d.openml_id = int(_task_inputs(handle)["source_data"]["data_set"]["data_set_id"])
+    d.fetch()
+    print(f"ready {row['name']}", flush=True)
+    return d.openml_id
 
 def _procedure(path):
     with path.open() as handle: procedure = _task_inputs(handle)["estimation_procedure"]["estimation_procedure"]
@@ -46,11 +35,8 @@ def _procedure(path):
     return dict(procedure=procedure["type"], repeats=_number(params.get("number_repeats")), folds=_number(params.get("number_folds")),
         percentage=params.get("percentage"), split_url=procedure.get("data_splits_url"))
 
-def _write_procedures(rows, output_dir, path):
-    summaries = []
-    for row in rows:
-        task_path = Path(output_dir)/amlb_slug(row["name"])/"task.json"
-        if task_path.exists(): summaries.append(dict(task_id=row["task_id"], name=row["name"], **_procedure(task_path)))
+def _write_procedures(jobs, path):
+    summaries = [dict(task_id=row["task_id"], name=row["name"], **_procedure(d.task)) for row,d in jobs if d.task.exists()]
     write_csv(path, summaries)
 
 @call_parse
@@ -66,14 +52,12 @@ def main(
     "Download AMLB datasets from the GitLab OpenML mirror. Use each manifest ID or look it up in the OpenML task."
     rows = _read_csv(manifest)
     for row in rows: row.setdefault("openml_id", "")
-    def pending_download(row):
-        path = Path(output_dir)/amlb_slug(row["name"])
-        return not row["openml_id"] or not valid_parquet(path/"data.pq") or task_metadata and not (path/"task.json").exists()
-    pending = [row for row in rows if pending_download(row)]
+    jobs = [(row, AmlbDataset(Path(output_dir)/amlb_slug(row["name"]), _number(row["openml_id"]))) for row in rows]
+    pending = [(row,d) for row,d in jobs if d.openml_id is None or d.missing() or task_metadata and not d.task.exists()]
     if limit is not None: pending = pending[:limit]
-    results = asyncio.run(parallel_async(_download, pending, output_dir, task_metadata, n_workers=workers, timeout=timeout, return_exceptions=True))
+    results = asyncio.run(parallel_async(_download, pending, task_metadata, n_workers=workers, timeout=timeout, return_exceptions=True))
     complete = failed = 0
-    for row,result in zip(pending,results):
+    for (row,d),result in zip(pending,results):
         if isinstance(result,Exception):
             failed += 1
             print(f"failed {row['name']}: {type(result).__name__}: {result}")
@@ -81,5 +65,5 @@ def main(
             row["openml_id"] = result
             complete += 1
     write_csv(manifest, rows)
-    if task_metadata: _write_procedures(rows, output_dir, procedures_csv)
+    if task_metadata: _write_procedures(jobs, procedures_csv)
     print(f"{complete} complete · {failed} failed")
