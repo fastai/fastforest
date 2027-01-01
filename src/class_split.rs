@@ -2,9 +2,13 @@ use ndarray::ArrayView1;
 use rand::RngExt;
 use rand::rngs::StdRng;
 
-use crate::Config;
+use crate::forest::tree_sample_size;
 use crate::mean_split::{Sums, std_loss};
+use crate::preprocessing::orthonormalize;
 use crate::split::Tally;
+use crate::{Config, MultiLabelSplit};
+
+const PROJECTION_PRIOR_ROWS: f32 = 3.0;
 
 /// The rows on one side of a cut, with the sum over classes of `mass * ln(mass)` on both sides of it.
 #[derive(Default)]
@@ -12,21 +16,24 @@ pub(crate) struct ClassSide { classes: Vec<u32>, count: usize, mass: f64, score:
 
 /// Scores cuts by weighted entropy.
 pub(crate) struct ClassTally<'a> {
-    y: ArrayView1<'a, u32>, totals: Vec<u32>, total_mass: f64, total_score: f64, bins: Vec<u32>, weights: Vec<f64>, n_log_n: Vec<f64>
+    y: ArrayView1<'a, u32>, totals: Vec<u32>, total_mass: f64, total_score: f64, bins: Vec<u32>, weights: Vec<f64>, n_log_n: &'a [f64]
 }
 
 fn mass_score(mass: f64) -> f64 { if mass == 0.0 { 0.0 } else { mass * mass.ln() } }
 
+pub(crate) fn n_log_n_table(n_rows: usize, config: &Config) -> Vec<f64> {
+    (0..=tree_sample_size(n_rows, config).min(config.max_node_samples)).map(|count| mass_score(count as f64)).collect()
+}
+
 impl<'a> ClassTally<'a> {
     /// Weight classes by their frequency in `rows`, the rows sampled for a tree.
-    pub(crate) fn new(y: ArrayView1<'a, u32>, rows: &[u32], n_classes: usize, config: &Config) -> Self {
+    pub(crate) fn new(y: ArrayView1<'a, u32>, rows: &[u32], n_classes: usize, config: &Config, n_log_n: &'a [f64]) -> Self {
         let mut classes = vec![0_u32; n_classes];
         for &row in rows { classes[y[row as usize] as usize] += 1; }
         let rates: Vec<_> = classes.iter().map(|&count| count as f64 / rows.len() as f64).collect();
         let mut weights: Vec<_> = rates.iter().map(|&rate| if rate == 0.0 { 0.0 } else { rate.powf(-(config.class_weight_power as f64)) }).collect();
         let normalizer = rates.iter().zip(&weights).map(|(rate, weight)| rate * weight).sum::<f64>();
         for weight in &mut weights { *weight /= normalizer; }
-        let n_log_n = (0..=config.max_node_samples).map(|count| mass_score(count as f64)).collect();
         Self { y, totals: Vec::new(), total_mass: 0.0, total_score: 0.0, bins: Vec::new(), weights, n_log_n }
     }
 
@@ -88,14 +95,22 @@ impl Tally for ClassTally<'_> {
     fn score(&self, left: &ClassSide) -> f32 { self.entropy(left.mass, left.score) }
 }
 
-struct LabelTargets<'a> { y: &'a [u8], m: usize, active_tree: Vec<usize>, min_support: u32 }
+/// Immutable multi-label target metadata and tables shared across all trees in one configuration.
+pub(crate) struct LabelSetup<'a> {
+    y: &'a [u8], m: usize, weights: Vec<f64>, label_scales: Vec<f32>, active_tree: Vec<usize>, cap: usize, min_support: u32, n_log_n: Vec<f64>
+}
 
-impl<'a> LabelTargets<'a> {
-    fn new(y: &'a [u8], m: usize, label_weights: Option<&[f32]>, config: &Config) -> (Self, Vec<f64>) {
+impl<'a> LabelSetup<'a> {
+    pub(crate) fn new(y: &'a [u8], m: usize, label_weights: Option<&[f32]>, n_rows: usize, config: &Config) -> Self {
         let weights: Vec<f64> = match label_weights { Some(weights) => weights.iter().map(|&w| w as f64).collect(), None => vec![1.0; m] };
         let active_tree: Vec<_> = weights.iter().enumerate().filter_map(|(label, &w)| (w > 0.0).then_some(label)).collect();
+        let cap = config.max_labels.map_or(active_tree.len(), |limit| active_tree.len().min(limit));
         let min_support = (config.min_node_size / 2).clamp(1, 3) as u32;
-        (Self { y, m, active_tree, min_support }, weights)
+        let (n_log_n, label_scales) = match config.multilabel_split {
+            MultiLabelSplit::EntropyUnweighted => (n_log_n_table(n_rows, config), Vec::new()),
+            MultiLabelSplit::GaussianNodeStd => (Vec::new(), weights.iter().map(|&w| w.sqrt() as f32).collect()),
+        };
+        Self { y, m, weights, label_scales, active_tree, cap, min_support, n_log_n }
     }
 
     fn row(&self, row: u32) -> &'a [u8] { &self.y[row as usize * self.m..(row as usize + 1) * self.m] }
@@ -122,38 +137,35 @@ pub(crate) struct MultiLabelSide { packed: u128, positives: Vec<u32>, count: usi
 /// Scores multi-label cuts by binary entropy over active labels (subsampled to `cap` per node), using one `n * ln(n)` lookup table.
 /// Nodes with at most 8 active labels and under 65,536 rows pack 8×16-bit counts into one `u128` for single-addition bin and side updates.
 pub(crate) struct MultiLabelTally<'a> {
-    targets: LabelTargets<'a>, cap: usize, weights: Vec<f64>, n_log_n: Vec<f64>, n_rows: usize, packed: bool, unit_weights: bool, weight_sum: f64,
-    totals_all: Vec<u32>, active: Vec<usize>, active_totals: Vec<u32>, active_weights: Vec<f64>, inv_norm: f64, packed_rows: Vec<u128>, gathered: Vec<u8>,
-    bin_counts: Vec<u32>, packed_bins: Vec<u128>, bins: Vec<u32>, keyed: Vec<(f64, usize)>
+    setup: &'a LabelSetup<'a>, n_rows: usize, packed: bool, unit_weights: bool, weight_sum: f64, totals_all: Vec<u32>, active: Vec<usize>,
+    active_totals: Vec<u32>, active_weights: Vec<f64>, inv_norm: f64, packed_rows: Vec<u128>, gathered: Vec<u8>, bin_counts: Vec<u32>, packed_bins: Vec<u128>,
+    bins: Vec<u32>, keyed: Vec<(f64, usize)>
 }
 
 impl<'a> MultiLabelTally<'a> {
-    pub(crate) fn new(y: &'a [u8], m: usize, label_weights: Option<&[f32]>, config: &Config) -> Self {
-        let (targets, weights) = LabelTargets::new(y, m, label_weights, config);
-        let n_log_n = (0..=config.max_node_samples).map(|count| mass_score(count as f64)).collect();
-        let cap = config.max_labels.map_or(m, |limit| m.min(limit));
-        Self { targets, cap, weights, n_log_n, n_rows: 0, packed: false, unit_weights: false, weight_sum: 0.0, totals_all: vec![0; m],
-            active: Vec::with_capacity(m), active_totals: Vec::with_capacity(cap), active_weights: Vec::with_capacity(cap), inv_norm: 0.0,
-            packed_rows: Vec::with_capacity(config.max_node_samples), gathered: Vec::new(), bin_counts: Vec::new(), packed_bins: Vec::new(), bins: Vec::new(),
-            keyed: Vec::with_capacity(m) }
+    pub(crate) fn new(setup: &'a LabelSetup<'a>) -> Self {
+        Self { setup, n_rows: 0, packed: false, unit_weights: false, weight_sum: 0.0, totals_all: vec![0; setup.m],
+            active: Vec::with_capacity(setup.active_tree.len()), active_totals: Vec::with_capacity(setup.cap), active_weights: Vec::with_capacity(setup.cap),
+            inv_norm: 0.0, packed_rows: Vec::new(), gathered: Vec::new(), bin_counts: Vec::new(), packed_bins: Vec::new(), bins: Vec::new(),
+            keyed: Vec::with_capacity(setup.active_tree.len()) }
     }
 
     /// Sample `cap` labels without replacement and fill `active_weights` with their per-label scoring weights.
     fn subsample(&mut self, rng: &mut StdRng) {
-        let k = self.cap;
-        self.active.sort_by(|&a, &b| self.weights[b].total_cmp(&self.weights[a]));
+        let (k, weights) = (self.setup.cap, &self.setup.weights);
+        self.active.sort_by(|&a, &b| weights[b].total_cmp(&weights[a]));
         let (mut heavy, mut k_rem) = (0, k);
-        let mut w_rem: f64 = self.active.iter().map(|&label| self.weights[label]).sum();
-        while k_rem > 1 && self.weights[self.active[heavy]] * (k_rem as f64) > w_rem {
+        let mut w_rem: f64 = self.active.iter().map(|&label| weights[label]).sum();
+        while k_rem > 1 && weights[self.active[heavy]] * (k_rem as f64) > w_rem {
             heavy += 1;
             k_rem -= 1;
-            w_rem = self.active[heavy..].iter().map(|&label| self.weights[label]).sum();
+            w_rem = self.active[heavy..].iter().map(|&label| weights[label]).sum();
         }
         let n_f = self.n_rows as f64;
         self.keyed.clear();
         for &label in &self.active[heavy..] {
             let p = self.totals_all[label] as f64;
-            let w = self.weights[label] * p * (n_f - p);
+            let w = weights[label] * p * (n_f - p);
             let u: f64 = rng.random_range(f64::MIN_POSITIVE..1.0);
             self.keyed.push((u.ln() / w, label));
         }
@@ -162,7 +174,7 @@ impl<'a> MultiLabelTally<'a> {
         self.active.extend(self.keyed[..k_rem].iter().map(|&(_, label)| label));
         self.active.sort_unstable();
         let scale = if heavy == 0 { 0.0 } else { k_rem as f64 / w_rem };
-        self.active_weights.extend(self.active.iter().map(|&label| (self.weights[label] * scale).max(1.0)));
+        self.active_weights.extend(self.active.iter().map(|&label| (weights[label] * scale).max(1.0)));
     }
 }
 
@@ -173,18 +185,18 @@ impl Tally for MultiLabelTally<'_> {
 
     fn begin(&mut self, rows: &[u32], full_node: bool, rng: &mut StdRng) -> f32 {
         self.n_rows = rows.len();
-        self.targets.collect_active(rows, full_node, &mut self.totals_all, &mut self.active);
+        self.setup.collect_active(rows, full_node, &mut self.totals_all, &mut self.active);
         if self.active.is_empty() { return 0.0; }
         self.active_weights.clear();
-        if self.active.len() > self.cap { self.subsample(rng); }
-        else { self.active_weights.extend(self.active.iter().map(|&label| self.weights[label])); }
+        if self.active.len() > self.setup.cap { self.subsample(rng); }
+        else { self.active_weights.extend(self.active.iter().map(|&label| self.setup.weights[label])); }
         self.active_totals.clear();
         self.active_totals.extend(self.active.iter().map(|&label| self.totals_all[label]));
         self.packed = self.active.len() <= 8 && self.n_rows < 65_536;
         if self.packed {
             self.packed_rows.clear();
             for &row in rows {
-                let row_y = self.targets.row(row);
+                let row_y = self.setup.row(row);
                 let mut word = 0u128;
                 for (slot, &label) in self.active.iter().enumerate() { word |= (row_y[label] as u128) << (slot * 16); }
                 self.packed_rows.push(word);
@@ -192,13 +204,13 @@ impl Tally for MultiLabelTally<'_> {
         } else {
             self.gathered.clear();
             self.gathered.reserve(rows.len() * self.active.len());
-            for &row in rows { let row_y = self.targets.row(row); for &label in &self.active { self.gathered.push(row_y[label]); } }
+            for &row in rows { let row_y = self.setup.row(row); for &label in &self.active { self.gathered.push(row_y[label]); } }
         }
         let weight_sum: f64 = self.active_weights.iter().sum();
         self.weight_sum = weight_sum;
         self.unit_weights = self.active_weights.iter().all(|&w| w == 1.0);
         self.inv_norm = 1.0 / (weight_sum * self.n_rows as f64);
-        let tbl = self.n_log_n.as_slice();
+        let tbl = self.setup.n_log_n.as_slice();
         let mut sum = 0.0;
         for (&pos, &w) in self.active_totals.iter().zip(&self.active_weights) { sum += w * (tbl[pos as usize] + tbl[self.n_rows - pos as usize]); }
         ((sum - tbl[self.n_rows] * weight_sum) * self.inv_norm) as f32
@@ -231,7 +243,7 @@ impl Tally for MultiLabelTally<'_> {
     fn bin_count(&self, bin: usize) -> usize { self.bin_counts[bin] as usize }
 
     fn empty(&self) -> MultiLabelSide {
-        let positives = if self.cap > 8 || self.n_log_n.len() > 65_536 { vec![0; self.cap] } else { Vec::new() };
+        let positives = if self.setup.cap > 8 || self.setup.n_log_n.len() > 65_536 { vec![0; self.setup.cap] } else { Vec::new() };
         MultiLabelSide { packed: 0, positives, count: 0 }
     }
 
@@ -265,7 +277,7 @@ impl Tally for MultiLabelTally<'_> {
     fn score(&self, left: &MultiLabelSide) -> f32 {
         let k = self.active.len();
         let (left_count, right_count) = (left.count, self.n_rows - left.count);
-        let tbl = self.n_log_n.as_slice();
+        let tbl = self.setup.n_log_n.as_slice();
         let base = tbl[left_count] + tbl[right_count];
         let (totals, weights) = (&self.active_totals[..k], &self.active_weights[..k]);
         let term = |lp: usize, tot: u32| { let rp = tot as usize - lp; tbl[lp] + tbl[left_count - lp] + tbl[rp] + tbl[right_count - rp] };
@@ -296,55 +308,65 @@ impl Tally for MultiLabelTally<'_> {
 
 /// Fill row-major `labels.len() x dim` matrix `proj` with 2-pass MGS orthonormal Gaussian columns scaled by `sqrt(rows_a / dim) * label_scales`.
 ///
-/// Targets fixed tree-count, latency, or `.ffm`-size budgets and small-sample, wide-feature, correlated multi-label datasets (such as `birds`) with more active labels than `max_labels`. Equal-fit-time runs usually favor `entropy_unweighted`.
-fn fill_gaussian_projection(proj: &mut Vec<f32>, labels: &[usize], label_scales: &[f32], dim: usize, rng: &mut StdRng) {
+/// Excels under fixed tree-count, latency, or `.ffm`-size budgets and on small-sample, wide-feature, correlated multi-label datasets (such as `birds`) with more active labels than `max_labels`.
+fn fill_gaussian_projection(proj: &mut Vec<f32>, basis: &mut Vec<f64>, labels: &[usize], label_scales: &[f32], dim: usize, rng: &mut StdRng) {
     let rows_a = labels.len();
-    proj.resize(rows_a * dim, 0.0);
+    basis.resize(rows_a * dim, 0.0);
     let mut idx = 0;
-    while idx < proj.len() {
+    while idx < basis.len() {
         let u1: f64 = rng.random_range(f64::MIN_POSITIVE..1.0);
         let theta: f64 = rng.random_range(0.0..std::f64::consts::TAU);
         let r = (-2.0 * u1.ln()).sqrt();
-        proj[idx] = (r * theta.cos()) as f32;
-        if idx + 1 < proj.len() { proj[idx + 1] = (r * theta.sin()) as f32; }
+        basis[idx] = r * theta.cos();
+        if idx + 1 < basis.len() { basis[idx + 1] = r * theta.sin(); }
         idx += 2;
     }
     for d in 0..dim {
-        for _ in 0..2 {
-            for prev in 0..d {
-                let dot: f64 = (0..rows_a).map(|i| proj[i * dim + d] as f64 * proj[i * dim + prev] as f64).sum();
-                for i in 0..rows_a { proj[i * dim + d] -= (dot * proj[i * dim + prev] as f64) as f32; }
-            }
-        }
-        let norm = (0..rows_a).map(|i| (proj[i * dim + d] as f64).powi(2)).sum::<f64>().sqrt();
-        if norm > 1e-12 { let inv = (1.0 / norm) as f32; for i in 0..rows_a { proj[i * dim + d] *= inv; } }
+        let (prev, rest) = basis.split_at_mut(d * rows_a);
+        orthonormalize(&mut rest[..rows_a], prev, 1e-12);
     }
-    let scale = (rows_a as f64 / dim as f64).sqrt() as f32;
+    let scale = (rows_a as f64 / dim as f64).sqrt();
+    proj.resize(rows_a * dim, 0.0);
     for (slot, &label) in labels.iter().enumerate() {
-        let s = scale * label_scales[label];
-        for value in &mut proj[slot * dim..(slot + 1) * dim] { *value *= s; }
+        let s = scale * label_scales[label] as f64;
+        let dst = &mut proj[slot * dim..(slot + 1) * dim];
+        for d in 0..dim { dst[d] = (basis[d * rows_a + slot] * s) as f32; }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Moments { sum: f32, square: f32 }
+
+impl Moments {
+    #[inline(always)]
+    fn sums(self, count: usize) -> Sums { Sums { target: self.sum, square: self.square, count } }
+
+    #[inline(always)]
+    fn sub(self, other: Self) -> Self { Self { sum: self.sum - other.sum, square: self.square - other.square } }
+}
+
+#[inline(always)]
+fn add_row_z(dst: &mut [Moments], row_z: &[f32]) {
+    for (m, &z) in dst.iter_mut().zip(row_z) {
+        m.sum += z;
+        m.square += z * z;
     }
 }
 
 #[derive(Default)]
-pub(crate) struct ProjSide { count: usize, sums: Vec<f32>, squares: Vec<f32> }
+pub(crate) struct ProjSide { count: usize, moments: Vec<Moments> }
 
 /// Scores multi-label cuts via per-node orthonormal Gaussian output projections and 3-row-prior standard deviation loss.
 pub(crate) struct ProjectionTally<'a> {
-    targets: LabelTargets<'a>, cap: usize, dim: usize, prior_rows: f32, label_scales: Vec<f32>, proj: Vec<f32>, window: Vec<f32>, totals_all: Vec<u32>,
-    active_node: Vec<usize>, n_rows: usize, total_sums: Vec<f32>, total_squares: Vec<f32>, parent_means: Vec<f32>, bin_counts: Vec<u32>, bins: Vec<f32>
+    setup: &'a LabelSetup<'a>, dim: usize, basis: Vec<f64>, proj: Vec<f32>, window: Vec<f32>, totals_all: Vec<u32>, active_node: Vec<usize>, n_rows: usize,
+    totals: Vec<Moments>, parent_means: Vec<f32>, bin_counts: Vec<u32>, bins: Vec<Moments>
 }
 
 impl<'a> ProjectionTally<'a> {
-    pub(crate) fn new(y: &'a [u8], m: usize, label_weights: Option<&[f32]>, config: &Config) -> Self {
-        let (targets, weights) = LabelTargets::new(y, m, label_weights, config);
-        let label_scales: Vec<f32> = weights.iter().map(|&w| w.sqrt() as f32).collect();
-        let a = targets.active_tree.len();
-        let cap = config.max_labels.map_or(a, |limit| a.min(limit));
-        Self { targets, cap, dim: cap, prior_rows: config.split_prior_rows, label_scales, proj: Vec::new(),
-            window: Vec::with_capacity(config.max_node_samples * cap), totals_all: vec![0; m], active_node: Vec::with_capacity(a), n_rows: 0,
-            total_sums: Vec::with_capacity(cap), total_squares: Vec::with_capacity(cap), parent_means: Vec::with_capacity(cap), bin_counts: Vec::new(),
-            bins: Vec::new() }
+    pub(crate) fn new(setup: &'a LabelSetup<'a>) -> Self {
+        Self { setup, dim: setup.cap, basis: Vec::new(), proj: Vec::new(), window: Vec::new(), totals_all: vec![0; setup.m],
+            active_node: Vec::with_capacity(setup.active_tree.len()), n_rows: 0, totals: Vec::with_capacity(setup.cap),
+            parent_means: Vec::with_capacity(setup.cap), bin_counts: Vec::new(), bins: Vec::new() }
     }
 
     fn project_rows(&mut self, rows: &[u32], exact: bool) {
@@ -353,10 +375,10 @@ impl<'a> ProjectionTally<'a> {
         self.window.resize(rows.len() * dim, 0.0);
         for (pos, &row) in rows.iter().enumerate() {
             let out = &mut self.window[pos * dim..(pos + 1) * dim];
-            let row_y = self.targets.row(row);
+            let row_y = self.setup.row(row);
             for (slot, &label) in self.active_node.iter().enumerate() {
                 if row_y[label] == 0 { continue; }
-                if exact { out[slot] = self.label_scales[label]; continue; }
+                if exact { out[slot] = self.setup.label_scales[label]; continue; }
                 for (dst, &p) in out.iter_mut().zip(&self.proj[slot * dim..(slot + 1) * dim]) { *dst += p; }
             }
         }
@@ -370,32 +392,24 @@ impl Tally for ProjectionTally<'_> {
 
     fn begin(&mut self, rows: &[u32], full_node: bool, rng: &mut StdRng) -> f32 {
         self.n_rows = rows.len();
-        self.targets.collect_active(rows, full_node, &mut self.totals_all, &mut self.active_node);
+        self.setup.collect_active(rows, full_node, &mut self.totals_all, &mut self.active_node);
         if self.active_node.is_empty() { return 0.0; }
-        let exact = self.active_node.len() <= self.cap;
-        self.dim = if exact { self.active_node.len() } else { self.cap };
-        if !exact { fill_gaussian_projection(&mut self.proj, &self.active_node, &self.label_scales, self.dim, rng); }
+        let exact = self.active_node.len() <= self.setup.cap;
+        self.dim = if exact { self.active_node.len() } else { self.setup.cap };
+        if !exact {
+            fill_gaussian_projection(&mut self.proj, &mut self.basis, &self.active_node, &self.setup.label_scales, self.dim, rng);
+        }
         self.project_rows(rows, exact);
         let dim = self.dim;
         let first = &self.window[..dim];
         if self.window[dim..].chunks_exact(dim).all(|row| row == first) { return 0.0; }
-        self.total_sums.clear();
-        self.total_sums.resize(dim, 0.0);
-        self.total_squares.clear();
-        self.total_squares.resize(dim, 0.0);
-        for row_z in self.window.chunks_exact(dim) {
-            for d in 0..dim {
-                let z = row_z[d];
-                self.total_sums[d] += z;
-                self.total_squares[d] += z * z;
-            }
-        }
+        self.totals.clear();
+        self.totals.resize(dim, Moments::default());
+        for row_z in self.window.chunks_exact(dim) { add_row_z(&mut self.totals, row_z); }
         let n = self.n_rows as f32;
         self.parent_means.clear();
-        self.parent_means.extend(self.total_sums.iter().map(|&s| s / n));
-        let sum: f32 = (0..dim).map(|d| {
-            std_loss(Sums { target: self.total_sums[d], square: self.total_squares[d], count: self.n_rows }, self.n_rows, self.parent_means[d], self.prior_rows)
-        }).sum();
+        self.parent_means.extend(self.totals.iter().map(|m| m.sum / n));
+        let sum: f32 = self.totals.iter().zip(&self.parent_means).map(|(&m, &pm)| std_loss(m.sums(self.n_rows), self.n_rows, pm, PROJECTION_PRIOR_ROWS)).sum();
         sum / dim as f32
     }
 
@@ -403,56 +417,41 @@ impl Tally for ProjectionTally<'_> {
         self.bin_counts.clear();
         self.bin_counts.resize(bins, 0);
         self.bins.clear();
-        self.bins.resize(bins * 2 * self.dim, 0.0);
+        self.bins.resize(bins * self.dim, Moments::default());
     }
 
     #[inline(always)]
     fn bin_row(&mut self, bin: usize, _row: usize, pos: usize) {
         let dim = self.dim;
         self.bin_counts[bin] += 1;
-        let row_z = &self.window[pos * dim..(pos + 1) * dim];
-        let (sums, squares) = self.bins[bin * 2 * dim..(bin + 1) * 2 * dim].split_at_mut(dim);
-        for d in 0..dim {
-            let z = row_z[d];
-            sums[d] += z;
-            squares[d] += z * z;
-        }
+        add_row_z(&mut self.bins[bin * dim..(bin + 1) * dim], &self.window[pos * dim..(pos + 1) * dim]);
     }
 
     #[inline(always)]
     fn bin_count(&self, bin: usize) -> usize { self.bin_counts[bin] as usize }
 
-    fn empty(&self) -> ProjSide { ProjSide { count: 0, sums: vec![0.0; self.cap], squares: vec![0.0; self.cap] } }
+    fn empty(&self) -> ProjSide { ProjSide { count: 0, moments: vec![Moments::default(); self.setup.cap] } }
 
     #[inline(always)]
     fn clear(&self, side: &mut ProjSide) {
         side.count = 0;
-        side.sums[..self.dim].fill(0.0);
-        side.squares[..self.dim].fill(0.0);
+        side.moments[..self.dim].fill(Moments::default());
     }
 
     #[inline(always)]
     fn add_row(&self, side: &mut ProjSide, _row: usize, pos: usize) {
         let dim = self.dim;
         side.count += 1;
-        let row_z = &self.window[pos * dim..(pos + 1) * dim];
-        let (sums, squares) = (&mut side.sums[..dim], &mut side.squares[..dim]);
-        for d in 0..dim {
-            let z = row_z[d];
-            sums[d] += z;
-            squares[d] += z * z;
-        }
+        add_row_z(&mut side.moments[..dim], &self.window[pos * dim..(pos + 1) * dim]);
     }
 
     #[inline(always)]
     fn add_bin(&self, side: &mut ProjSide, bin: usize) {
         let dim = self.dim;
         side.count += self.bin_counts[bin] as usize;
-        let (src_sums, src_squares) = self.bins[bin * 2 * dim..(bin + 1) * 2 * dim].split_at(dim);
-        let (sums, squares) = (&mut side.sums[..dim], &mut side.squares[..dim]);
-        for d in 0..dim {
-            sums[d] += src_sums[d];
-            squares[d] += src_squares[d];
+        for (dst, &src) in side.moments[..dim].iter_mut().zip(&self.bins[bin * dim..(bin + 1) * dim]) {
+            dst.sum += src.sum;
+            dst.square += src.square;
         }
     }
 
@@ -461,14 +460,12 @@ impl Tally for ProjectionTally<'_> {
 
     #[inline(always)]
     fn score(&self, left: &ProjSide) -> f32 {
-        let dim = self.dim;
-        let left_n = left.count;
-        let right_n = self.n_rows - left_n;
+        let (dim, left_n, right_n) = (self.dim, left.count, self.n_rows - left.count);
         let mut sum = 0.0f32;
         for d in 0..dim {
-            let (ls, lq, pm) = (left.sums[d], left.squares[d], self.parent_means[d]);
-            sum += std_loss(Sums { target: ls, square: lq, count: left_n }, self.n_rows, pm, self.prior_rows)
-                + std_loss(Sums { target: self.total_sums[d] - ls, square: self.total_squares[d] - lq, count: right_n }, self.n_rows, pm, self.prior_rows);
+            let (lm, pm) = (left.moments[d], self.parent_means[d]);
+            sum += std_loss(lm.sums(left_n), self.n_rows, pm, PROJECTION_PRIOR_ROWS)
+                + std_loss(self.totals[d].sub(lm).sums(right_n), self.n_rows, pm, PROJECTION_PRIOR_ROWS);
         }
         sum / dim as f32
     }

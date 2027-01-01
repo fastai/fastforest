@@ -163,18 +163,13 @@ def load(path):
 
 _STAT_PARAMS = ("target_statistics", "min_rows_per_level", "min_stat_agreement", "stat_components", "frequency", "natural_sort")
 
-def _native_config(params, plan, seed, oob, multilabel):
+def _native_config(params, plan, seed, oob):
     "Build the native fit-configuration dict from public parameters and a resolved `(n_trees, rows_per_tree, pool_rows, replacement)` plan."
-    power = params.get("class_weight_power", _CLASS_DEFAULTS["class_weight_power"])
-    if multilabel and power != _CLASS_DEFAULTS["class_weight_power"]:
-        raise ValueError("class_weight_power applies only to single-target classification; use label_weights for multi-label")
-    return dict(n_trees=plan[0], min_node_size=params["min_node_size"], bootstrap_fraction=params["bootstrap_fraction"],
-        bootstrap_max=params["bootstrap_max"], sample_rows=plan[1], replacement=plan[3],
-        max_node_samples=params["max_node_samples"], max_cuts=params.get("max_cuts", _REG_DEFAULTS["max_cuts"]),
+    return dict(n_trees=plan[0], min_node_size=params["min_node_size"], bootstrap_fraction=params["bootstrap_fraction"], bootstrap_max=params["bootstrap_max"],
+        sample_rows=plan[1], replacement=plan[3], max_node_samples=params["max_node_samples"], max_cuts=params.get("max_cuts", _REG_DEFAULTS["max_cuts"]),
         split_prior_rows=params.get("split_prior_rows", _REG_DEFAULTS["split_prior_rows"]),
-        class_weight_power=power, cutoff_divisor=params["cutoff_divisor"], seed=seed, oob=oob,
-        random_splitter=params["random_splitter"], max_features=params["max_features"],
-        max_labels=params.get("max_labels", _CLASS_DEFAULTS["max_labels"]),
+        class_weight_power=params.get("class_weight_power", _CLASS_DEFAULTS["class_weight_power"]), cutoff_divisor=params["cutoff_divisor"], seed=seed,
+        oob=oob, random_splitter=params["random_splitter"], max_features=params["max_features"], max_labels=params.get("max_labels", _CLASS_DEFAULTS["max_labels"]),
         multilabel_split=params.get("multilabel_split", _CLASS_DEFAULTS["multilabel_split"]))
 
 def _finish_common(model, encoder, native, pool_indices):
@@ -234,7 +229,7 @@ class _ForestFacade:
         pool = _TrainingPool(self, *_take_xy(X, y, indices), seed, plan)
         self.replacement_ = pool.plan[3]
         def fit_batch(seed, tracking=None):
-            config = _native_config(_ForestFacade.get_params(self), pool.plan, seed, self.oob, pool.multilabel)
+            config = _native_config(_ForestFacade.get_params(self), pool.plan, seed, self.oob)
             return pool.fit([config], tracking=tracking)[0]
         native = grow(fit_batch, pool) if grow else fit_batch(seed)
         if not classifier: return _finish_regression(self, pool.encoder, native, indices)

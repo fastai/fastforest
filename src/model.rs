@@ -13,7 +13,7 @@ use crate::forest::Tree;
 use crate::tree::TreeNode;
 use crate::{ClassifierForest, Encoder, Forest, ForestError};
 
-const MAGIC: &[u8; 8] = b"FFM\0\x0d\0\0\0";
+const MAGIC: &[u8; 8] = b"FFM\0\x0e\0\0\0";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum SavedValue { Null, Bool(bool), Int(i128), Float(f64), Text(String) }

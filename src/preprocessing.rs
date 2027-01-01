@@ -8,6 +8,7 @@ use arrow_cast::display::array_value_to_string;
 use arrow_schema::DataType;
 use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, NaiveTime, Timelike};
 use ndarray::Array2;
+use rand::{RngExt, SeedableRng, rngs::StdRng};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -43,10 +44,10 @@ fn date_formats() -> Vec<String> {
 
 enum StrData<'a> { Utf8(&'a StringArray), Large(LargeStringArray), View(&'a StringViewArray) }
 
-struct StrCol<'a> { data: StrData<'a>, marker: &'a SavedValue }
+pub(crate) struct StrCol<'a> { data: StrData<'a>, marker: Option<&'a SavedValue> }
 
 impl<'a> StrCol<'a> {
-    fn new(array: &'a ArrayRef, marker: &'a SavedValue) -> Result<Self, ForestError> {
+    pub(crate) fn new(array: &'a ArrayRef, marker: Option<&'a SavedValue>) -> Result<Self, ForestError> {
         let data = match array.data_type() {
             DataType::Utf8 => StrData::Utf8(array.as_string::<i32>()), DataType::LargeUtf8 => StrData::Large(array.as_string::<i64>().clone()),
             DataType::Utf8View => StrData::View(array.as_string_view()),
@@ -58,11 +59,11 @@ impl<'a> StrCol<'a> {
     fn len(&self) -> usize { match &self.data { StrData::Utf8(a) => a.len(), StrData::Large(a) => a.len(), StrData::View(a) => a.len() } }
 
     #[inline]
-    fn get(&self, r: usize) -> Option<&str> {
+    pub(crate) fn get(&self, r: usize) -> Option<&str> {
         match &self.data {
             StrData::Utf8(a) => (!a.is_null(r)).then(|| a.value(r)), StrData::Large(a) => (!a.is_null(r)).then(|| a.value(r)),
             StrData::View(a) => (!a.is_null(r)).then(|| a.value(r))
-        }.filter(|v| !marker_matches(v, self.marker))
+        }.filter(|v| self.marker.is_none_or(|m| !marker_matches(v, m)))
     }
 
     fn iter(&self) -> impl Iterator<Item = Option<&str>> + '_ { (0..self.len()).map(|r| self.get(r)) }
@@ -110,8 +111,8 @@ enum Values { Numeric(Vec<f32>), Text(Vec<String>), Categorical(Vec<String>) }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Column {
-    name: String, values: Values, cardinality: usize, all_int: bool, median_numeric: Option<f32>, median_text: Option<String>, had_missing: bool,
-    encodings: Vec<Encoding>, stats: Option<LevelStats>
+    name: String, source: InputColumn, values: Values, cardinality: usize, all_int: bool, median_numeric: Option<f32>, median_text: Option<String>,
+    had_missing: bool, encodings: Vec<Encoding>, stats: Option<LevelStats>
 }
 
 impl Column {
@@ -170,18 +171,18 @@ struct DateBase { codes: Arc<[u32]>, distinct: Arc<[NaiveDateTime]> }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Encoder {
-    columns: Vec<Column>, input_names: Vec<String>, markers: Vec<SavedValue>, input_columns: Vec<InputColumn>, date_columns: Vec<(usize, String)>,
-    allow_new_missing: bool, natural_sort: bool, auto_dates: bool
+    columns: Vec<Column>, input_names: Vec<String>, markers: Vec<SavedValue>, date_columns: Vec<(usize, String)>, allow_new_missing: bool, natural_sort: bool,
+    auto_dates: bool
 }
 
 /// Where a logical column's values come from in the input.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-enum InputColumn { Direct(usize), Bundle { indices: Vec<usize>, categories: Vec<String> }, DatePart { date: usize, part: u8 } }
+enum InputColumn { Direct(usize), Bundle(Vec<usize>), DatePart { date: usize, part: u8 } }
 
 impl InputColumn {
     fn indices<'a>(&'a self, dates: &'a [(usize, String)]) -> &'a [usize] {
         match self {
-            Self::Direct(index) => std::slice::from_ref(index), Self::Bundle { indices, .. } => indices,
+            Self::Direct(index) => std::slice::from_ref(index), Self::Bundle(indices) => indices,
             Self::DatePart { date, .. } => std::slice::from_ref(&dates[*date].0)
         }
     }
@@ -220,9 +221,10 @@ fn arrow_col<'a>(array: &'a ArrayRef, marker: &'a SavedValue, as_text: bool) -> 
     Ok(match array.data_type() {
         DataType::Dictionary(_, _) => {
             let dict = array.as_any_dictionary();
-            ArrowCol::Dict { keys: cast_array(dict.keys(), DataType::Int32)?.as_primitive::<Int32Type>().clone(), values: StrCol::new(dict.values(), marker)? }
+            ArrowCol::Dict { keys: cast_array(dict.keys(), DataType::Int32)?.as_primitive::<Int32Type>().clone(),
+                values: StrCol::new(dict.values(), Some(marker))? }
         }
-        dt if as_text || is_text(dt) => ArrowCol::Str(StrCol::new(array, marker)?),
+        dt if as_text || is_text(dt) => ArrowCol::Str(StrCol::new(array, Some(marker))?),
         DataType::Null => ArrowCol::F32(Float32Array::new_null(array.len()), None),
         DataType::Boolean => {
             let missing = ["false", "true"].map(|v| marker_matches(v, marker));
@@ -244,10 +246,20 @@ fn arrow_col<'a>(array: &'a ArrayRef, marker: &'a SavedValue, as_text: bool) -> 
 
 fn indicator_bit(value: f32) -> Option<bool> { if value == 0. { Some(false) } else if value == 1. { Some(true) } else { None } }
 
-/// The sampled active bitset and active count of a complete 0/1 column (both 0 and 1 occur in the pool and in `sample`).
+fn with_bits<R>(column: &ArrowCol<'_>, f: impl FnOnce(&dyn Fn(usize) -> Option<bool>) -> R) -> R {
+    let text_bit = |v: Option<&str>| indicator_bit(v?.parse().ok()?);
+    match column {
+        ArrowCol::F32(a, mk) => f(&|r| f32_at(a, *mk, r).and_then(indicator_bit)), ArrowCol::Str(s) => f(&|r| text_bit(s.get(r))),
+        ArrowCol::Dict { keys, values } => { let bits: Vec<_> = values.iter().map(text_bit).collect(); f(&|r| dict_at(keys, &bits, r).copied()) }
+    }
+}
+
+fn disjoint_bits(a: &[u64], b: &[u64]) -> bool { a.iter().zip(b).all(|(&x, &y)| x & y == 0) }
+
+/// The sampled active bitset and active count of a column that is complete 0/1 on `sample` (both 0 and 1 occur).
 fn binary_sample_bits(column: &ArrowCol<'_>, sample: &[usize]) -> Option<(Vec<u64>, usize)> {
-    let text_bit = |value: Option<&str>| indicator_bit(value?.parse().ok()?);
-    let check = |bit: &dyn Fn(usize) -> Option<bool>| {
+    if matches!(column, ArrowCol::F32(a, _) if a.null_count() > 0) || matches!(column, ArrowCol::Dict { keys, .. } if keys.null_count() > 0) { return None; }
+    with_bits(column, |bit| {
         let (mut bits, mut count) = (vec![0u64; sample.len().div_ceil(64)], 0usize);
         for (pos, &row) in sample.iter().enumerate() {
             if bit(row)? {
@@ -255,14 +267,8 @@ fn binary_sample_bits(column: &ArrowCol<'_>, sample: &[usize]) -> Option<(Vec<u6
                 count += 1;
             }
         }
-        if count == 0 || count == sample.len() { return None; }
-        if sample.len() < column.len() { for row in 0..column.len() { bit(row)?; } }
-        Some((bits, count))
-    };
-    match column {
-        ArrowCol::F32(a, mk) => check(&|r| f32_at(a, *mk, r).and_then(indicator_bit)), ArrowCol::Str(s) => check(&|r| text_bit(s.get(r))),
-        ArrowCol::Dict { keys, values } => { let bits: Vec<_> = values.iter().map(text_bit).collect(); check(&|r| dict_at(keys, &bits, r).copied()) }
-    }
+        (count > 0 && count < sample.len()).then_some((bits, count))
+    })
 }
 
 fn bundle_prefix(names: &[String]) -> String {
@@ -274,76 +280,70 @@ fn bundle_prefix(names: &[String]) -> String {
     prefix.trim_end_matches(|value: char| value.is_ascii_digit() || matches!(value, '_' | '-' | '.' | ' ')).to_owned()
 }
 
-/// Combine binary columns with strong sampled evidence of mutual exclusivity. `reserved` columns stay as they are.
-fn automatic_bundles<'a>(
-    columns: &[ArrowCol<'_>], names: &'a [String], reserved: &[usize], extra_names: impl IntoIterator<Item = &'a str>, seed: Option<u64>
-) -> Vec<(InputColumn, String)> {
+/// Detect mutually exclusive binary column groups. `reserved` columns stay as they are.
+fn detect_bundles(columns: &[ArrowCol<'_>], reserved: &[usize], seed: Option<u64>) -> Vec<Vec<usize>> {
     let rows = columns[0].len();
     let sample = crate::forest::uniform_sample_indices(rows, rows.min(BUNDLE_SAMPLE_ROWS), seed, 0xb3e7_68d1);
     let sample_len = sample.len();
-    let mut candidates: Vec<_> = (0..columns.len()).into_par_iter().filter(|index| !reserved.contains(index))
-        .filter_map(|index| binary_sample_bits(&columns[index], &sample).map(|(bits, count)| (index, bits, count))).collect();
+    let raw: Vec<_> = (0..columns.len()).into_par_iter().filter(|index| !reserved.contains(index))
+        .filter_map(|col| binary_sample_bits(&columns[col], &sample).map(|(bits, count)| (col, bits, count))).collect();
+    if raw.len() < 2 { return Vec::new(); }
+    let has_partner: Vec<_> = (0..raw.len()).map(|i| raw.iter().enumerate().any(|(j, o)| j != i && disjoint_bits(&raw[i].1, &o.1))).collect();
+    let mut candidates: Vec<_> = raw.into_par_iter().zip(has_partner)
+        .filter_map(|(c, ok)| (ok && (sample_len == rows || with_bits(&columns[c.0], |bit| (0..rows).all(|r| bit(r).is_some())))).then_some(c)).collect();
     if candidates.len() < 2 { return Vec::new(); }
-    candidates.sort_unstable_by_key(|&(index, _, count)| (std::cmp::Reverse(count), index));
-    let mut groups: Vec<(Vec<usize>, Vec<u64>, usize)> = Vec::new();
-    for (candidate, (_, bits, count)) in candidates.iter().enumerate() {
-        let mut best: Option<(usize, usize)> = None;
-        for (group, (_, union, total)) in groups.iter().enumerate() {
-            if total + count > sample_len || best.is_some_and(|(_, best_total)| *total <= best_total) { continue; }
-            if union.iter().zip(bits).all(|(&u, &b)| u & b == 0) { best = Some((group, *total)); }
-        }
-        if let Some((group, _)) = best {
-            let (members, union, total) = &mut groups[group];
-            members.push(candidate);
-            for (u, &b) in union.iter_mut().zip(bits) { *u |= b; }
-            *total += *count;
-        } else { groups.push((vec![candidate], bits.clone(), *count)); }
+    candidates.sort_unstable_by_key(|&(col, _, count)| (std::cmp::Reverse(count), col));
+    let mut groups: Vec<(Vec<_>, Vec<u64>, _)> = Vec::new();
+    for (col, bits, count) in candidates {
+        let best = groups.iter().enumerate().filter(|(_, (_, union, total))| total + count <= sample_len && disjoint_bits(union, &bits))
+            .max_by_key(|&(i, (_, _, total))| (*total, std::cmp::Reverse(i))).map(|(i, _)| i);
+        if let Some(i) = best {
+            let (members, union, total) = &mut groups[i];
+            members.push((col, count));
+            for (u, b) in union.iter_mut().zip(bits) { *u |= b; }
+            *total += count;
+        } else { groups.push((vec![(col, count)], bits, count)); }
     }
     let log_threshold = MAX_BUNDLE_CHANCE.ln();
-    let mut used: HashSet<_> = names.iter().map(String::as_str).chain(extra_names).map(str::to_owned).collect();
-    let mut bundles = Vec::new();
-    for (mut members, _, mut total) in groups {
+    let mut bundles: Vec<Vec<usize>> = groups.into_iter().filter_map(|(mut members, _, mut total)| {
         while members.len() >= 2 && total * 2 > sample_len {
             let prev = members.len();
-            members.retain(|&i| {
-                let count = candidates[i].2;
-                (count as f64) * (-(((total - count) as f64) / sample_len as f64)).ln_1p() <= log_threshold
-            });
+            members.retain(|&(_, c)| (c as f64) * (-(((total - c) as f64) / sample_len as f64)).ln_1p() <= log_threshold);
             if members.len() == prev { break; }
-            total = members.iter().map(|&i| candidates[i].2).sum();
+            total = members.iter().map(|&(_, c)| c).sum();
         }
-        if members.len() < 2 || total * 2 <= sample_len { continue; }
-        members.sort_unstable_by_key(|&i| (candidates[i].2, candidates[i].0));
-        let indices: Vec<_> = members.iter().map(|&i| candidates[i].0).collect();
-        let categories: Vec<_> = indices.iter().map(|&index| names[index].clone()).collect();
-        let mut possible = std::iter::once(bundle_prefix(&categories)).chain((1..).map(|index| format!("bundle_{index}")));
-        let name = possible.find(|name| !name.is_empty() && used.insert(name.clone())).unwrap();
-        bundles.push((InputColumn::Bundle { indices, categories }, name));
-    }
-    bundles.sort_unstable_by_key(|(source, _)| *source.indices(&[]).iter().min().unwrap());
+        if members.len() < 2 || total * 2 <= sample_len { return None; }
+        members.sort_unstable_by_key(|&(col, c)| (c, col));
+        Some(members.into_iter().map(|(col, _)| col).collect())
+    }).collect();
+    bundles.sort_unstable_by_key(|indices| *indices.iter().min().unwrap());
     bundles
 }
 
-fn date_layout(names: &[String], date_columns: &[(usize, String)]) -> Result<Vec<(InputColumn, String)>, ForestError> {
-    let mut seen = HashSet::with_capacity(date_columns.len());
-    for &(index, _) in date_columns {
-        let name = names.get(index).ok_or_else(|| ForestError::new("date column is out of range"))?;
-        if !seen.insert(index) { return Err(ForestError::new(format!("date column {name:?} is already configured"))); }
-    }
-    let mut used: HashSet<String> = names.iter().enumerate().filter(|(i, _)| !seen.contains(i)).map(|(_, n)| n.clone()).collect();
-    let mut result = Vec::with_capacity(date_columns.len() * DATE_PARTS.len());
-    for (date, (index, format)) in date_columns.iter().enumerate() {
+fn unique_name(used: &mut HashSet<String>, candidates: impl IntoIterator<Item = String>) -> String {
+    candidates.into_iter().find(|name| !name.is_empty() && used.insert(name.clone())).unwrap()
+}
+
+fn logical_layout(names: &[String], date_columns: &[(usize, String)], bundles: Vec<Vec<usize>>) -> Vec<(InputColumn, String)> {
+    let grouped: HashSet<_> = bundles.iter().flatten().copied().chain(date_columns.iter().map(|&(i, _)| i)).collect();
+    let direct = names.iter().cloned().enumerate().filter(|(i, _)| !grouped.contains(i)).map(|(i, name)| (InputColumn::Direct(i), name));
+    let mut used: HashSet<String> = names.iter().cloned().collect();
+    let mut date_parts = Vec::with_capacity(date_columns.len() * DATE_PARTS.len());
+    for (date, (index, _)) in date_columns.iter().enumerate() {
         let name = &names[*index];
-        if format.is_empty() { return Err(ForestError::new(format!("date column {name:?} must have a non-empty format"))); }
         let prefix = name.strip_suffix("Date").or_else(|| name.strip_suffix("date")).unwrap_or(name);
         for (part, suffix) in (0..).zip(DATE_PARTS) {
             let base = format!("{prefix}{suffix}");
-            let mut possible = [base.clone(), format!("{name}_{suffix}")].into_iter().chain((1..).map(|k| format!("{base}_{k}")));
-            let part_name = possible.find(|candidate| used.insert(candidate.clone())).unwrap();
-            result.push((InputColumn::DatePart { date, part }, part_name));
+            let part_name = unique_name(&mut used, [base.clone(), format!("{name}_{suffix}")].into_iter().chain((1..).map(|k| format!("{base}_{k}"))));
+            date_parts.push((InputColumn::DatePart { date, part }, part_name));
         }
     }
-    Ok(result)
+    let bundle_cols: Vec<_> = bundles.into_iter().map(|indices| {
+        let members: Vec<_> = indices.iter().map(|&i| names[i].clone()).collect();
+        let name = unique_name(&mut used, std::iter::once(bundle_prefix(&members)).chain((1..).map(|k| format!("bundle_{k}"))));
+        (InputColumn::Bundle(indices), name)
+    }).collect();
+    direct.chain(bundle_cols).chain(date_parts).collect()
 }
 
 fn detect_dates(batch: &RecordBatch, markers: &[SavedValue], seed: Option<u64>) -> Result<Vec<(usize, String)>, ForestError> {
@@ -383,11 +383,10 @@ fn collapse_bundle(columns: &[&ArrowCol<'_>], name: &str) -> Result<Vec<Option<u
         .collect::<Result<_, _>>()?;
     let rows = indicators.first().map_or(0, Vec::len);
     (0..rows).into_par_iter().map(|row| {
-        let mut active = None;
-        let mut missing = false;
+        let (mut active, mut missing) = (None, false);
         for (member, values) in indicators.iter().enumerate() {
             match values[row] {
-                None => missing = true, Some(0.) => {} Some(1.) if active.is_none() => active = Some(member as u32 + 1), Some(1.) => {}
+                None => missing = true, Some(0.) => {} Some(1.) => { active.get_or_insert(member as u32 + 1); }
                 Some(_) => return Err(ForestError::new(format!("bundle {name:?} has a value other than 0 or 1 at row {row}")))
             }
         }
@@ -511,13 +510,13 @@ fn level_code(levels: &[String], value: &str, natural: bool) -> Result<usize, us
     levels.binary_search_by(|candidate| level_cmp(natural, candidate, value))
 }
 
-fn empty_fitted_column(name: String) -> FittedColumn {
-    FittedColumn { column: Column { name, values: Values::Text(Vec::new()), cardinality: 0, all_int: false, median_numeric: None, median_text: None,
+fn empty_fitted_column(name: String, source: InputColumn) -> FittedColumn {
+    FittedColumn { column: Column { name, source, values: Values::Text(Vec::new()), cardinality: 0, all_int: false, median_numeric: None, median_text: None,
             had_missing: true, encodings: Vec::new(), stats: None }, encodings: Vec::new(), counts: Vec::new() }
 }
 
 /// `codes` holds each row's level in `values`, or one more than the last level for a missing value, and `counts` the rows at each level (plus missing if any).
-fn finish_column(name: String, values: Values, codes: FitCodes, counts: Vec<u32>, all_int: bool) -> FittedColumn {
+fn finish_column(name: String, source: InputColumn, values: Values, codes: FitCodes, counts: Vec<u32>, all_int: bool) -> FittedColumn {
     let cardinality = match &values { Values::Numeric(unique) => unique.len(), Values::Text(unique) | Values::Categorical(unique) => unique.len() };
     let had_missing = counts.len() > cardinality;
     let median = median_level(&counts[..cardinality]);
@@ -529,7 +528,7 @@ fn finish_column(name: String, values: Values, codes: FitCodes, counts: Vec<u32>
     };
     if had_missing { bounds.push(f32::MAX); }
     let encodings = if bounds.len() > 1 { vec![FittedEncoding { kind: Encoding::Ordered, bounds, codes }] } else { Vec::new() };
-    FittedColumn { column: Column { name, values, cardinality, all_int, median_numeric, median_text, had_missing, encodings: Vec::new(), stats: None },
+    FittedColumn { column: Column { name, source, values, cardinality, all_int, median_numeric, median_text, had_missing, encodings: Vec::new(), stats: None },
         encodings, counts }
 }
 
@@ -659,10 +658,27 @@ fn rank_agreement(predicted: &[f32], observed: &[f32], weights: &[f64], minimum:
     scale > 0.0 && covariance >= minimum as f64 * scale
 }
 
-struct ClassProfiles { cells: Vec<u32>, totals: Vec<u32>, pooled: Vec<f64>, scales: Vec<f64>, k: usize }
+enum StatGate { Off, Eras { early: Vec<usize>, later: Vec<usize>, floor: u32, minimum: f32 }, Reliability { sample: Option<Vec<usize>>, minimum: f32 } }
 
-impl ClassProfiles {
-    fn fit(codes: &FitCodes, target: StatTarget<'_>, levels: usize, rows: impl Iterator<Item = usize>) -> Self {
+impl StatGate {
+    fn new(target: Option<&StatTarget<'_>>, order_codes: Option<&FitCodes>, era_rows: usize, rows: usize, seed: Option<u64>, stats: &EncoderOptions) -> Self {
+        if target.is_none() || stats.min_stat_agreement == 0.0 { return Self::Off; }
+        if let Some(codes) = order_codes {
+            let (early, later) = ordered_eras(codes.base_and_table().0, era_rows, seed);
+            let floor = (stats.min_rows_per_level * (early.len() + later.len())).div_ceil(rows).max(1) as u32;
+            return Self::Eras { early, later, floor, minimum: stats.min_stat_agreement };
+        }
+        let limit = era_rows.min(MAX_RELIABILITY_SAMPLE);
+        let sample = (rows > limit && matches!(target, Some(StatTarget::MultiLabel { .. })))
+            .then(|| crate::forest::uniform_sample_indices(rows, limit, seed, 0x51a7_0003));
+        Self::Reliability { sample, minimum: stats.min_stat_agreement }
+    }
+}
+
+struct ClassProfiles<'a> { codes: &'a FitCodes, target: StatTarget<'a>, cells: Vec<u32>, totals: Vec<u32>, pooled: Vec<f64>, scales: Vec<f64>, k: usize }
+
+impl<'a> ClassProfiles<'a> {
+    fn fit(codes: &'a FitCodes, target: StatTarget<'a>, levels: usize, rows: impl Iterator<Item = usize>) -> Self {
         let k = match target { StatTarget::Classes { k, .. } => k, StatTarget::MultiLabel { m, .. } => m, StatTarget::Regression(_) => unreachable!() };
         let mut cells = vec![0u32; levels * k];
         let mut totals = vec![0u32; levels];
@@ -685,7 +701,7 @@ impl ClassProfiles {
         let scales = match target {
             StatTarget::MultiLabel { weights: Some(weights), .. } => weights.iter().map(|&w| (w as f64).sqrt()).collect(), _ => vec![1.0; k]
         };
-        Self { cells, totals, pooled, scales, k }
+        Self { codes, target, cells, totals, pooled, scales, k }
     }
 
     fn profile(&self, row: &[u32], inv_total: f64, class: usize) -> f64 { (row[class] as f64 * inv_total - self.pooled[class]) * self.scales[class] }
@@ -699,44 +715,33 @@ impl ClassProfiles {
         (0..self.totals.len()).map(|level| if self.totals[level] < floor { 0.0 } else { self.dot(level, axis) as f32 }).collect()
     }
 
-    fn reliability(&self, codes: &FitCodes, target: StatTarget<'_>, floor: u32, axis: &[f64], sample: Option<&[usize]>) -> f32 {
-        let levels = self.totals.len();
-        match target {
-            StatTarget::Classes { .. } => {
-                let (mut sums, mut sumsqs) = (vec![0f64; levels], vec![0f64; levels]);
-                for level in 0..levels {
-                    if self.totals[level] < floor { continue; }
-                    for class in 0..self.k {
-                        let count = self.cells[level * self.k + class] as f64;
-                        sums[level] += count * axis[class];
-                        sumsqs[level] += count * axis[class] * axis[class];
-                    }
-                }
-                signal_reliability(&self.totals, &sums, &sumsqs, floor)
-            }
+    fn reliability(&self, floor: u32, axis: &[f64], sample: Option<&[usize]>) -> f32 {
+        let weights: Vec<f64> = self.scales.iter().zip(axis).map(|(&s, &a)| s * a).collect();
+        let is_classes = matches!(self.target, StatTarget::Classes { .. });
+        let (mut means, mut supported, mut ss_within) = (if is_classes { Vec::new() } else { vec![0f64; self.totals.len()] }, Vec::new(), 0.0f64);
+        for (level, &n) in self.totals.iter().enumerate() {
+            if n < floor { continue; }
+            let row = &self.cells[level * self.k..(level + 1) * self.k];
+            let mean = row.iter().zip(&weights).map(|(&c, &w)| c as f64 * w).sum::<f64>() / n as f64;
+            supported.push((n as f64, mean));
+            if is_classes { ss_within += row.iter().zip(&weights).map(|(&c, &w)| c as f64 * (w - mean) * (w - mean)).sum::<f64>(); }
+            else { means[level] = mean; }
+        }
+        match self.target {
+            StatTarget::Classes { .. } => reliability_from_noise(&supported, ss_within, None),
             StatTarget::MultiLabel { labels, .. } => {
-                let scaled: Vec<f64> = self.scales.iter().zip(axis).map(|(&s, &a)| s * a).collect();
-                let mut means = vec![0f64; levels];
-                let mut supported = Vec::new();
-                for level in 0..levels {
-                    let n = self.totals[level];
-                    if n < floor { continue; }
-                    let mean = (0..self.k).map(|j| self.cells[level * self.k + j] as f64 * scaled[j]).sum::<f64>() / n as f64;
-                    means[level] = mean;
-                    supported.push((n as f64, mean));
-                }
-                let (mut ss_within, mut dof) = (0.0f64, 0.0f64);
+                let mut dof = 0.0f64;
                 let mut visit = |row: usize| {
-                    let level = codes.at(row) as usize;
+                    let level = self.codes.at(row) as usize;
                     let n = self.totals[level];
                     if n < floor { return; }
                     let row_y = &labels[row * self.k..(row + 1) * self.k];
-                    let value: f64 = row_y.iter().zip(&scaled).filter_map(|(&active, &weight)| (active != 0).then_some(weight)).sum();
+                    let value: f64 = row_y.iter().zip(&weights).filter_map(|(&active, &w)| (active != 0).then_some(w)).sum();
                     let diff = value - means[level];
                     ss_within += diff * diff;
                     dof += (n - 1) as f64 / n as f64;
                 };
-                match sample { Some(rows) => { for &row in rows { visit(row); } } None => { for row in 0..codes.len() { visit(row); } } }
+                match sample { Some(rows) => { for &row in rows { visit(row); } } None => { for row in 0..self.codes.len() { visit(row); } } }
                 reliability_from_noise(&supported, ss_within, Some(dof))
             }
             StatTarget::Regression(_) => unreachable!(),
@@ -744,93 +749,89 @@ impl ClassProfiles {
     }
 
     fn axes(&self, components: usize) -> Vec<Vec<f64>> {
-        let k = self.k;
-        let mut diag = vec![0f64; k];
-        for level in 0..self.totals.len() {
-            if self.totals[level] == 0 { continue; }
-            let weight = self.totals[level] as f64;
-            let (row, inv_total) = (&self.cells[level * k..(level + 1) * k], 1.0 / weight);
-            for (class, slot) in diag.iter_mut().enumerate() {
-                let rate = self.profile(row, inv_total, class);
-                *slot += weight * rate * rate;
+        let (k, mut rows, mut diag) = (self.k, Vec::new(), vec![0f64; self.k]);
+        for (level, &n) in self.totals.iter().enumerate() {
+            if n == 0 { continue; }
+            let (row, inv, scale) = (&self.cells[level * k..(level + 1) * k], 1.0 / n as f64, (n as f64).sqrt());
+            for (c, slot) in diag.iter_mut().enumerate() {
+                let val = scale * self.profile(row, inv, c);
+                rows.push(val);
+                *slot += val * val;
             }
         }
         let trace: f64 = diag.iter().sum();
         if trace == 0.0 { return Vec::new(); }
-        let floor = 1e-12 * trace;
-        let mut starts: Vec<usize> = (0..k).collect();
-        starts.sort_by(|&a, &b| diag[b].total_cmp(&diag[a]).then(a.cmp(&b)));
-        let (mut axes, mut next) = (Vec::new(), vec![0f64; k]);
-        'starts: for &start in &starts {
-            if axes.len() == components || diag[start] == 0.0 { break; }
-            let mut axis = vec![0f64; k];
-            axis[start] = 1.0;
-            let start_norm = deflate(&mut axis, &axes);
-            if start_norm <= 1e-12 { continue; }
-            for value in &mut axis { *value /= start_norm; }
-            for _ in 0..3 {
-                next.fill(0.0);
-                for level in 0..self.totals.len() {
-                    if self.totals[level] == 0 { continue; }
-                    let weight = self.totals[level] as f64;
-                    let (row, inv_total) = (&self.cells[level * k..(level + 1) * k], 1.0 / weight);
-                    let score = weight * (0..k).map(|class| self.profile(row, inv_total, class) * axis[class]).sum::<f64>();
-                    for (class, slot) in next.iter_mut().enumerate() { *slot += score * self.profile(row, inv_total, class); }
+        let (floor, mut remaining, mut axes, mut next) = (1e-12 * trace, trace, Vec::new(), vec![0f64; k]);
+        for comp in 0..components {
+            if remaining <= floor { break; }
+            let mut try_start = |mut axis: Vec<f64>| -> Option<Vec<f64>> {
+                if !orthonormalize(&mut axis, &axes, 1e-12) { return None; }
+                for _ in 0..64 {
+                    next.fill(0.0);
+                    for row in rows.chunks_exact(k) {
+                        let s: f64 = row.iter().zip(&axis).map(|(a, b)| a * b).sum();
+                        for (slot, &a) in next.iter_mut().zip(row) { *slot += s * a; }
+                    }
+                    let raw = next.iter().map(|v| v * v).sum::<f64>().sqrt();
+                    if !orthonormalize(&mut next, &axes, (1e-12 * raw).max(floor)) { return None; }
+                    let sign = if axis.iter().zip(&next).map(|(a, b)| a * b).sum::<f64>() < 0.0 { -1.0 } else { 1.0 };
+                    let diff_sq: f64 = axis.iter().zip(&next).map(|(a, b)| (b - sign * a).powi(2)).sum();
+                    std::mem::swap(&mut axis, &mut next);
+                    if diff_sq <= 1e-24 { break; }
                 }
-                let raw_norm = next.iter().map(|value| value * value).sum::<f64>().sqrt();
-                let norm = deflate(&mut next, &axes);
-                if norm <= (1e-12 * raw_norm).max(floor) { continue 'starts; }
-                for value in &mut next { *value /= norm; }
-                std::mem::swap(&mut axis, &mut next);
+                // Orient by the highest-index nonzero coordinate, not the largest: magnitude ties resolve by
+                // rounding noise, and the k=2 axis must come out increasing in the positive rate.
+                let orient = axis.iter().rposition(|&v| v.abs() > 1e-6).or_else(|| axis.iter().rposition(|&v| v.abs() > 1e-12)).unwrap_or(0);
+                if axis[orient] < 0.0 { for v in &mut axis { *v = -*v; } }
+                Some(axis)
+            };
+            let mut rng = StdRng::seed_from_u64(0x51a7_a4e5 ^ (comp as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+            let dense: Vec<f64> = diag.iter().map(|&d| d.sqrt() * rng.random_range(0.5..1.0) * if rng.random::<bool>() { 1.0 } else { -1.0 }).collect();
+            let found = try_start(dense).or_else(|| {
+                (0..k).filter(|&s| diag[s] > 0.0).find_map(|s| {
+                    let mut v = vec![0.0; k];
+                    v[s] = 1.0;
+                    try_start(v)
+                })
+            });
+            let Some(axis) = found else { break; };
+            if comp + 1 < components {
+                let energy: f64 = rows.chunks_exact(k).map(|row| row.iter().zip(&axis).map(|(a, b)| a * b).sum::<f64>().powi(2)).sum();
+                remaining = (remaining - energy).max(0.0);
             }
-            // Orient by the highest-index nonzero coordinate, not the largest: magnitude ties resolve by
-            // rounding noise, and the k=2 axis must come out increasing in the positive rate.
-            let orient = axis.iter().rposition(|&value| value.abs() > 1e-12).unwrap_or(0);
-            if axis[orient] < 0.0 { for value in &mut axis { *value = -*value; } }
-            axes.push(axis);
+            axes.extend_from_slice(&axis);
         }
-        axes
+        axes.chunks_exact(k).map(<[f64]>::to_vec).collect()
     }
 }
 
-fn deflate(vec: &mut [f64], basis: &[Vec<f64>]) -> f64 {
+/// Two-pass modified Gram-Schmidt against `basis` (flat row-major vectors of length `vec.len()`), normalizing in place.
+pub(crate) fn orthonormalize(vec: &mut [f64], basis: &[f64], min_norm: f64) -> bool {
+    let dim = vec.len();
     for _ in 0..2 {
-        for axis in basis {
+        for axis in basis.chunks_exact(dim) {
             let overlap: f64 = vec.iter().zip(axis).map(|(v, a)| v * a).sum();
             for (v, &a) in vec.iter_mut().zip(axis) { *v -= overlap * a; }
         }
     }
-    vec.iter().map(|v| v * v).sum::<f64>().sqrt()
+    let norm = vec.iter().map(|v| v * v).sum::<f64>().sqrt();
+    if norm <= min_norm { return false; }
+    for v in vec { *v /= norm; }
+    true
 }
 
-fn class_agrees(
-    codes: &FitCodes, target: StatTarget<'_>, levels: usize, (early, later, floor): (&[usize], &[usize], u32), components: usize, minimum: f32) -> Vec<bool> {
-    if early.is_empty() || later.is_empty() { return vec![false; components]; }
-    let union = ClassProfiles::fit(codes, target, levels, early.iter().chain(later).copied());
-    let axes = union.axes(components);
-    let early = ClassProfiles::fit(codes, target, levels, early.iter().copied());
-    let late = ClassProfiles::fit(codes, target, levels, later.iter().copied());
-    (0..components).map(|component| {
-        let Some(axis) = axes.get(component) else { return false };
-        era_agreement(
-            levels, minimum, 0.0, |l| (early.totals[l] >= floor).then(|| early.dot(l, axis) as f32),
-            |l| (late.totals[l] > 0).then(|| (late.totals[l], late.dot(l, axis) as f32)))
-    }).collect()
-}
-
-fn regression_stats(
-    codes: &FitCodes, counts: &[u32], y: &[f32], floor: u32, agreement: Option<(&[usize], &[usize], u32)>, options: &EncoderOptions) -> Vec<(Vec<f32>, f32)> {
+fn regression_stats(codes: &FitCodes, counts: &[u32], y: &[f32], floor: u32, gate: &StatGate) -> Vec<(Vec<f32>, f32)> {
     let levels = counts.len();
-    if let Some((early, later, gate_floor)) = agreement && !stat_agrees(codes, y, levels, gate_floor, early, later, options.min_stat_agreement) {
+    if let StatGate::Eras { early, later, floor: gate_floor, minimum } = gate && !stat_agrees(codes, y, levels, *gate_floor, early, later, *minimum) {
         return Vec::new();
     }
-    let (mut sums, mut sumsqs) = (vec![0f64; levels], vec![0f64; levels]);
+    let (mut sums, mut sumsqs) = (vec![0f64; levels], if matches!(gate, StatGate::Reliability { .. }) { vec![0f64; levels] } else { Vec::new() });
     for (row, &val) in y.iter().enumerate() {
         let (value, code) = (val as f64, codes.at(row) as usize);
         sums[code] += value;
-        sumsqs[code] += value * value;
+        if !sumsqs.is_empty() { sumsqs[code] += value * value; }
     }
-    if agreement.is_none() && signal_reliability(counts, &sums, &sumsqs, floor) < options.min_stat_agreement { return Vec::new(); }
+    if let StatGate::Reliability { minimum, .. } = gate && signal_reliability(counts, &sums, &sumsqs, floor) < *minimum { return Vec::new(); }
     let prior = y.iter().sum::<f32>() / y.len().max(1) as f32;
     let means = counts.iter().zip(&sums).map(|(&count, &sum)| if count >= floor { (sum / count as f64) as f32 } else { prior }).collect();
     vec![(means, prior)]
@@ -862,42 +863,41 @@ fn signal_reliability(counts: &[u32], sums: &[f64], sumsqs: &[f64], floor: u32) 
     reliability_from_noise(&supported, within, None)
 }
 
-fn class_stats(
-    codes: &FitCodes, counts: &[u32], target: StatTarget<'_>, floor: u32, agreement: Option<(&[usize], &[usize], u32)>, reliability_sample: Option<&[usize]>,
-    options: &EncoderOptions) -> Vec<(Vec<f32>, f32)> {
+fn class_stats(codes: &FitCodes, counts: &[u32], target: StatTarget<'_>, floor: u32, gate: &StatGate, stat_components: usize) -> Vec<(Vec<f32>, f32)> {
     let max_components = match target {
         StatTarget::Classes { k, .. } => k.saturating_sub(1),
         StatTarget::MultiLabel { m, weights, .. } => weights.map_or(m, |w| w.iter().filter(|&&v| v > 0.0).count()), StatTarget::Regression(_) => unreachable!()
     };
-    let components = options.stat_components.min(max_components);
-    if components == 0 { return Vec::new(); }
-    let era_pass = (options.min_stat_agreement > 0.0).then_some(agreement).flatten()
-        .map(|gate| class_agrees(codes, target, counts.len(), gate, components, options.min_stat_agreement));
-    let needed = match &era_pass { Some(pass) => pass.iter().rposition(|&ok| ok).map_or(0, |i| i + 1), None => components };
-    if needed == 0 { return Vec::new(); }
+    let components = stat_components.min(max_components);
+    if components == 0 || matches!(gate, StatGate::Eras { early, later, .. } if early.is_empty() || later.is_empty()) { return Vec::new(); }
     let profiles = ClassProfiles::fit(codes, target, counts.len(), 0..codes.len());
-    let axes = profiles.axes(needed);
-    axes.into_iter().enumerate().filter(|(i, axis)| match &era_pass {
-        Some(pass) => pass[*i],
-        None => options.min_stat_agreement == 0.0 || profiles.reliability(codes, target, floor, axis, reliability_sample) >= options.min_stat_agreement,
-    }).map(|(_, axis)| (profiles.project(floor, &axis), 0.0)).collect()
+    let axes = profiles.axes(components);
+    if axes.is_empty() { return Vec::new(); }
+    let kept: Vec<_> = match gate {
+        StatGate::Off => axes,
+        StatGate::Reliability { sample, minimum } => axes.into_iter().filter(|axis| profiles.reliability(floor, axis, sample.as_deref()) >= *minimum).collect(),
+        StatGate::Eras { early, later, floor: gate_floor, minimum } => {
+            let early_p = ClassProfiles::fit(codes, target, counts.len(), early.iter().copied());
+            let late_p = ClassProfiles::fit(codes, target, counts.len(), later.iter().copied());
+            axes.into_iter().filter(|axis| {
+                era_agreement(
+                    counts.len(), *minimum, 0.0, |l| (early_p.totals[l] >= *gate_floor).then(|| early_p.dot(l, axis) as f32),
+                    |l| (late_p.totals[l] > 0).then(|| (late_p.totals[l], late_p.dot(l, axis) as f32)))
+            }).collect()
+        }
+    };
+    kept.into_iter().map(|axis| (profiles.project(floor, &axis), 0.0)).collect()
 }
 
-fn derived_features(
-    fitted: &mut FittedColumn, target: Option<&StatTarget<'_>>, eras: Option<&(Vec<usize>, Vec<usize>)>, reliability_sample: Option<&[usize]>,
-    options: &EncoderOptions) {
+fn derived_features(fitted: &mut FittedColumn, target: Option<&StatTarget<'_>>, gate: &StatGate, options: &EncoderOptions) {
     let Some(FittedEncoding { codes, .. }) = fitted.encodings.first() else { return };
     if fitted.counts.len() < MIN_STAT_CARDINALITY { return; }
     let floor = options.min_rows_per_level as u32;
     if fitted.counts.iter().filter(|&&count| count >= floor).count() < MIN_STAT_CARDINALITY { return; }
-    let agreement = eras.map(|(early, later)| {
-        let sampled = early.len() + later.len();
-        (early.as_slice(), later.as_slice(), (floor as usize * sampled).div_ceil(codes.len()).max(1) as u32)
-    });
     let stats = match target {
-        Some(StatTarget::Regression(y)) => regression_stats(codes, &fitted.counts, y, floor, agreement, options),
+        Some(StatTarget::Regression(y)) => regression_stats(codes, &fitted.counts, y, floor, gate),
         Some(&target @ (StatTarget::Classes { .. } | StatTarget::MultiLabel { .. })) => {
-            class_stats(codes, &fitted.counts, target, floor, agreement, reliability_sample, options)
+            class_stats(codes, &fitted.counts, target, floor, gate, options.stat_components)
         }
         None => Vec::new(),
     };
@@ -923,7 +923,7 @@ fn derived_features(
     }
 }
 
-fn fit_date_part(base: DateBase, part: u8, name: String) -> FittedColumn {
+fn fit_date_part(base: DateBase, part: u8, name: String, source: InputColumn) -> FittedColumn {
     let values: Vec<f32> = base.distinct.iter().map(|&value| date_value(value, part)).collect();
     let (mut table, unique) = fit_float_ranks(&values);
     let mut counts = vec![0u32; unique.len() + 1];
@@ -933,44 +933,46 @@ fn fit_date_part(base: DateBase, part: u8, name: String) -> FittedColumn {
     }
     if counts[unique.len()] > 0 { table.push(unique.len() as u32); }
     else { counts.pop(); }
-    finish_column(name, Values::Numeric(unique), FitCodes::Projected { base: base.codes, table }, counts, true)
+    finish_column(name, source, Values::Numeric(unique), FitCodes::Projected { base: base.codes, table }, counts, true)
 }
 
-fn fit_numeric(values: impl Iterator<Item = Option<f32>> + Clone, name: String) -> Result<FittedColumn, ForestError> {
+fn fit_numeric(values: impl Iterator<Item = Option<f32>> + Clone, name: String, source: InputColumn) -> Result<FittedColumn, ForestError> {
     let (mut observed, mut all_int) = (Vec::new(), true);
     for v in values.clone().flatten() {
         if !v.is_finite() { return Err(ForestError::new(format!("column {name:?} contains a non-finite numeric value"))); }
         all_int &= v.fract() == 0.0;
         observed.push(v);
     }
-    if observed.is_empty() { return Ok(empty_fitted_column(name)); }
+    if observed.is_empty() { return Ok(empty_fitted_column(name, source)); }
     let unique = distinct_floats(observed);
     let (codes, counts) = level_codes(values, unique.len(), |v| unique.binary_search_by(|c| c.total_cmp(&v)).unwrap());
-    Ok(finish_column(name, Values::Numeric(unique), codes, counts, all_int))
+    Ok(finish_column(name, source, Values::Numeric(unique), codes, counts, all_int))
 }
 
-fn fit_text(distinct: HashSet<&str>, name: String, natural: bool, encode: impl FnOnce(&HashMap<&str, usize>) -> (FitCodes, Vec<u32>)) -> FittedColumn {
-    if distinct.is_empty() { return empty_fitted_column(name); }
+fn fit_text(
+    distinct: HashSet<&str>, name: String, source: InputColumn, natural: bool, encode: impl FnOnce(&HashMap<&str, usize>) -> (FitCodes, Vec<u32>)
+) -> FittedColumn {
+    if distinct.is_empty() { return empty_fitted_column(name, source); }
     let mut unique: Vec<String> = distinct.into_iter().map(str::to_owned).collect();
     unique.sort_unstable_by(|left, right| level_cmp(natural, left, right));
     let levels: HashMap<&str, usize> = unique.iter().enumerate().map(|(i, l)| (l.as_str(), i)).collect();
     let (codes, counts) = encode(&levels);
-    finish_column(name, Values::Text(unique), codes, counts, false)
+    finish_column(name, source, Values::Text(unique), codes, counts, false)
 }
 
-fn fit_column(col: &ArrowCol<'_>, name: String, natural: bool) -> Result<FittedColumn, ForestError> {
+fn fit_column(col: &ArrowCol<'_>, name: String, source: InputColumn, natural: bool) -> Result<FittedColumn, ForestError> {
     match col {
-        ArrowCol::F32(a, mk) => fit_numeric(f32_iter(a, *mk), name),
+        ArrowCol::F32(a, mk) => fit_numeric(f32_iter(a, *mk), name, source),
         ArrowCol::Str(s) => {
-            if let Some(parsed) = try_parse_numeric(s, &name)? { return fit_numeric(parsed.iter().copied(), name); }
+            if let Some(parsed) = try_parse_numeric(s, &name)? { return fit_numeric(parsed.iter().copied(), name, source); }
             let distinct = s.iter().flatten().collect();
-            Ok(fit_text(distinct, name, natural, |levels| level_codes(s.iter(), levels.len(), |l| levels[l])))
+            Ok(fit_text(distinct, name, source, natural, |levels| level_codes(s.iter(), levels.len(), |l| levels[l])))
         }
         ArrowCol::Dict { keys, values } => {
             let mut seen = vec![false; values.len()];
             for r in 0..keys.len() { if !keys.is_null(r) && let Ok(k) = usize::try_from(keys.value(r)) && k < seen.len() { seen[k] = true; } }
             let distinct = values.iter().zip(&seen).filter_map(|(v, &used)| used.then_some(v).flatten()).collect();
-            Ok(fit_text(distinct, name, natural, |levels| {
+            Ok(fit_text(distinct, name, source, natural, |levels| {
                 let map: Vec<_> = values.iter().map(|v| v.and_then(|s| levels.get(s).copied())).collect();
                 level_codes((0..keys.len()).map(|r| dict_at(keys, &map, r).copied()), levels.len(), |i| i)
             }))
@@ -1041,43 +1043,42 @@ impl Encoder {
         if options.order_column.is_some_and(|index| index >= names.len()) { return Err(ForestError::new("order column is out of range")); }
         let auto_dates = options.date_columns.is_none();
         let date_columns = match options.date_columns { Some(dates) => dates.to_vec(), None => detect_dates(batch, &markers, options.seed)? };
-        let date_parts = date_layout(&names, &date_columns)?;
+        let mut seen_dates = HashSet::with_capacity(date_columns.len());
+        for (index, format) in &date_columns {
+            let name = names.get(*index).ok_or_else(|| ForestError::new("date column is out of range"))?;
+            if !seen_dates.insert(*index) { return Err(ForestError::new(format!("date column {name:?} is already configured"))); }
+            if format.is_empty() { return Err(ForestError::new(format!("date column {name:?} must have a non-empty format"))); }
+        }
         if let Some(target) = &target { validate_target(target, rows)?; }
         let date_indices: Vec<_> = date_columns.iter().map(|(index, _)| *index).collect();
         let columns: Vec<ArrowCol<'_>> = batch.columns().par_iter().zip(&markers).enumerate()
             .map(|(index, (array, marker))| arrow_col(array, marker, date_indices.contains(&index))).collect::<Result<_, _>>()?;
         let reserved: Vec<_> = date_indices.iter().copied().chain(options.order_column).collect();
-        let bundles = automatic_bundles(&columns, &names, &reserved, date_parts.iter().map(|(_, name)| name.as_str()), options.seed);
-        let grouped: HashSet<_> = bundles.iter().flat_map(|(source, _)| source.indices(&[])).copied().chain(date_indices).collect();
-        let direct = names.iter().cloned().enumerate().filter(|(i, _)| !grouped.contains(i)).map(|(i, name)| (InputColumn::Direct(i), name));
-        let (input_columns, logical_names): (Vec<_>, Vec<_>) = direct.chain(bundles).chain(date_parts).unzip();
+        let bundles = detect_bundles(&columns, &reserved, options.seed);
+        let layout = logical_layout(&names, &date_columns, bundles);
         // A date's last part is its elapsed seconds.
-        let order = options.order_column.map(|index| input_columns.iter().rposition(|source| source.indices(&date_columns) == [index]).unwrap());
+        let order = options.order_column.map(|index| layout.iter().rposition(|(source, _)| source.indices(&date_columns) == [index]).unwrap());
         let dates: Vec<DateBase> = date_columns.iter().map(|(index, format)| {
             let (codes, distinct) = date_base_codes(&parse_dates(&columns[*index], format));
             DateBase { codes: codes.into(), distinct: distinct.into() }
         }).collect();
         let natural_sort = options.stats.natural_sort;
-        let mut fitted: Vec<FittedColumn> = input_columns.par_iter().zip(logical_names).map(|(source, name)| match source {
-            InputColumn::Direct(index) => fit_column(&columns[*index], name, natural_sort),
-            InputColumn::Bundle { indices, categories } => {
+        let mut fitted: Vec<FittedColumn> = layout.into_par_iter().map(|(source, name)| match &source {
+            InputColumn::Direct(index) => fit_column(&columns[*index], name, source, natural_sort),
+            InputColumn::Bundle(indices) => {
                 let members: Vec<_> = indices.iter().map(|&i| &columns[i]).collect();
                 let codes = collapse_bundle(&members, &name)?;
-                let labels: Vec<_> = std::iter::once("(none)".to_owned()).chain(categories.iter().cloned()).collect();
+                let labels: Vec<_> = std::iter::once("(none)".to_owned()).chain(indices.iter().map(|&i| names[i].clone())).collect();
                 let (codes, counts) = level_codes(codes.into_iter(), labels.len(), |code| code as usize);
-                Ok(finish_column(name, Values::Categorical(labels), codes, counts, false))
+                Ok(finish_column(name, source, Values::Categorical(labels), codes, counts, false))
             }
-            InputColumn::DatePart { date, part } => Ok(fit_date_part(dates[*date].clone(), *part, name)),
+            InputColumn::DatePart { date, part } => Ok(fit_date_part(dates[*date].clone(), *part, name, source)),
         }).collect::<Result<_, _>>()?;
         let stat_target = target.as_ref().filter(|_| options.stats.target_statistics);
         let order_codes = order.filter(|_| stat_target.is_some()).map(|position| fitted[position].order()).transpose()?;
-        let era_rows = options.agreement_sample_rows.unwrap_or(rows);
-        let eras = order_codes.map(|codes| ordered_eras(codes.base_and_table().0, era_rows, options.seed));
         if stat_target.is_some() || options.stats.frequency {
-            let sample_limit = era_rows.min(MAX_RELIABILITY_SAMPLE);
-            let reliability_sample = (eras.is_none() && rows > sample_limit && matches!(stat_target, Some(StatTarget::MultiLabel { .. })))
-                .then(|| crate::forest::uniform_sample_indices(rows, sample_limit, options.seed, 0x51a7_0003));
-            fitted.par_iter_mut().for_each(|fitted| derived_features(fitted, stat_target, eras.as_ref(), reliability_sample.as_deref(), &options.stats));
+            let gate = StatGate::new(stat_target, order_codes, options.agreement_sample_rows.unwrap_or(rows), rows, options.seed, &options.stats);
+            fitted.par_iter_mut().for_each(|fitted| derived_features(fitted, stat_target, &gate, &options.stats));
         }
         let mut physical: Vec<&Arc<[u32]>> = Vec::new();
         let mut projections = Vec::new();
@@ -1097,7 +1098,7 @@ impl Encoder {
             fitted.column.encodings = fitted.encodings.into_iter().map(|encoding| encoding.kind).collect();
             if fitted.column.stats.is_none() && let Values::Numeric(values) = &mut fitted.column.values { *values = Vec::new(); }
             fitted.column
-        }).collect(), input_names: names, markers, input_columns, date_columns, allow_new_missing: options.allow_new_missing, natural_sort, auto_dates };
+        }).collect(), input_names: names, markers, date_columns, allow_new_missing: options.allow_new_missing, natural_sort, auto_dates };
         Ok((encoder, encoded))
     }
 
@@ -1115,9 +1116,9 @@ impl Encoder {
         let (rows, encoded_cols) = (batch.num_rows(), self.n_features());
         if encoded_cols == 0 { return Ok(Array2::zeros((rows, 0))); }
         let (mut used_dates, mut tasks, mut offset, mut heavy) = (vec![false; self.date_columns.len()], Vec::with_capacity(self.columns.len()), 0, 0usize);
-        for (i, (column, source)) in self.columns.iter().zip(&self.input_columns).enumerate() {
+        for (i, column) in self.columns.iter().enumerate() {
             if column.encodings.is_empty() { continue; }
-            match source {
+            match &column.source {
                 InputColumn::DatePart { date, .. } => used_dates[*date] = true,
                 InputColumn::Direct(idx)
                     if matches!(
@@ -1132,11 +1133,11 @@ impl Encoder {
         let parallel = rows * encoded_cols >= 4_096;
         let dates = self.parse_date_columns(batch, &used_dates)?;
         let prep = |&(offset, i): &(usize, usize)| -> Result<ActiveColumn<'_>, ForestError> {
-            let (column, source) = (&self.columns[i], &self.input_columns[i]);
-            let allow_missing = column.had_missing || self.allow_new_missing || matches!(source, InputColumn::DatePart { .. });
-            let src = match source {
+            let column = &self.columns[i];
+            let allow_missing = column.had_missing || self.allow_new_missing || matches!(column.source, InputColumn::DatePart { .. });
+            let src = match &column.source {
                 InputColumn::Direct(idx) => prepare_direct(batch.column(*idx), &self.markers[*idx], column, self.natural_sort)?,
-                InputColumn::Bundle { indices, .. } => Prepared::Bundle(self.collapse_bundle_arrow(batch, indices, &column.name)?),
+                InputColumn::Bundle(indices) => Prepared::Bundle(self.collapse_bundle_arrow(batch, indices, &column.name)?),
                 InputColumn::DatePart { date, part } => Prepared::DatePart(&dates[*date], *part),
             };
             Ok(ActiveColumn { offset, column, allow_missing, natural: self.natural_sort, src })
@@ -1157,7 +1158,7 @@ impl Encoder {
     }
 
     pub(crate) fn validate_loaded(&self) -> Result<(), ForestError> {
-        if self.input_names.is_empty() || self.markers.len() != self.input_names.len() || self.input_columns.len() != self.columns.len() {
+        if self.input_names.is_empty() || self.markers.len() != self.input_names.len() {
             return Err(ForestError::new("saved preprocessing schema dimensions are invalid"));
         }
         let mut seen_dates = HashSet::with_capacity(self.date_columns.len());
@@ -1166,8 +1167,8 @@ impl Encoder {
                 return Err(ForestError::new("saved date column configuration is invalid"));
             }
         }
-        for (source, column) in self.input_columns.iter().zip(&self.columns) {
-            match source {
+        for column in &self.columns {
+            match &column.source {
                 InputColumn::Direct(index) if *index >= self.input_names.len() => { return Err(ForestError::new("saved input column index is out of range")); }
                 InputColumn::DatePart { date, part } if *date >= self.date_columns.len() || *part as usize >= DATE_PARTS.len() => {
                     return Err(ForestError::new("saved date part index is out of range"));
@@ -1175,9 +1176,9 @@ impl Encoder {
                 InputColumn::DatePart { .. } if !matches!(column.values, Values::Numeric(_)) => {
                     return Err(ForestError::new("saved date part column must be numeric"));
                 }
-                InputColumn::Bundle { indices, categories }
-                    if indices.len() < 2 || indices.len() != categories.len() || indices.iter().any(|&index| index >= self.input_names.len())
-                        || !matches!(column.values, Values::Categorical(_)) || column.cardinality != categories.len() + 1 =>
+                InputColumn::Bundle(indices)
+                    if indices.len() < 2 || indices.iter().any(|&index| index >= self.input_names.len()) || !matches!(column.values, Values::Categorical(_))
+                        || column.cardinality != indices.len() + 1 =>
                 { return Err(ForestError::new("saved automatic bundle is invalid")); }
                 _ => {}
             }
@@ -1208,7 +1209,7 @@ impl Encoder {
 
     /// Each fitted logical column and the original input positions it draws from.
     pub fn columns_with_inputs(&self) -> impl Iterator<Item = (&Column, &[usize])> {
-        self.columns.iter().zip(self.input_columns.iter().map(|source| source.indices(&self.date_columns)))
+        self.columns.iter().map(|column| (column, column.source.indices(&self.date_columns)))
     }
 
     pub fn input_names(&self) -> &[String] { &self.input_names }
@@ -1221,8 +1222,8 @@ impl Encoder {
     pub fn date_columns(&self) -> &[(usize, String)] { &self.date_columns }
 
     pub fn bundle_layout(&self) -> Vec<(String, Vec<usize>, Vec<String>)> {
-        self.input_columns.iter().zip(&self.columns).filter_map(|(source, column)| match source {
-            InputColumn::Bundle { indices, categories } => Some((column.name.clone(), indices.clone(), categories.clone())), _ => None
+        self.columns.iter().filter_map(|column| match (&column.source, &column.values) {
+            (InputColumn::Bundle(indices), Values::Categorical(labels)) => Some((column.name.clone(), indices.clone(), labels[1..].to_vec())), _ => None
         }).collect()
     }
 
@@ -1253,12 +1254,12 @@ impl Encoder {
             None => (0..self.columns.len()).collect(),
         };
         let mut used_dates = vec![false; self.date_columns.len()];
-        for &i in &indices { if let InputColumn::DatePart { date, .. } = self.input_columns[i] { used_dates[date] = true; } }
+        for &i in &indices { if let InputColumn::DatePart { date, .. } = self.columns[i].source { used_dates[date] = true; } }
         let parsed = self.parse_date_columns(batch, &used_dates)?;
         indices.par_iter().map(|&i| {
-            let (column, source) = (&self.columns[i], &self.input_columns[i]);
-            match source {
-                InputColumn::Bundle { indices, .. } => {
+            let column = &self.columns[i];
+            match &column.source {
+                InputColumn::Bundle(indices) => {
                     let Values::Categorical(labels) = &column.values else { unreachable!() };
                     let codes = self.collapse_bundle_arrow(batch, indices, &column.name)?;
                     Ok(codes.into_iter().map(|c| c.map_or(SavedValue::Null, |c| SavedValue::Text(labels[c as usize].clone()))).collect())

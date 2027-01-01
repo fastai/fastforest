@@ -5,13 +5,13 @@ use rand::{RngExt, SeedableRng};
 use rayon::prelude::*;
 use std::{fmt, slice::from_ref};
 
-use crate::Encoder;
 use crate::ensemble::{FittedTrees, Oob, OutputLayout, TrainingTree, fit_trees};
 use crate::mean_split::MeanTally;
 use crate::prediction::{PredictionTree, append_matrix, arrow_blocks};
 use crate::projection::EncodedData;
 use crate::split::SplitFinder;
 use crate::tree::{TreeNode, grow_tree, native_leaf, native_nodes, structure, training_leaf, walk_native};
+use crate::{Encoder, Task};
 
 const CAPPED_SQRT_CROSSOVER: usize = 180;
 
@@ -89,7 +89,7 @@ impl Config {
 
     pub(crate) fn resolved_bootstrap_fraction(&self) -> f32 { self.bootstrap_fraction.unwrap_or(if self.oob { 0.8 } else { 1.0 }) }
 
-    pub(crate) fn validate(&self) -> Result<(), ForestError> {
+    pub(crate) fn validate(&self, task: Task) -> Result<(), ForestError> {
         if self.n_trees == 0 { return Err(ForestError::new("n_trees must be greater than zero")); }
         if self.min_node_size < 2 { return Err(ForestError::new("min_node_size must be at least 2")); }
         let bootstrap_fraction = self.resolved_bootstrap_fraction();
@@ -112,6 +112,16 @@ impl Config {
         }
         if self.max_labels == Some(0) { return Err(ForestError::new("max_labels must be greater than zero")); }
         self.max_features.validate()?;
+        let default = Self::default();
+        if task != Task::Regression && self.split_prior_rows != default.split_prior_rows {
+            return Err(ForestError::new("split_prior_rows applies only to regression"));
+        }
+        if task != Task::Classification && self.class_weight_power != default.class_weight_power {
+            return Err(ForestError::new("class_weight_power applies only to single-target classification; use label_weights for multi-label"));
+        }
+        if task != Task::MultiLabel && (self.max_labels != default.max_labels || self.multilabel_split != default.multilabel_split) {
+            return Err(ForestError::new("max_labels and multilabel_split apply only to multi-label classification"));
+        }
         Ok(())
     }
 }
@@ -185,15 +195,17 @@ impl Forest {
     pub fn fit_batch(
         x: &EncodedData, y: ArrayView1<'_, f32>, configs: &[Config], oob_rows: Option<usize>, tracking: Option<&[usize]>) -> Result<Vec<Self>, ForestError> {
         if y.iter().any(|v| !v.is_finite()) { return Err(ForestError::new("targets must all be finite")); }
-        let fits = fit_trees(x, y.len(), OutputLayout { leaf_outputs: 1, sample_scale: 1 }, configs, oob_rows, tracking, |x, rows, config, rng| {
-            let mut finder = SplitFinder::new(x, config, MeanTally::new(y, config.split_prior_rows));
-            let (nodes, gains) = grow_tree(x, rows, |rows, value| {
-                let branch = finder.find(rows, rng);
-                *value = if branch.is_some() { finder.tally.mean() } else { rows.iter().map(|&row| y[row as usize]).sum::<f32>() / rows.len() as f32 };
-                branch
-            });
-            (Tree { nodes }, gains)
-        })?;
+        let fits = fit_trees(
+            x, y.len(), OutputLayout { task: Task::Regression, leaf_outputs: 1, sample_scale: 1 }, configs, oob_rows, tracking, |_| (),
+            |x, rows, config, _, rng| {
+                let mut finder = SplitFinder::new(x, config, MeanTally::new(y, config.split_prior_rows));
+                let (nodes, gains) = grow_tree(x, rows, |rows, value| {
+                    let branch = finder.find(rows, rng);
+                    *value = if branch.is_some() { finder.tally.mean() } else { rows.iter().map(|&row| y[row as usize]).sum::<f32>() / rows.len() as f32 };
+                    branch
+                });
+                (Tree { nodes }, gains)
+            })?;
         Ok(fits.into_iter().map(|fitted| Self { fitted }).collect())
     }
 
@@ -292,9 +304,9 @@ impl fmt::Display for ForestError { fn fmt(&self, f: &mut fmt::Formatter<'_>) ->
 impl std::error::Error for ForestError {}
 
 /// Checks everything about a batch of fits except its targets. `tracking` replaces the OOB sample that each configuration would draw.
-pub(crate) fn validate_fits(configs: &[Config], oob_sample: Option<usize>, tracking: Option<&[usize]>, n_rows: usize) -> Result<(), ForestError> {
+pub(crate) fn validate_fits(configs: &[Config], task: Task, oob_sample: Option<usize>, tracking: Option<&[usize]>, n_rows: usize) -> Result<(), ForestError> {
     if configs.is_empty() { return Err(ForestError::new("batch must contain at least one configuration")); }
-    configs.iter().try_for_each(Config::validate)?;
+    configs.iter().try_for_each(|config| config.validate(task))?;
     if oob_sample == Some(0) { return Err(ForestError::new("OOB evaluation rows must be greater than zero")); }
     if let Some(rows) = tracking {
         if configs.iter().any(|config| !config.oob) { return Err(ForestError::new("tracking rows require oob=true")); }
@@ -309,13 +321,18 @@ pub(crate) fn validate_prediction_data(x: ArrayView2<'_, f32>, n_features: usize
     Ok(())
 }
 
-pub(crate) fn sample_rows(n_rows: usize, config: &Config, rng: &mut StdRng) -> Vec<u32> {
+pub(crate) fn tree_sample_size(n_rows: usize, config: &Config) -> usize {
     let mut sample_size = config.sample_rows.unwrap_or_else(|| {
         let mut size = ((n_rows as f32 * config.resolved_bootstrap_fraction()) as usize).max(1);
         if let Some(max) = config.bootstrap_max { size = size.min(max); }
         size
     });
     if !config.replacement { sample_size = sample_size.min(n_rows); }
+    sample_size
+}
+
+pub(crate) fn sample_rows(n_rows: usize, config: &Config, rng: &mut StdRng) -> Vec<u32> {
+    let sample_size = tree_sample_size(n_rows, config);
     if config.replacement { (0..sample_size).map(|_| u32::try_from(rng.random_range(0..n_rows)).unwrap()).collect() } else {
         rand::seq::index::sample(rng, n_rows, sample_size).into_vec().into_iter().map(|row| u32::try_from(row).unwrap()).collect()
     }

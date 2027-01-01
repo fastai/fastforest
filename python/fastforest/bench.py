@@ -163,8 +163,8 @@ def _make_forest(name, task, missing_values, seed, ff_kwargs):
     params = dict(ff_kwargs, seed=seed, missing_values=missing_values)
     classifier = task in ("classification", "multilabel")
     if classifier: params.pop("split_prior_rows", None)
-    else:
-        params.pop("class_weight_power", None)
+    if task != "classification": params.pop("class_weight_power", None)
+    if task != "multilabel":
         params.pop("max_labels", None)
         params.pop("multilabel_split", None)
     if name == "FastForest": return (FastForestClassifier if classifier else FastForest)(**params)

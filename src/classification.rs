@@ -4,14 +4,14 @@ use rand::rngs::StdRng;
 use rayon::prelude::*;
 use std::slice::from_ref;
 
-use crate::class_split::{ClassTally, MultiLabelTally, ProjectionTally};
+use crate::class_split::{ClassTally, LabelSetup, MultiLabelTally, ProjectionTally, n_log_n_table};
 use crate::ensemble::{FittedTrees, Oob, OutputLayout, TrainingTree, fit_trees};
 use crate::forest::validate_prediction_data;
 use crate::prediction::{PredictionTree, append_matrix, arrow_blocks, row_block_size};
 use crate::projection::EncodedData;
 use crate::split::{SplitFinder, Tally};
 use crate::tree::{TreeNode, grow_tree, native_leaf, native_nodes, structure, training_leaf};
-use crate::{Config, Encoder, ForestError, MultiLabelSplit};
+use crate::{Config, Encoder, ForestError, MultiLabelSplit, Task};
 
 pub(crate) fn validate_label_weights(weights: &[f32], n_labels: usize) -> Result<(), ForestError> {
     if weights.len() != n_labels { return Err(ForestError::new(format!("expected {n_labels} label weights, got {}", weights.len()))); }
@@ -83,8 +83,9 @@ impl ClassifierForest {
         if n_classes < 2 { return Err(ForestError::new("classification requires at least two classes")); }
         if y.iter().any(|&class| class as usize >= n_classes) { return Err(ForestError::new("targets contain a class outside 0..n_classes")); }
         let fits = fit_trees(
-            x, y.len(), OutputLayout { leaf_outputs: n_classes, sample_scale: n_classes - 1 }, configs, oob_rows, tracking, |x, rows, config, rng| {
-                let finder = SplitFinder::new(x, config, ClassTally::new(y, rows, n_classes, config));
+            x, y.len(), OutputLayout { task: Task::Classification, leaf_outputs: n_classes, sample_scale: n_classes - 1 }, configs, oob_rows, tracking,
+            |config| n_log_n_table(x.n_rows(), config), |x, rows, config, n_log_n, rng| {
+                let finder = SplitFinder::new(x, config, ClassTally::new(y, rows, n_classes, config, n_log_n));
                 grow_class_tree(x, rows, n_classes, finder, rng, |rows, leaf| {
                     for &row in rows { leaf[y[row as usize] as usize] += 1.0; }
                 })
@@ -111,23 +112,23 @@ impl ClassifierForest {
         let n_rows = y.nrows();
         let has_varying = n_rows > 1 && y_slice[n_labels..].chunks_exact(n_labels).any(|row| row != &y_slice[..n_labels]);
         if !has_varying { return Err(ForestError::new("multi-label classification requires at least one non-constant label")); }
-        let fits = fit_trees(x, n_rows, OutputLayout { leaf_outputs: n_labels, sample_scale: 1 }, configs, oob_rows, tracking, |x, rows, config, rng| {
-            let accumulate = |rows: &[u32], leaf: &mut [f32]| {
-                for &row in rows {
-                    for (prob, &val) in leaf.iter_mut().zip(&y_slice[row as usize * n_labels..(row as usize + 1) * n_labels]) { *prob += val as f32; }
+        let fits = fit_trees(
+            x, n_rows, OutputLayout { task: Task::MultiLabel, leaf_outputs: n_labels, sample_scale: 1 }, configs, oob_rows, tracking,
+            |config| LabelSetup::new(y_slice, n_labels, label_weights, n_rows, config), |x, rows, config, setup, rng| {
+                let accumulate = |rows: &[u32], leaf: &mut [f32]| {
+                    for &row in rows {
+                        for (prob, &val) in leaf.iter_mut().zip(&y_slice[row as usize * n_labels..(row as usize + 1) * n_labels]) { *prob += val as f32; }
+                    }
+                };
+                match config.multilabel_split {
+                    MultiLabelSplit::EntropyUnweighted => {
+                        grow_class_tree(x, rows, n_labels, SplitFinder::new(x, config, MultiLabelTally::new(setup)), rng, accumulate)
+                    }
+                    MultiLabelSplit::GaussianNodeStd => {
+                        grow_class_tree(x, rows, n_labels, SplitFinder::new(x, config, ProjectionTally::new(setup)), rng, accumulate)
+                    }
                 }
-            };
-            match config.multilabel_split {
-                MultiLabelSplit::EntropyUnweighted => {
-                    let tally = MultiLabelTally::new(y_slice, n_labels, label_weights, config);
-                    grow_class_tree(x, rows, n_labels, SplitFinder::new(x, config, tally), rng, accumulate)
-                }
-                MultiLabelSplit::GaussianNodeStd => {
-                    let tally = ProjectionTally::new(y_slice, n_labels, label_weights, config);
-                    grow_class_tree(x, rows, n_labels, SplitFinder::new(x, config, tally), rng, accumulate)
-                }
-            }
-        })?;
+            })?;
         Ok(fits.into_iter().map(|fitted| Self { fitted, n_classes: n_labels, multilabel: true }).collect())
     }
 

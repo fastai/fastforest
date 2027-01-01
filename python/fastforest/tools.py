@@ -227,7 +227,7 @@ class _Sweep:
 
     def config(self, i, pool):
         from .core import _native_config
-        return _native_config(self.configs[i][1], self.plan(i, pool.sample_scale), self.seed, self.oob, pool.multilabel)
+        return _native_config(self.configs[i][1], self.plan(i, pool.sample_scale), self.seed, self.oob)
 
 def screen(model, X, y, configs=None, trees=8, seed=None):
     "Fit one encoded, parallel OOB batch per encoder setting and return forest-configuration diagnostics."

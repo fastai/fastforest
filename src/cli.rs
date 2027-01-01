@@ -4,9 +4,9 @@ use std::str::FromStr;
 
 use clap::{Args, Parser, Subcommand};
 
+use crate::csv_view::{CsvSample, CsvViewOptions, view_csv};
 use crate::{
-    CsvSample, CsvViewOptions, FileFitOptions, ForestError, MaxFeatures, MultiLabelSplit, SavedModel, SavedValue, Task, compile_model, convert_csv_to_arrow,
-    fit_file, predict_file, view_csv,
+    FileFitOptions, ForestError, MaxFeatures, MultiLabelSplit, SavedModel, SavedValue, Task, compile_model, convert_csv_to_arrow, fit_file, predict_file,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -76,7 +76,7 @@ struct ConvertCommand { input: PathBuf, #[arg(short, long)] output: PathBuf, #[a
 struct ViewCommand {
     input: PathBuf, #[arg(long, value_delimiter = ',')] cols: Vec<String>, #[arg(long, conflicts_with = "sample")] rows: Option<usize>,
     #[arg(long, default_value_t = 0, conflicts_with = "sample")] start: usize, #[arg(long, conflicts_with = "sample")] end: Option<usize>,
-    #[arg(long, conflicts_with = "rows")] sample: Option<CsvSample>, #[arg(long, default_value_t = 42)] seed: u64
+    #[arg(long)] sample: Option<CsvSample>, #[arg(long, default_value_t = 42)] seed: u64
 }
 
 #[derive(Debug, Args)]
@@ -109,13 +109,6 @@ fn parse_command<C, I, T>(args: I) -> Result<Option<C>, ForestError> where C: Pa
 
 impl FitCommand {
     fn run(self) -> Result<(), ForestError> {
-        if self.task != Task::Regression && self.split_prior_rows.is_some() { return Err(ForestError::new("split_prior_rows applies only to regression")); }
-        if self.task != Task::Classification && self.class_weight_power.is_some() {
-            return Err(ForestError::new("class_weight_power applies only to single-target classification; use label_weights for multi-label"));
-        }
-        if self.task != Task::MultiLabel && (self.max_labels.is_some() || self.multilabel_split.is_some()) {
-            return Err(ForestError::new("max_labels and multilabel_split apply only to multi-label classification"));
-        }
         let mut options = FileFitOptions::for_task(self.task);
         options.targets = self.target;
         options.n_trees = self.n_trees;
@@ -153,14 +146,15 @@ pub fn run<I, T>(args: I) -> Result<(), ForestError> where I: IntoIterator<Item 
     }
 }
 
+pub fn format_view<I, T>(args: I) -> Result<Option<String>, ForestError> where I: IntoIterator<Item = T>, T: Into<OsString> + Clone {
+    let Some(command) = parse_command::<ViewCommand, _, _>(args)? else { return Ok(None); };
+    Ok(Some(view_csv(
+        command.input,
+        &CsvViewOptions { columns: command.cols, rows: command.rows, start: command.start, end: command.end, sample: command.sample, seed: command.seed })?))
+}
+
 pub fn run_view<I, T>(args: I) -> Result<(), ForestError> where I: IntoIterator<Item = T>, T: Into<OsString> + Clone {
-    let Some(command) = parse_command::<ViewCommand, _, _>(args)? else { return Ok(()); };
-    print!(
-        "{}", view_csv(
-            command.input,
-            &CsvViewOptions { columns: command.cols, rows: command.rows, start: command.start, end: command.end, sample: command.sample, seed: command.seed }
-        )?
-    );
+    if let Some(output) = format_view(args)? { print!("{output}"); }
     Ok(())
 }
 
