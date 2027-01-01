@@ -5,9 +5,10 @@ use std::sync::Arc;
 
 use arrow_array::builder::StringBuilder;
 use arrow_array::cast::AsArray;
-use arrow_array::types::{Float32Type, Float64Type, Int64Type, UInt8Type, UInt64Type};
-use arrow_array::{Array, ArrayRef, Float32Array, RecordBatch, StringArray, UInt8Array, UInt32Array};
-use arrow_cast::display::{ArrayFormatter, FormatOptions};
+use arrow_array::types::{Float32Type, Float64Type, Int32Type, Int64Type, UInt8Type, UInt64Type};
+use arrow_array::{
+    Array, ArrayRef, BooleanArray, Float32Array, Float64Array, Int32Array, Int64Array, RecordBatch, StringArray, UInt8Array, UInt32Array, UInt64Array,
+};
 use arrow_ipc::reader::FileReader;
 use arrow_ipc::writer::FileWriter;
 use arrow_schema::{DataType, Field, Schema};
@@ -17,7 +18,7 @@ use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 
 use crate::forest::uniform_sample_indices;
-use crate::preprocessing::is_text;
+use crate::preprocessing::{StrCol, is_text};
 use crate::{
     ClassifierForest, Config, Encoder, EncoderOptions, FitOptions, FitPlan, Forest, ForestError, MaxFeatures, ModelRef, SavedModel, SavedValue, StatTarget,
     plan_fit,
@@ -162,18 +163,13 @@ impl<'a> Table<'a> {
 
 fn validate_options(options: &FileFitOptions) -> Result<Option<Vec<f32>>, ForestError> {
     options.stat_options.validate()?;
-    Config { n_trees: options.n_trees.unwrap_or(1), replacement: options.replacement.unwrap_or(true), sample_rows: None, ..options.config.clone() }.validate()?;
+    Config { n_trees: options.n_trees.unwrap_or(1), replacement: options.replacement.unwrap_or(true), sample_rows: None, ..options.config.clone() }
+        .validate(options.task)?;
     if options.targets.is_empty() { return Err(ForestError::new("at least one target column is required")); }
     if options.task != Task::MultiLabel && options.targets.len() != 1 {
         return Err(ForestError::new("single-target regression and classification accept exactly one target column"));
     }
     if options.targets.iter().collect::<BTreeSet<_>>().len() != options.targets.len() { return Err(ForestError::new("target column names must be unique")); }
-    if options.task != Task::Regression && options.config.split_prior_rows != Config::default().split_prior_rows {
-        return Err(ForestError::new("split_prior_rows applies only to regression"));
-    }
-    if options.task != Task::Classification && options.config.class_weight_power != Config::classification().class_weight_power {
-        return Err(ForestError::new("class_weight_power applies only to single-target classification; use label_weights for multi-label"));
-    }
     if options.label_weights.is_empty() { return Ok(None); }
     if options.task != Task::MultiLabel { return Err(ForestError::new("label_weights requires multi-label targets")); }
     let mut weights = vec![1.0_f32; options.targets.len()];
@@ -206,45 +202,40 @@ fn predictor_layout(names: &[String], options: &FileFitOptions) -> Result<Predic
 }
 
 fn single_targets(array: &ArrayRef) -> Result<Vec<SavedValue>, ForestError> {
-    let targets: Option<Vec<_>> = (0..array.len()).map(saved_values(array)?).collect();
-    targets.ok_or_else(|| ForestError::new("targets cannot be missing"))
+    let col = TargetCol::new(array)?;
+    (0..array.len()).map(|r| col.get(r).map(ScalarRef::to_saved)).collect::<Option<Vec<_>>>().ok_or_else(|| ForestError::new("targets cannot be missing"))
 }
 
 fn regression_targets(array: &ArrayRef) -> Result<Array1<f32>, ForestError> {
     let err = |v: &dyn std::fmt::Debug| ForestError::new(format!("invalid regression target {v:?}"));
-    let value = saved_values(array)?;
-    (0..array.len()).map(|row| match value(row).ok_or_else(|| ForestError::new("targets cannot be missing"))? {
-        SavedValue::Bool(b) => Ok(f32::from(b)), SavedValue::Int(i) => Ok(i as f32),
-        SavedValue::Float(v) => { let f = v as f32; f.is_finite().then_some(f).ok_or_else(|| err(&v)) }
-        SavedValue::Text(s) => s.parse::<f32>().ok().filter(|v| v.is_finite()).ok_or_else(|| err(&s)), SavedValue::Null => unreachable!()
+    let col = TargetCol::new(array)?;
+    (0..array.len()).map(|row| match col.get(row).ok_or_else(|| ForestError::new("targets cannot be missing"))? {
+        ScalarRef::Bool(b) => Ok(f32::from(b)), ScalarRef::Int(i) => Ok(i as f32),
+        ScalarRef::Float(v) => { let f = v as f32; f.is_finite().then_some(f).ok_or_else(|| err(&v)) }
+        ScalarRef::Str(s) if s.eq_ignore_ascii_case("true") => Ok(1.0), ScalarRef::Str(s) if s.eq_ignore_ascii_case("false") => Ok(0.0),
+        ScalarRef::Str(s) => s.parse::<f32>().ok().filter(|v| v.is_finite()).ok_or_else(|| err(&s))
     }).collect::<Result<Vec<_>, _>>().map(Array1::from_vec)
-}
-
-fn parse_binary(value: &str, name: &str) -> Result<u8, ForestError> {
-    match value {
-        "0" => Ok(0),
-        "1" => Ok(1),
-        _ if value.eq_ignore_ascii_case("false") => Ok(0),
-        _ if value.eq_ignore_ascii_case("true") => Ok(1),
-        _ => match value.parse::<f64>() {
-            Ok(v) if v.is_nan() => Err(ForestError::new(format!("multi-label target {name:?} cannot be missing"))), Ok(0.0) => Ok(0), Ok(1.0) => Ok(1),
-            _ => Err(ForestError::new(format!("multi-label target {name:?} must be binary (0/1 or boolean), got {value:?}")))
-        },
-    }
 }
 
 fn binary_targets(columns: &[ArrayRef], names: &[String]) -> Result<Array2<u8>, ForestError> {
     let (rows, n_labels) = (columns[0].len(), columns.len());
     let mut values = vec![0u8; rows * n_labels];
-    for (col, (array, name)) in columns.iter().zip(names).enumerate() {
+    for (col_idx, (array, name)) in columns.iter().zip(names).enumerate() {
         let missing = || ForestError::new(format!("multi-label target {name:?} cannot be missing"));
         let bad = |v: &dyn std::fmt::Debug| ForestError::new(format!("multi-label target {name:?} must be binary (0/1 or boolean), got {v:?}"));
-        let value = saved_values(array)?;
+        let col = TargetCol::new(array)?;
         for row in 0..rows {
-            values[row * n_labels + col] = match value(row).ok_or_else(missing)? {
-                SavedValue::Bool(b) => u8::from(b), SavedValue::Int(0) => 0, SavedValue::Int(1) => 1, SavedValue::Int(v) => return Err(bad(&v)),
-                SavedValue::Float(0.0) => 0, SavedValue::Float(1.0) => 1, SavedValue::Float(v) => return Err(bad(&v)),
-                SavedValue::Text(s) => parse_binary(&s, name)?, SavedValue::Null => unreachable!()
+            values[row * n_labels + col_idx] = match col.get(row).ok_or_else(missing)? {
+                ScalarRef::Bool(b) => u8::from(b),
+                ScalarRef::Int(0) | ScalarRef::Float(0.0) => 0,
+                ScalarRef::Int(1) | ScalarRef::Float(1.0) => 1,
+                ScalarRef::Int(v) => return Err(bad(&v)),
+                ScalarRef::Float(v) => return Err(bad(&v)),
+                ScalarRef::Str(s) if s.eq_ignore_ascii_case("true") => 1,
+                ScalarRef::Str(s) if s.eq_ignore_ascii_case("false") => 0,
+                ScalarRef::Str(s) => match s.parse::<f64>() {
+                    Ok(v) if v.is_nan() => return Err(missing()), Ok(0.0) => 0, Ok(1.0) => 1, _ => return Err(bad(&s))
+                },
             };
         }
     }
@@ -260,9 +251,9 @@ fn fit_table(table: Table<'_>, options: &FileFitOptions) -> Result<SavedModel, F
         let mut sample = vec![None; TARGET_SAMPLE];
         let mut rows = 0;
         table.batches(&[], &options.targets[..1], FIT_BATCH, |batch| {
-            let value = saved_values(batch.column(0))?;
+            let col = TargetCol::new(batch.column(0))?;
             for row in 0..batch.num_rows() {
-                if let Some(slot) = sample_slot(rows, TARGET_SAMPLE, &mut rng) { sample[slot] = value(row); }
+                if let Some(slot) = sample_slot(rows, TARGET_SAMPLE, &mut rng) { sample[slot] = col.get(row).map(ScalarRef::to_saved); }
                 rows += 1;
             }
             Ok(())
@@ -375,27 +366,49 @@ fn class_text(value: &SavedValue) -> String {
     }
 }
 
-fn saved_values(array: &ArrayRef) -> Result<Box<dyn Fn(usize) -> Option<SavedValue> + '_>, ForestError> {
-    let dt = array.data_type();
-    let cast_to = |to| arrow_cast::cast(array, &to).map_err(|e| file_error("could not read Arrow target", e));
-    Ok(match dt {
-        DataType::Boolean => Box::new(|r| (!array.is_null(r)).then(|| SavedValue::Bool(array.as_boolean().value(r)))),
-        DataType::Float32 | DataType::Float64 => {
-            let a = cast_to(DataType::Float64)?;
-            Box::new(move |r| (!a.is_null(r)).then(|| a.as_primitive::<Float64Type>().value(r)).filter(|v| !v.is_nan()).map(SavedValue::Float))
+#[derive(Clone, Copy, Debug)]
+enum ScalarRef<'a> { Bool(bool), Int(i128), Float(f64), Str(&'a str) }
+
+impl ScalarRef<'_> {
+    fn to_saved(self) -> SavedValue {
+        match self {
+            Self::Bool(b) => SavedValue::Bool(b), Self::Int(i) => SavedValue::Int(i), Self::Float(v) => SavedValue::Float(v),
+            Self::Str(s) => SavedValue::Text(s.to_owned())
         }
-        DataType::UInt64 => Box::new(|r| (!array.is_null(r)).then(|| SavedValue::Int(i128::from(array.as_primitive::<UInt64Type>().value(r))))),
-        _ if dt.is_integer() => {
-            let a = cast_to(DataType::Int64)?;
-            Box::new(move |r| (!a.is_null(r)).then(|| SavedValue::Int(i128::from(a.as_primitive::<Int64Type>().value(r)))))
+    }
+}
+
+enum TargetCol<'a> {
+    Bool(&'a BooleanArray), Float(Float64Array), I64(Int64Array), U64(&'a UInt64Array), Str(StrCol<'a>), Dict { keys: Int32Array, values: Box<TargetCol<'a>> }
+}
+
+impl<'a> TargetCol<'a> {
+    fn new(array: &'a ArrayRef) -> Result<Self, ForestError> {
+        let dt = array.data_type();
+        let cast_to = |a: &dyn Array, to| arrow_cast::cast(a, &to).map_err(|e| file_error("could not read Arrow target", e));
+        Ok(match dt {
+            DataType::Dictionary(_, _) => {
+                let d = array.as_any_dictionary();
+                Self::Dict { keys: cast_to(d.keys(), DataType::Int32)?.as_primitive::<Int32Type>().clone(), values: Box::new(Self::new(d.values())?) }
+            }
+            DataType::Boolean => Self::Bool(array.as_boolean()),
+            DataType::Float32 | DataType::Float64 => Self::Float(cast_to(array.as_ref(), DataType::Float64)?.as_primitive::<Float64Type>().clone()),
+            DataType::UInt64 => Self::U64(array.as_primitive::<UInt64Type>()),
+            _ if dt.is_integer() => Self::I64(cast_to(array.as_ref(), DataType::Int64)?.as_primitive::<Int64Type>().clone()),
+            _ if is_text(dt) => Self::Str(StrCol::new(array, None)?),
+            _ => return Err(ForestError::new(format!("unsupported Arrow target type {dt}"))),
+        })
+    }
+
+    fn get(&self, r: usize) -> Option<ScalarRef<'_>> {
+        match self {
+            Self::Bool(a) => (!a.is_null(r)).then(|| ScalarRef::Bool(a.value(r))),
+            Self::Float(a) => (!a.is_null(r)).then(|| a.value(r)).filter(|v| !v.is_nan()).map(ScalarRef::Float),
+            Self::I64(a) => (!a.is_null(r)).then(|| ScalarRef::Int(i128::from(a.value(r)))),
+            Self::U64(a) => (!a.is_null(r)).then(|| ScalarRef::Int(i128::from(a.value(r)))), Self::Str(s) => s.get(r).map(ScalarRef::Str),
+            Self::Dict { keys, values } => (!keys.is_null(r)).then(|| keys.value(r)).and_then(|k| values.get(usize::try_from(k).ok()?))
         }
-        _ if is_text(dt) || matches!(dt, DataType::Dictionary(_, _)) => {
-            let nulls = array.logical_nulls();
-            let text = ArrayFormatter::try_new(array, &FormatOptions::default()).map_err(|e| file_error("could not read Arrow target", e))?;
-            Box::new(move |r| nulls.as_ref().is_none_or(|n| n.is_valid(r)).then(|| SavedValue::Text(text.value(r).to_string())))
-        }
-        _ => return Err(ForestError::new(format!("unsupported Arrow target type {dt}"))),
-    })
+    }
 }
 
 enum Writer { Csv(csv::Writer<File>), Arrow(FileWriter<File>) }

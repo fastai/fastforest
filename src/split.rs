@@ -52,7 +52,7 @@ struct SampledFeature<'a> { cut_col: usize, source: &'a Projection, offset: usiz
 impl SampledFeature<'_> {
     #[inline(always)]
     fn bin(&self, values: &[u32], thresholds: &[u32]) -> usize {
-        let rank = self.source.rank(values[self.source.column]);
+        let rank = self.source.at(values);
         let idx = if rank == self.source.missing { self.len + 1 } else { thresholds[self.start..self.start + self.len].partition_point(|&t| t <= rank) };
         self.offset + idx
     }
@@ -146,7 +146,7 @@ impl<'a, T: Tally> SplitFinder<'a, T> {
             let values = x.row(row as usize);
             for (index, &(cut_col, cut_val)) in cutoffs.iter().enumerate() {
                 let source = &x.features[cut_col];
-                let value = source.rank(values[source.column]);
+                let value = source.at(values);
                 if value == source.missing { tally.bin_row(2 * index + 1, row as usize, pos); }
                 else if value < cut_val { tally.bin_row(2 * index, row as usize, pos); }
             }
@@ -171,7 +171,7 @@ impl<'a, T: Tally> SplitFinder<'a, T> {
         let (missing, n) = (source.missing, rows.len() as u64);
         for _ in 0..max_cuts {
             let pick = ((rng.random::<u32>() as u64 * n) >> 32) as usize;
-            let rank = source.rank(x.row(rows[pick] as usize)[source.column]);
+            let rank = source.at(x.row(rows[pick] as usize));
             if rank != missing { thresholds.push(rank); }
         }
         let end = thresholds.len();
@@ -220,7 +220,7 @@ impl<'a, T: Tally> SplitFinder<'a, T> {
         self.tally.clear_bins(bins);
         for (pos, &row) in rows.iter().enumerate() {
             let values = self.x.row(row as usize);
-            for feature in &self.dense { self.tally.bin_row(feature.offset + feature.source.rank(values[feature.source.column]) as usize, row as usize, pos); }
+            for feature in &self.dense { self.tally.bin_row(feature.offset + feature.source.at(values) as usize, row as usize, pos); }
             for feature in &self.sampled { self.tally.bin_row(feature.bin(values, &self.thresholds), row as usize, pos); }
         }
     }

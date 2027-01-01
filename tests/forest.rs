@@ -105,8 +105,7 @@ fn regression_and_classification_behaviour_story() {
         ml_y[[row, 2]] = u8::from(native[[row, 0]] + native[[row, 1]] > 1.0);
         ml_y[[row, 3]] = 1; // constant label
     }
-    let ml_cfg = Config { n_trees: 16, min_node_size: 6, max_node_samples: 80, class_weight_power: 0.0, max_labels: Some(2), seed: Some(42), oob: true,
-        ..Config::classification() };
+    let ml_cfg = Config { n_trees: 16, min_node_size: 6, max_node_samples: 80, max_labels: Some(2), seed: Some(42), oob: true, ..Config::classification() };
     let weights = [2.0f32, 1.0, 0.0, 1.0];
     let ml = ClassifierForest::fit_multilabel(&x, ml_y.view(), Some(&weights), &ml_cfg, None).unwrap();
     assert!(ml.is_multilabel() && ml.n_classes() == 4);
@@ -129,6 +128,9 @@ fn regression_and_classification_behaviour_story() {
         assert!(acc > 0.85, "split {} accuracy {acc}", split.as_str());
     }
     assert!(MultiLabelSplit::parse("bogus").is_err());
+    assert!(Forest::fit(&x, y.view(), &Config { class_weight_power: 0.5, ..config.clone() }, None).is_err());
+    assert!(ClassifierForest::fit(&x, classes.view(), 3, &Config { max_labels: Some(2), ..config.clone() }, None).is_err());
+    assert!(ClassifierForest::fit_multilabel(&x, ml_y.view(), None, &Config { split_prior_rows: 1.0, ..ml_cfg.clone() }, None).is_err());
 
     // Two dominant labels (one 5% rare, cascading into heavy set) above max_labels must not saturate under EntropyUnweighted.
     let mut y_heavy = Array2::<u8>::zeros((x.n_rows(), 12));
@@ -298,4 +300,22 @@ fn regression_and_classification_behaviour_story() {
         let (enc, _) = Encoder::fit_arrow(&one(arr.clone()), None, &FitOptions::default()).unwrap();
         assert!(enc.date_columns()[0].1 == fmt && enc.transform_arrow(&one(arr)).unwrap().iter().all(|v| v.is_finite()));
     }
+
+    // ClassProfiles.axes escapes orthogonal-block invariant subspaces and gates ordered multi-component axes directly.
+    let blk_batch =
+        arrow_batch([("t", fcol((0..160).map(|r| Some((r / 16) as f32)).collect())), ("g", fcol((0..160).map(|r| Some((r % 8) as f32)).collect()))]);
+    let fit_ml = |y: &[u8], w: &[f32], order, min_agree, comps| {
+        let opts = FitOptions { date_columns: Some(&[]), order_column: order, seed: Some(42),
+            stats: EncoderOptions { min_rows_per_level: 1, min_stat_agreement: min_agree, stat_components: comps, ..EncoderOptions::default() },
+            ..FitOptions::default() };
+        let (enc, _) = Encoder::fit_arrow(&blk_batch, Some(StatTarget::MultiLabel { labels: y, m: w.len(), weights: Some(w) }), &opts).unwrap();
+        let p = enc.transform_arrow(&blk_batch).unwrap();
+        (enc.columns()[1].encodings().len(), p.column(p.ncols() - 1).to_vec())
+    };
+    let blk_y: Vec<u8> = (0..160).flat_map(|r| [u8::from(r % 2 == 0), u8::from(r % 8 >= 4), u8::from(r % 8 >= 4)]).collect();
+    let (_, blk_s) = fit_ml(&blk_y, &[1.2, 0.9, 0.9], None, 0.0, 1);
+    assert!((blk_s[0] - blk_s[1]).abs() < 1e-4 && (blk_s[0] - blk_s[4]).abs() > 0.5);
+    let era_y: Vec<u8> = (0..160).flat_map(|r| [u8::from(if r < 96 { r % 8 >= 4 } else { r % 8 < 4 }), u8::from(r % 2 == 0)]).collect();
+    let (era_n, era_s) = fit_ml(&era_y, &[40.0, 1.0], Some(0), 0.8, 2);
+    assert!(era_n == 2 && (era_s[0] - era_s[2]).abs() < 1e-4 && (era_s[0] - era_s[1]).abs() > 0.5);
 }

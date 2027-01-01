@@ -635,6 +635,7 @@ def test_validation_errors():
     check(lambda: FastForest(max_cuts=0).fit(X, y), "max_cuts must be greater than zero")
     check(lambda: FastForestClassifier(multilabel_split="bogus").fit(X, np.array([[0, 1], [1, 0], [0, 1], [1, 0]])), "multilabel_split")
     check(lambda: FastForestClassifier(class_weight_power=.25).fit(X, np.array([[0, 1], [1, 0], [0, 1], [1, 0]])), "single-target classification")
+    check(lambda: FastForestClassifier(max_labels=2).fit(X, [0, 1, 0, 1]), "multi-label classification")
     check(lambda: FastForestClassifier().fit(X, np.array([[0, -1], [1, 0], [0, 1], [1, 0]])), "binary")
     check(lambda: FastForestClassifier(label_weights=[1., -1.]).fit(X, np.array([[0, 1], [1, 0], [0, 1], [1, 0]])), "non-negative")
     check(lambda: FastForestClassifier(label_weights=[0., 0.]).fit(X, np.array([[0, 1], [1, 0], [0, 1], [1, 0]])), "positive weight")

@@ -4,7 +4,10 @@
 #[derive(Clone, Debug)]
 pub(crate) struct Projection { pub column: usize, pub table: Vec<u32>, pub missing: u32, pub cutoffs: Vec<f32> }
 
-impl Projection { pub(crate) fn rank(&self, raw: u32) -> u32 { if self.table.is_empty() { raw } else { self.table[raw as usize] } } }
+impl Projection {
+    pub(crate) fn rank(&self, raw: u32) -> u32 { if self.table.is_empty() { raw } else { self.table[raw as usize] } }
+    pub(crate) fn at(&self, row: &[u32]) -> u32 { self.rank(row[self.column]) }
+}
 
 /// Encoded training ranks and cutoff tables produced by `Encoder::fit_arrow`.
 #[derive(Clone, Debug)]

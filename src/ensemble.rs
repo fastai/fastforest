@@ -6,7 +6,7 @@ use std::sync::Arc;
 use crate::forest::{oob_rows, sample_rows, validate_fits};
 use crate::prediction::row_block_size;
 use crate::projection::EncodedData;
-use crate::{Config, ForestError};
+use crate::{Config, ForestError, Task};
 
 /// A tree that reads training ranks, until its cutoffs become native values.
 pub(crate) trait TrainingTree: Send + Sync + Sized {
@@ -34,7 +34,7 @@ impl Oob {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct OutputLayout { pub leaf_outputs: usize, pub sample_scale: usize }
+pub(crate) struct OutputLayout { pub task: Task, pub leaf_outputs: usize, pub sample_scale: usize }
 
 #[derive(Clone, Debug)]
 pub(crate) struct FittedTrees<T> { pub trees: Vec<Arc<T>>, pub importances: Vec<f32>, pub oob: Option<Oob> }
@@ -60,14 +60,16 @@ impl<T> FittedTrees<T> {
 
 /// Fit one ensemble per configuration to encoded training data `x`. `grow` returns a tree and the gain of each feature.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn fit_trees<T: TrainingTree>(
+pub(crate) fn fit_trees<T: TrainingTree, S: Sync>(
     x: &EncodedData, n_targets: usize, layout: OutputLayout, configs: &[Config], oob_sample: Option<usize>, tracking: Option<&[usize]>,
-    grow: impl Fn(&EncodedData, &mut [u32], &Config, &mut StdRng) -> (T, Vec<f32>) + Sync) -> Result<Vec<FittedTrees<T::Native>>, ForestError> {
-    validate_fits(configs, oob_sample, tracking, x.n_rows())?;
+    setup: impl Fn(&Config) -> S + Sync, grow: impl Fn(&EncodedData, &mut [u32], &Config, &S, &mut StdRng) -> (T, Vec<f32>) + Sync
+) -> Result<Vec<FittedTrees<T::Native>>, ForestError> {
+    validate_fits(configs, layout.task, oob_sample, tracking, x.n_rows())?;
     if x.n_rows() != n_targets { return Err(ForestError::new(format!("X has {} rows but y has {n_targets} values", x.n_rows()))); }
     Ok(configs.par_iter().map(|config| {
         let max_rows = config.bootstrap_max.map(|max| max.saturating_mul(layout.sample_scale.max(1)));
         let config = &Config { bootstrap_max: max_rows, ..config.clone() };
+        let state = setup(config);
         let mut rng = StdRng::seed_from_u64(config.seed.unwrap_or_else(rand::random));
         let seeds: Vec<u64> = (0..config.n_trees).map(|_| rng.random()).collect();
         let grown: Vec<_> = seeds.into_par_iter().map(|seed| {
@@ -75,7 +77,7 @@ pub(crate) fn fit_trees<T: TrainingTree>(
             let mut rows = sample_rows(x.n_rows(), config, &mut rng);
             let mut in_bag = vec![false; if config.oob { x.n_rows() } else { 0 }];
             if config.oob { for &row in &rows { in_bag[row as usize] = true; } }
-            (grow(x, &mut rows, config, &mut rng), in_bag)
+            (grow(x, &mut rows, config, &state, &mut rng), in_bag)
         }).collect();
         let oob = tracking.map(<[usize]>::to_vec).or_else(|| oob_rows(x.n_rows(), config, oob_sample)).map(|indices| {
             let outputs = layout.leaf_outputs;
